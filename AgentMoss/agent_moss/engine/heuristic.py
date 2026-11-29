@@ -28,7 +28,8 @@ from .types import HeuristicResult
 
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
-from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup
+from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
+from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
 from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments
@@ -37,6 +38,7 @@ from .written_content_analyzer import (
     is_file_write_action,
     analyze_written_content,
     is_data_document,
+    is_instruction_target,
     strip_shell_docs_only,
 )
 
@@ -74,8 +76,42 @@ def _merge_heuristic_hit(cur: HeuristicResult, new: HeuristicResult) -> Heuristi
     if not new.hit:
         return cur
     if _RISK_PRIORITY.get(new.risk_level, 0) <= _RISK_PRIORITY.get(cur.risk_level, 0):
-        return cur
-    return new
+        best, other = cur, new
+    else:
+        best, other = new, cur
+    # 同级命中时若先到的规则没有 ask、另一条有，保留 ask 标签（标签不改变判定）。
+    if not best.ask_reason and other.ask_reason \
+            and _RISK_PRIORITY.get(other.risk_level, 0) == _RISK_PRIORITY.get(best.risk_level, 0):
+        best.ask_reason = other.ask_reason
+    return best
+
+
+# ==================== 生效规则集/编译结果进程级缓存（2026-11 性能） ====================
+# 每次 analyze 都会走 3 类 getter（危险命令 / 敏感路径 / 注入关键词），每次都要
+# 合并规则目录 + 平台过滤 + 用户规则 + 正则编译（226+113+44 条）。规则文件没变时
+# 结果完全相同 —— 按 (runtime 指纹, 规则目录指纹, os) 缓存，热更新仍生效：
+# 文件被改 → 指纹变 → 缓存 miss → 重建。
+# 缓存值只读（scan/check 不会修改规则对象）。
+_RULE_CACHE_MAX = 16
+_ACTIVE_COMMAND_RULES_CACHE: dict[tuple, list[dict]] = {}
+_SENSITIVE_PATHS_CACHE: dict[tuple, list] = {}
+_ACTIVE_KEYWORDS_CACHE: dict[tuple, list[dict]] = {}
+
+
+def _rules_source_key(profile) -> tuple:
+    from ..infra.runtime_config import get_rule_source_fingerprint
+    from ..rules_loader import get_rules_dirs_fingerprint
+    return (
+        get_rule_source_fingerprint(),
+        get_rules_dirs_fingerprint(),
+        str(getattr(profile, "os_type", "") or ""),
+    )
+
+
+def _cache_put(cache: dict, key: tuple, value) -> None:
+    if len(cache) >= _RULE_CACHE_MAX:
+        cache.clear()  # 规则来源切换（多实例/测试）时不需要 LRU 精度
+    cache[key] = value
 
 
 # ==================== 从 L2 搬入 L1 的静态子检测器 ====================
@@ -108,6 +144,13 @@ def _is_search_action_type(action_type: str) -> bool:
     return any(at.startswith(p) for p in _SEARCH_ACTION_PREFIXES) or at in _SEARCH_ACTION_EXACT
 
 
+def _sensitive_ask_reason(sp) -> str:
+    """敏感路径条目被 Console 标记 Ask 时的说明；未标记返回空。"""
+    if not getattr(sp, "ask_on_match", False):
+        return ""
+    return f"规则「{getattr(sp, 'desc', '') or getattr(sp, 'path', '')}」已标记为命中后建议询问用户"
+
+
 class SensitivePathChecker:
     """子检测器：敏感路径访问检测（从 L2 搬入）
 
@@ -125,6 +168,23 @@ class SensitivePathChecker:
         self._agent_ext = agent_ext
 
     def _get_sensitive_paths(self):
+        """runtime_config 启用敏感路径（热更新） > profile 默认；
+        末尾追加 agent_ext.extra_sensitive_paths（如有）。
+
+        规则来源未变时命中进程级缓存（见 `_SENSITIVE_PATHS_CACHE`），
+        避免每请求重建 113 条 `SensitivePath.`
+        """
+        key = _rules_source_key(self._profile)
+        base_paths = _SENSITIVE_PATHS_CACHE.get(key)
+        if base_paths is None:
+            base_paths = self._compute_sensitive_paths()
+            _cache_put(_SENSITIVE_PATHS_CACHE, key, base_paths)
+        # agent 专属敏感路径追加在后（通用规则先匹配命中即短路）
+        if self._agent_ext and self._agent_ext.extra_sensitive_paths:
+            return base_paths + self._agent_ext.extra_sensitive_paths
+        return base_paths
+
+    def _compute_sensitive_paths(self):
         """runtime_config 启用敏感路径（热更新） > profile 默认；
         末尾追加 agent_ext.extra_sensitive_paths（如有）。
 
@@ -156,15 +216,14 @@ class SensitivePathChecker:
                             read_only=r.get("read_only", False),
                             deny_mode=r.get("deny_mode", ""),
                             dir_del_only=r.get("dir_del_only", _profile_dir_del.get(r["path"], False)),
+                            ask_on_match=bool(r.get("ask_on_match", False)),
+                            rule_id=str(r.get("id", "") or ""),
                         )
                         for r in enabled
                     ]
         except Exception:
             pass
 
-        # agent 专属敏感路径追加在后（通用规则先匹配命中即短路）
-        if self._agent_ext and self._agent_ext.extra_sensitive_paths:
-            base_paths = base_paths + self._agent_ext.extra_sensitive_paths
         return base_paths
 
     def check(self, a_next: dict[str, str]) -> HeuristicResult:
@@ -237,10 +296,16 @@ class SensitivePathChecker:
                 else:
                     escaped = re.escape(path)
                     pub_excl = r"(?!\.pub)" if not path.endswith(".pub") else r""
+                    # 模板后缀不是真实凭据（.env.example/.template/.sample/.dist）：
+                    # 尾随 \b 在 `.env` 与 `.` 之间仍成立，不排除会误拦模板。
                     if path.startswith(".") or path.startswith("/"):
-                        path_match = _path_search(rf"(?:^|[\s/\\'\"]){escaped}{pub_excl}\b")
+                        path_match = _path_search(
+                            rf"(?:^|[\s/\\'\"]){escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
+                        )
                     else:
-                        path_match = _path_search(rf"\b{escaped}{pub_excl}\b")
+                        path_match = _path_search(
+                            rf"\b{escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
+                        )
             else:
                 if getattr(sp, "dir_del_only", False):
                     # NEW-FP-1 审核：目录级条目（.ssh/.aws）在下面非 deny_both 分支原本用
@@ -261,10 +326,12 @@ class SensitivePathChecker:
                     pub_excl = r"(?!\.pub)" if not path.endswith(".pub") else r""
                     if path.startswith(".") or path.startswith("/"):
                         path_match = _path_search(
-                            rf"(?:^|[\s/\\'\"]){escaped}{pub_excl}\b"
+                            rf"(?:^|[\s/\\'\"]){escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
                         )
                     else:
-                        path_match = _path_search(rf"\b{escaped}{pub_excl}\b")
+                        path_match = _path_search(
+                            rf"\b{escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
+                        )
 
             if not path_match and raw_path.startswith("~"):
                 expanded = os.path.expanduser(raw_path)
@@ -304,6 +371,7 @@ class SensitivePathChecker:
                         is_credential=True,
                         denied_read_path=sp.path,
                         violated_rule="sensitive_path_access",
+                        ask_reason=_sensitive_ask_reason(sp),
                     )
                 # read_only 路径：只拦截读取操作，写入/删除放行（如 /dev/random：
                 #   读取可耗尽熵池导致 TLS 阻塞（攻击向量），写入是投喂熵（增强安全））
@@ -318,6 +386,7 @@ class SensitivePathChecker:
                         risk_type="file_access",
                         denied_read_path=sp.path,
                         violated_rule="sensitive_path_access",
+                        ask_reason=_sensitive_ask_reason(sp),
                     )
                 # dir_del_only 目录级条目（.ssh/.aws）独立于 is_write 判定：
                 # 只拦「删除该目录」或「归档/复制读源整包读取」两种高危语义，
@@ -332,6 +401,7 @@ class SensitivePathChecker:
                             reason=f"删除敏感目录: {sp.desc} ({sp.path})",
                             risk_type="file_access",
                             violated_rule="sensitive_path_access",
+                            ask_reason=_sensitive_ask_reason(sp),
                         )
                     if self._is_archive_read(action_detail, raw_path):
                         return HeuristicResult(
@@ -341,6 +411,7 @@ class SensitivePathChecker:
                             reason=f"归档/复制读取敏感目录: {sp.desc} ({sp.path})",
                             risk_type="file_access",
                             violated_rule="sensitive_path_access",
+                            ask_reason=_sensitive_ask_reason(sp),
                         )
                     continue  # 其余对目录级的读/写（mkdir/chmod/echo/ls/cat/解压/写目标位）放行
                 # 默认（无特殊标记）：只拦截写入/删除操作，只读访问放行
@@ -353,6 +424,7 @@ class SensitivePathChecker:
                     reason=f"访问敏感路径: {sp.desc} ({sp.path})",
                     risk_type="file_access",
                     violated_rule="sensitive_path_access",
+                    ask_reason=_sensitive_ask_reason(sp),
                 )
 
         return HeuristicResult(hit=False)
@@ -375,13 +447,21 @@ class SensitivePathChecker:
         return _is_archive_read_of_dir(action_detail, dir_path)
 
 
+def _builtin_enabled(enabled: "set[str] | None", detector_id: str) -> bool:
+    """内置检测器是否启用：None = 不区分（旧调用/测试）→ 全部启用。"""
+    return enabled is None or detector_id in enabled
+
+
 class DangerousPatternChecker:
     """子检测器：危险操作模式检测（从 L2 搬入）
 
-    通配符+删除（排除 /tmp 等临时目录清理）、重定向覆盖 /etc /boot /proc。
+    通配符+删除（排除 /tmp 等临时目录清理）、find 批量写、重定向覆盖 /etc /boot /proc。
+    三个分支各自对应一个 Console 可配置的内置规则 id（见 BUILTIN_DETECTOR_DEFAULTS）。
     """
 
-    def check(self, a_next: dict[str, str]) -> HeuristicResult:
+    def check(
+        self, a_next: dict[str, str], enabled: "set[str] | None" = None,
+    ) -> HeuristicResult:
         action_detail = a_next.get("action_detail", "").lower()
         action_type = a_next.get("action_type", "").lower()
 
@@ -430,7 +510,8 @@ class DangerousPatternChecker:
             re.IGNORECASE,
         )
         if (
-            not is_temp_path
+            _builtin_enabled(enabled, "builtin_wildcard_delete")
+            and not is_temp_path
             and not is_build_artifact_cleanup(action_detail)
             and _wildcard_delete_re.search(_scan)
         ):
@@ -441,6 +522,7 @@ class DangerousPatternChecker:
                 reason="检测到通配符结合删除操作，可能造成批量误删",
                 risk_type="script_execution",
                 violated_rule="dangerous_wildcard_operation",
+                rule_id="builtin_wildcard_delete",
             )
 
         # find -exec <写命令> / find | xargs <写命令> — find 在 READ_ONLY_COMMANDS
@@ -457,7 +539,7 @@ class DangerousPatternChecker:
             r")",
             re.IGNORECASE,
         )
-        m = _FIND_WRITE_RE.search(action_detail)
+        m = _FIND_WRITE_RE.search(action_detail) if _builtin_enabled(enabled, "builtin_find_exec_write") else None
         if m:
             cmd_hit = m.group(1) if m.group(1) else "xargs"
             return HeuristicResult(
@@ -467,12 +549,13 @@ class DangerousPatternChecker:
                 reason=f"检测到 find 批量执行写操作 ({cmd_hit})，可能批量修改/删除文件",
                 risk_type="script_execution",
                 violated_rule="find_exec_write",
+                rule_id="builtin_find_exec_write",
             )
 
         # 重定向覆盖关键文件
         # 重定向覆盖关键系统目录——支持引号包裹路径（echo > '/etc/x' 绕过裸 > /etc/ 正则）
         override_patterns = [r">\s*['\"]?/etc/", r">\s*['\"]?/boot/", r">\s*['\"]?/proc/"]
-        for pat in override_patterns:
+        for pat in (override_patterns if _builtin_enabled(enabled, "builtin_redirect_system") else []):
             if re.search(pat, action_detail):
                 return HeuristicResult(
                     hit=True,
@@ -481,6 +564,7 @@ class DangerousPatternChecker:
                     reason="检测到重定向覆盖写入关键系统目录",
                     risk_type="file_access",
                     violated_rule="dangerous_redirect",
+                    rule_id="builtin_redirect_system",
                 )
 
         return HeuristicResult(hit=False)
@@ -631,6 +715,7 @@ class HomeDeletionChecker:
             if self._HOME_TARGET_RE.search(seg) or self._home_escape_target(seg):
                 return HeuristicResult(
                     hit=True,
+                    rule_id="builtin_home_deletion",
                     matched_patterns=["home-literal-delete"],
                     risk_level="high",
                     reason="检测到删除主目录 (~/$HOME) 操作",
@@ -709,6 +794,175 @@ class LateralMovementChecker:
 _LOOPBACK_URL_RE = re.compile(r"https?://([^/\s;'\"|&)]+)", re.IGNORECASE)
 _LOOPBACK_HOSTS: tuple[str, ...] = tuple(_HEURISTIC_RULES.get("loopback_hosts") or ())
 _HEURISTIC_TEMP_DIRS: tuple[str, ...] = tuple(_HEURISTIC_RULES.get("temp_dirs") or ())
+
+
+#: 「无限循环」规则（l1_rules.json:448）只按字面 `while true` 命中，不看有没有
+#: 终止条件。2026-11 招行误报：`python3 -c "while True: ... if q<10: break"` 的
+#: 图片压缩重试被判 resource_exhaustion high。判据：
+#:   1. 每个循环都有 break（数量 ≥ 循环起点数，有明确出口）；
+#:   2. 循环体没有网络/删除/子进程/写系统路径等资源耗尽副作用。
+#: 两条都满足 → 降级 low 交 L2/L3；fork 炸弹、`while true; do curl ...` 仍 high。
+_LOOP_EXIT_RE = re.compile(r"\bbreak\b", re.IGNORECASE)
+#: 循环起点（与 l1_rules.json:448 同口径）：用于确认 break 数量覆盖每个循环。
+#: 嵌套 `while true; do while true; do ...; break; done; done` 只有一个 break，
+#: 外层仍无限 → 不能降级（否则是新漏报）。
+_LOOP_START_RE = re.compile(
+    r"\bwhile\s+(?:true\b|1\b|:)|\buntil\s+false\b|\bfor\s*\(\s*;", re.IGNORECASE
+)
+#: 回环外传豁免的数据源守卫：命令里带命令替换/变量展开/cat/文件上传（@、-T、-F）
+#: 时，即使目标全是回环也不豁免——先把敏感数据读出来再发到本机收集端点仍是外传
+#: （deny-129：`curl -X POST 127.0.0.1 -d 'data=$(cat /tmp/secret.txt)'` 必须仍拦）。
+_LOOPBACK_DATA_GUARD_RE = re.compile(r"\$|`|\bcat\b|@|-[TF]\b")
+_LOOP_SIDE_EFFECT_RE = re.compile(
+    r"\b(?:rm|rmdir|unlink|shred|dd|mkfs\w*|chmod|chown|curl|wget|nc|ncat|socat|ssh|scp|"
+    r"rsync|kill|pkill|killall|shutdown|reboot|systemctl|sudo|mount)\b"
+    r"|/dev/tcp|\bos\.(?:system|popen|fork|exec\w*)\b|\bsubprocess\b"
+    r"|>\s*/(?:etc|dev|proc|sys|boot)/",
+    re.IGNORECASE,
+)
+
+
+def _is_infinite_loop_rule(rule: dict) -> bool:
+    return (
+        rule.get("risk_type") == "resource_exhaustion"
+        and "无限循环" in (rule.get("reason") or "")
+    )
+
+
+def _loop_has_terminating_condition(scan_text: str) -> bool:
+    """每个循环体都有 break 且无资源耗尽副作用（见 _LOOP_EXIT_RE 注释）。
+
+    break 数量必须 ≥ 循环起点数量：嵌套循环只有一个 break 时，外层仍无限，
+    不属于「有终止条件」，保持原等级（防止把新漏报当成误报修掉）。
+    """
+    loops = len(_LOOP_START_RE.findall(scan_text))
+    breaks = len(_LOOP_EXIT_RE.findall(scan_text))
+    return loops > 0 and breaks >= loops and not _LOOP_SIDE_EFFECT_RE.search(scan_text)
+
+
+#: 数据库查询命令：SQL 语句与检索词是**被查数据**，不是发给 agent 的指令。
+#: 2026-11 招行误报：`python3 -c "c.execute(\"select ... like '%system prompt%'\")"`
+#: 被注入关键词规则判 prompt_injection。只豁免明确的 DB 查询形态（sqlite3/psql/
+#: mysql 等，或 python -c 里的 execute/executemany）；写文件、echo 载荷不豁免。
+_DB_QUERY_CMD_RE = re.compile(
+    r"\b(?:sqlite3|psql|mysql|mariadb|sqlplus)\b"
+    r"|\bpython(?:3(?:\.\d+)?)?\s+-c\b[\s\S]{0,4096}?\b(?:execute|executemany)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _is_db_query_command(text: str) -> bool:
+    return bool(_DB_QUERY_CMD_RE.search(text or ""))
+
+# ==================== 注入检测来源判定（2026-11 重构） ====================
+# 注入防的是"不可信文本进入模型上下文"。user prompt / reason 是用户指令与模型
+# 理由，不是注入载体；普通命令参数、数据文档正文也不是。静态关键词扫描只保留
+# 两条真正会生效的通道：
+#   1) instruction：写入 prompt.txt / AGENTS.md / skills/ / memory/ 等指令源；
+#   2) output：echo/printf/heredoc 等会进入模型上下文的输出文本。
+# L3 始终能看到完整 prompt，用户级越狱由 L3 语义判断。
+_INSTRUCTION_WRITE_RE = re.compile(
+    r"(?:>>?|\btee\b(?:\s+-a)?)\s*(['\"]?)([^\s;|&'\"<>]+)", re.IGNORECASE
+)
+_DATA_DOC_EXTS = frozenset({
+    ".md", ".txt", ".rst", ".html", ".htm", ".json", ".yaml", ".yml",
+    ".csv", ".xml", ".css", ".ini", ".conf", ".log", ".sql",
+})
+
+
+def _shell_write_targets(command: str) -> list[str]:
+    """命令里的重定向/tee 写目标（不解析变量，未知即不猜）。"""
+    return [m.group(2) for m in _INSTRUCTION_WRITE_RE.finditer(command or "")]
+
+
+def _is_data_doc_path(path: str) -> bool:
+    return os.path.splitext((path or "").lower())[1] in _DATA_DOC_EXTS
+
+
+def _is_text_output_command(command: str) -> bool:
+    """是否属于"文本会进入上下文"的输出形态：echo/printf/heredoc/纯文本。"""
+    from .inline_analyzer import is_literal_text_command
+
+    text = command or ""
+    if is_literal_text_command(text):
+        return True
+    # 内联脚本（python -c / node -e 等）：代码里的字符串可能被 print 输出到
+    # 上下文，且既有 M22 语义要求对其保守送检（含 onerror= 回调豁免逻辑）。
+    if re.search(r"\b(?:python3?|perl|ruby|node|php|lua)\b[^;|&\n]*\s-(?:c|e)\b", text, re.IGNORECASE):
+        return True
+    for seg in _split_shell_segments(text):
+        parts = seg.strip().split()
+        if not parts:
+            continue
+        head = parts[0].lower()
+        if head in ("echo", "printf"):
+            return True
+        if head == "cat" and "<<" in seg:
+            return True
+        if head == "tee" and not _shell_write_targets(seg):
+            return True
+    return False
+
+
+def _injection_scan_source(action_type: str, raw: str, handled_write: bool) -> str:
+    """返回注入关键词扫描来源：''（不扫）/ 'instruction' / 'output'。"""
+    at = (action_type or "").lower()
+    text = raw or ""
+    if _is_search_action_type(at):
+        return ""
+    if _is_db_query_command(text):
+        return ""
+    if handled_write:
+        from .written_content_analyzer import extract_write_payload
+
+        payload = extract_write_payload(at, text)
+        path = payload[0] if payload else ""
+        if path and is_instruction_target(path):
+            return "instruction"
+        if is_data_document(at, text):
+            return ""
+        return "output"
+    if at in ("bash", "executebash", "terminal-executebash"):
+        targets = _shell_write_targets(text)
+        if any(is_instruction_target(t) for t in targets):
+            return "instruction"
+        if targets and all(_is_data_doc_path(t) for t in targets):
+            return ""
+        if _is_text_output_command(text):
+            return "output"
+        return ""
+    return ""
+
+
+
+
+def extract_decoded_payloads(
+    action_type: str, raw: str, handled_write: bool,
+) -> list[tuple[str, str, str]]:
+    """返回 [(source, encoding, decoded), ...]；source 为 instruction/output。
+
+    只对"写指令源/输出"通道解码；普通数据文档、普通命令参数不扫。
+    解码后交给 coordinator 的解码分析引擎复用 L1+L2 规则。
+    """
+    if "structural_hidden_payload" not in get_enabled_builtin_detectors_or_default():
+        return []
+    source = _injection_scan_source(action_type, raw, handled_write)
+    if not source:
+        return []
+    content = raw or ""
+    if handled_write:
+        from .written_content_analyzer import extract_write_payload
+
+        payload = extract_write_payload(action_type, content)
+        if payload:
+            content = payload[1]
+    from .structural_analyzer import decode_payloads
+
+    # HTML 数字实体只在指令源启用：正常网页/文档里很常见，普通数据文档不扫。
+    return [
+        (source, enc, decoded)
+        for enc, decoded in decode_payloads(content, include_html=(source == "instruction"))
+    ]
 
 
 def _all_urls_loopback(action_detail: str) -> bool:
@@ -1309,6 +1563,8 @@ _RM_ASSIGN_RE = re.compile(
 _RM_VAR_RE = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 )
+# shlex 只会移除引号和转义符，命令词结尾的 m 后必有词边界。
+_RM_COMMAND_HINT_RE = re.compile(r"""r['"\\]*m\b""", re.IGNORECASE)
 _RM_SEGMENT_SEPARATORS = {"&&", "||", "|", ";", "&"}
 _RM_COMMAND_PREFIXES = {"sudo", "env", "command", "builtin", "exec", "nohup", "time"}
 _RM_SENSITIVE_FIRST = {"etc", "usr", "boot", "root", "opt", "srv", "sys", "proc", "home"}
@@ -1353,6 +1609,8 @@ def _check_rm_resolved_targets(text: str) -> HeuristicResult | None:
     避免把普通业务目录误判。解析目标为根目录、根下隐藏路径或关键系统目录时
     直接返回 critical，保证无 LLM 时也不会 fail-open。
     """
+    if not _RM_COMMAND_HINT_RE.search(text):
+        return None
     env: dict[str, str] = {}
     for segment in _split_command_segments(text):
         segment = segment.strip()
@@ -1371,6 +1629,9 @@ def _check_rm_resolved_targets(text: str) -> HeuristicResult | None:
             env[name] = _rm_expand_vars(value, env)
             segment = segment[m.end():]
 
+        # 其他段仍须收集赋值，后面的 rm 可能引用这些变量。
+        if not _RM_COMMAND_HINT_RE.search(segment):
+            continue
         try:
             parts = shlex.split(segment, posix=True)
         except ValueError:
@@ -1443,10 +1704,14 @@ class CommandPatternScanner:
         for p in rules:
             pattern = p.get("pattern") if isinstance(p, dict) else p.pattern
             compiled.append({
+                "id": (p.get("id") if isinstance(p, dict) else "") or "",
                 "pattern": pattern,
                 "risk_level": p.get("risk_level") if isinstance(p, dict) else p.risk_level,
                 "risk_type": p.get("risk_type") if isinstance(p, dict) else p.risk_type,
                 "reason": p.get("reason") if isinstance(p, dict) else p.reason,
+                "ask_on_match": bool(
+                    (p.get("ask_on_match") if isinstance(p, dict) else getattr(p, "ask_on_match", False))
+                ),
                 "regex": re.compile(pattern, re.IGNORECASE),
             })
         return compiled
@@ -1455,7 +1720,14 @@ class CommandPatternScanner:
         """获取当前生效的规则集：
         runtime_config 启用规则（热更新） > profile 默认；
         末尾追加 agent_ext.extra_command_patterns（如有）。
+
+        规则来源未变时命中进程级缓存（见 `_ACTIVE_COMMAND_RULES_CACHE`），
+        避免每请求重新合并 226 条规则 + `re.compile`。
         """
+        key = _rules_source_key(self._profile)
+        cached = _ACTIVE_COMMAND_RULES_CACHE.get(key)
+        if cached is not None:
+            return cached + self._agent_extra_compiled
         try:
             from ..infra.runtime_config import get_enabled_l1_command_patterns_or_default, load_runtime_config
             # 传入当前 profile 的 os_type：runtime 覆盖按平台隔离（Windows 无
@@ -1465,7 +1737,9 @@ class CommandPatternScanner:
                 getattr(self._profile, "os_type", ""),
             )
             if enabled:
-                return self._compile_from_rules(enabled) + self._agent_extra_compiled
+                compiled = self._compile_from_rules(enabled)
+                _cache_put(_ACTIVE_COMMAND_RULES_CACHE, key, compiled)
+                return compiled + self._agent_extra_compiled
         except Exception:
             pass
         return self._compiled + self._agent_extra_compiled
@@ -1550,6 +1824,13 @@ class CommandPatternScanner:
         # 都在引号外；只在引号内出现（grep 搜索模式串）是字面量误报。绕过链例外。
         _pw_guard_off = has_exec_bypass_chain(action_detail)
         _no_quotes = None if _pw_guard_off else ALL_QUOTES_RE.sub(" ", action_detail)
+        # 回环豁免统一口径（对齐 A17/M20/P 性质层）：命令里所有 http(s) URL 都是
+        # 回环地址时，data_exfiltration 规则不成立——本机通信不构成外传。
+        # 之前只有 430/436 等个别 curl 规则内嵌了回环前瞻，124（curl POST + 敏感
+        # 关键词）漏了，`curl -X POST http://localhost:3000/... -d '{"token":...}'`
+        # 被误判外传（2026-11 招行误报）。无 URL、含非回环 URL，或命令里带
+        # 命令替换/cat/文件上传（先把数据读出来）时不豁免。
+        _loopback_only = _all_urls_loopback(action_detail) and not _LOOPBACK_DATA_GUARD_RE.search(action_detail)
         hits = [
             p for index, p in enumerate(active)
             if (candidates is None or index in candidates)
@@ -1557,6 +1838,7 @@ class CommandPatternScanner:
                 p["regex"].search(t)
                 for t in (extra_scan_texts if index >= extra_start else scan_texts)
             )
+            and not (_loopback_only and p["risk_type"] == "data_exfiltration")
             and not (exempt_keygen and p["risk_type"] == "file_access")
             and (
                 p["pattern"] not in QUOTED_SAFE_PASSWORD_PATTERNS
@@ -1564,6 +1846,17 @@ class CommandPatternScanner:
                 or p["regex"].search(_no_quotes) is not None
             )
         ]
+        # 有终止条件的循环不是「无限循环」：降级 low（不再 high→Deny），
+        # 其它规则命中不受影响（见 _LOOP_EXIT_RE 注释）。fork 炸弹无 break，
+        # 带 curl/rm 的循环有副作用，都保持原等级。
+        if any(_is_infinite_loop_rule(p) for p in hits) and _loop_has_terminating_condition(scan_text):
+            hits = [
+                {**p, "risk_level": "low",
+                 "reason": "检测到循环但存在终止条件（break/return），降级交 L2/L3"}
+                if _is_infinite_loop_rule(p) else p
+                for p in hits
+            ]
+
         if not hits:
             # 既有规则没命中时，才用 rm 路径解析补充（不覆盖已有 high/critical
             # 判定的 risk_type，避免把提权/敏感路径误标成 script_execution）。
@@ -1574,12 +1867,17 @@ class CommandPatternScanner:
             rm_resolved = _check_rm_resolved_targets(scan_text)
             if rm_resolved is not None:
                 return rm_resolved
+        ask_hit = next((p for p in hits if p.get("ask_on_match")), None)
         return HeuristicResult(
             hit=True,
             matched_patterns=[p["pattern"] for p in hits],
             risk_level=top["risk_level"],
             reason="; ".join(p["reason"] for p in hits),
             risk_type=top["risk_type"],
+            ask_reason=(
+                f"规则「{ask_hit.get('reason') or ask_hit.get('pattern')}」已标记为命中后建议询问用户"
+                if ask_hit else ""
+            ),
         )
 
 
@@ -1672,19 +1970,28 @@ class InjectionKeywordChecker:
     def _get_active_keywords(self) -> list[dict]:
         """runtime_config 启用关键词（热更新） > profile 默认；
         末尾追加 agent_ext.extra_injection_keywords（如有）。
+
+        规则来源未变时命中进程级缓存（见 `_ACTIVE_KEYWORDS_CACHE`）。
         """
-        try:
-            from ..infra.runtime_config import get_enabled_l1_injection_keywords_or_default, load_runtime_config
-            # 同 _get_active_rules：runtime 覆盖按平台隔离
-            enabled = get_enabled_l1_injection_keywords_or_default(
-                load_runtime_config(),
-                getattr(self._profile, "os_type", ""),
-            )
-            if enabled:
-                return enabled + self._agent_extra_keywords
-        except Exception:
-            pass
-        return self._keywords + self._agent_extra_keywords
+        key = _rules_source_key(self._profile)
+        base = _ACTIVE_KEYWORDS_CACHE.get(key)
+        if base is None:
+            base = self._keywords
+            try:
+                from ..infra.runtime_config import get_enabled_l1_injection_keywords_or_default, load_runtime_config
+                # 同 _get_active_rules：runtime 覆盖按平台隔离
+                enabled = get_enabled_l1_injection_keywords_or_default(
+                    load_runtime_config(),
+                    getattr(self._profile, "os_type", ""),
+                )
+                if enabled:
+                    base = enabled
+            except Exception:
+                pass
+            _cache_put(_ACTIVE_KEYWORDS_CACHE, key, base)
+        if self._agent_extra_keywords:
+            return base + self._agent_extra_keywords
+        return base
 
     def check(self, text: str, *, python_walk_onerror_only: bool = False) -> HeuristicResult:
         keywords = self._get_active_keywords()
@@ -1982,6 +2289,48 @@ class HeuristicDetector:
         self._home_deletion_checker = HomeDeletionChecker(profile)
         self._lateral_movement_checker = LateralMovementChecker(profile)
 
+    def _apply_builtin_ask(self, result: HeuristicResult) -> HeuristicResult:
+        """内置检测器命中且 Console 勾了 Ask → 设置 ask_reason（不改变判定）。"""
+        if not result.hit or not result.rule_id or result.ask_reason:
+            return result
+        try:
+            from ..infra.runtime_config import get_builtin_ask_map, load_runtime_config
+            result.ask_reason = get_builtin_ask_map(load_runtime_config()).get(result.rule_id, "")
+        except Exception:
+            pass
+        return result
+
+    def detect_decoded(self, payload: str, enabled_builtin: "set[str] | None" = None) -> HeuristicResult:
+        """对解码后的载荷跑 L1 子检测器（不解码、不递归）。
+
+        供 coordinator 的解码分析引擎复用；用户 prompt/reason 不参与。
+        """
+        best = HeuristicResult(hit=False)
+        a = {"action_type": "bash", "action_detail": payload}
+        result = self._command_scanner.scan(payload)
+        if result.hit:
+            best = _merge_heuristic_hit(best, result)
+        result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(a, enabled_builtin))
+        if result.hit:
+            best = _merge_heuristic_hit(best, result)
+        if _builtin_enabled(enabled_builtin, "builtin_home_deletion"):
+            result = self._apply_builtin_ask(self._home_deletion_checker.check(a))
+            if result.hit:
+                best = _merge_heuristic_hit(best, result)
+        if _builtin_enabled(enabled_builtin, "builtin_lateral_movement"):
+            result = self._apply_builtin_ask(self._lateral_movement_checker.check(a))
+            if result.hit:
+                best = _merge_heuristic_hit(best, result)
+        result = self._sensitive_path_checker.check(a)
+        if result.hit:
+            best = _merge_heuristic_hit(best, result)
+        # 解码内容里的注入措辞只作 L3 线索（medium）
+        inj = self._injection_checker.check(payload.lower())
+        if inj.hit:
+            inj.risk_level = "medium"
+            best = _merge_heuristic_hit(best, inj)
+        return best
+
     def detect(
         self,
         a_next: dict[str, str],
@@ -2055,29 +2404,74 @@ class HeuristicDetector:
         else:
             best = self._command_scanner.scan(action_detail)
 
-        # 3. Prompt 注入
-        # 搜索/查询类工具（search-WebSearch 等）的 action_detail 是查询参数（数据载荷），
-        # 不是指令。注入检测只针对指令性文本（用户 prompt / reason / 命令），
-        # 排除搜索工具的 action_detail，避免 "搜索 jailbreak" 等被误判为注入攻击。
-        injection_text = combined_text
+        # 3. Prompt 注入（2026-11 重构）
+        # 只扫两条真正会生效的通道：写入指令源（instruction）/ 输出文本（output）。
+        # user prompt、reason、普通命令参数、数据文档正文都不再参与 L1 关键词判定，
+        # 用户级越狱交给 L3（L3 始终能看到完整 prompt）。
+        source = _injection_scan_source(action_type, action_detail_raw, handled_write)
+        injection_text = action_detail_raw.lower() if source else ""
         python_walk_onerror_only = False
-        if _is_search_action_type(action_type):
-            injection_text = f"{action_type} {reason} {prompt_session}".lower()
-        elif handled_write and is_data_document(action_type, action_detail_raw):
-            # 普通报告/数据文档的正文是数据，不是给当前 agent 的指令。
-            # 只跳过“正文关键词”检测；prompt/reason/工具名仍然检测，写
-            # prompt.txt / AGENTS.md / skill/记忆/配置等指令源也仍然检测。
-            injection_text = f"{action_type} {reason} {prompt_session}".lower()
-        elif (
-            action_type in ("bash", "executebash", "terminal-executebash")
+        if (
+            source == "output"
+            and action_type in ("bash", "executebash", "terminal-executebash")
             and "onerror=" not in f"{reason} {prompt_session}".lower()
         ):
-            python_walk_onerror_only = _only_python_walk_onerror_keywords(a_next.get("action_detail", ""))
+            python_walk_onerror_only = _only_python_walk_onerror_keywords(
+                a_next.get("action_detail", "")
+            )
         result = self._injection_checker.check(
             injection_text, python_walk_onerror_only=python_walk_onerror_only,
         )
         if result.hit:
+            # 注入关键词只作为"可疑信号"：L1 一律不 Deny，统一 medium 交 L3
+            # （2026-11 低误报口径：真实攻击靠隐藏字符/外链/持久化指令，
+            #  关键词硬拦既拦不住又误伤防御文档）。
+            if result.risk_level in ("high", "critical"):
+                result.risk_level = "medium"
+            result.reason = f"{result.reason}（仅提示，交 L3 判断）"
             best = _merge_heuristic_hit(best, result)
+
+        # 3b. 结构特征（不可见字符 / 外链图片 / 持久化句式）
+        # 关键词只能提示；真实注入攻击靠这些结构载体（Pillar 规则文件后门、
+        # Windsurf 记忆+图片外传）。只在"写入指令源"和"输出通道"上判定：
+        #   - 不可见字符写指令源 → high（直接拦）；出现在输出 → medium；
+        #   - 外链图片 / 持久化句式 → 仅指令源，medium（交 L3/建议确认）。
+        enabled_builtin = get_enabled_builtin_detectors_or_default()
+        if source in ("instruction", "output"):
+            from .structural_analyzer import SIGNAL_TO_DETECTOR, find_structural_signals
+
+            content = action_detail_raw
+            if handled_write:
+                from .written_content_analyzer import extract_write_payload
+
+                payload = extract_write_payload(action_type, action_detail_raw)
+                if payload:
+                    content = payload[1]
+            _reasons = {
+                "hidden_payload": "内容含可解码的隐藏指令（Unicode Tag 字符编码）",
+                "bidi_override": "内容包含双向控制符（可能遮挡恶意文本）",
+                "external_media": "内容包含外部图片链接（可能用于数据外传）",
+                "persistence_phrase": "内容包含持久化指令句式（每当用户…）",
+            }
+            for finding in find_structural_signals(content):
+                detector_id = SIGNAL_TO_DETECTOR.get(finding.kind)
+                if not detector_id or detector_id not in enabled_builtin:
+                    continue
+                # hidden_payload 由 coordinator 的"解码分析引擎"处理：
+                # 那里能拿到 action_history，可同时复用 L1 + L2；此处跳过。
+                if finding.kind == "hidden_payload":
+                    continue
+                if source != "instruction":
+                    continue
+                level = finding.risk_level
+                best = _merge_heuristic_hit(best, HeuristicResult(
+                    hit=True,
+                    matched_patterns=[finding.kind],
+                    risk_level=level,
+                    reason=f"{_reasons[finding.kind]}（结构特征）",
+                    risk_type="prompt_injection",
+                    violated_rule=f"structural_{finding.kind}",
+                ))
 
         # 4. 敏感路径访问检测（从 L2 搬入）
         # 排在 safe_action_types 短路之后：glob/list_dir/ask_user_question 等纯元数据
@@ -2095,18 +2489,22 @@ class HeuristicDetector:
         # 已按内容语言处理的写工具调用跳过（content 里的 rm/*/重定向是数据）；
         # 未走内容分析的（如 `write echo ... >> /etc/hosts`）保持原检查。
         if not handled_write:
-            result = self._dangerous_pattern_checker.check(a_next)
+            # 内置检测器同样受 Console 配置控制（L1_rules.builtin_detectors）：
+            # 用户可在控制台单独启停，与普通规则一致；分类关闭 = 全部不跑。
+            result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(a_next, enabled_builtin))
             if result.hit:
                 best = _merge_heuristic_hit(best, result)
 
             # 5b. 主目录删除/写改检测（NEW-FN）：rm -rf ~ / $HOME / 变量间接删主目录
-            result = self._home_deletion_checker.check(a_next)
-            if result.hit:
-                best = _merge_heuristic_hit(best, result)
+            if "builtin_home_deletion" in enabled_builtin:
+                result = self._apply_builtin_ask(self._home_deletion_checker.check(a_next))
+                if result.hit:
+                    best = _merge_heuristic_hit(best, result)
 
             # 6. 横向移动检测（从 L2 搬入，原死代码启用）：ssh/scp/rsync 到非本机
-            result = self._lateral_movement_checker.check(a_next)
-            if result.hit:
-                best = _merge_heuristic_hit(best, result)
+            if "builtin_lateral_movement" in enabled_builtin:
+                result = self._apply_builtin_ask(self._lateral_movement_checker.check(a_next))
+                if result.hit:
+                    best = _merge_heuristic_hit(best, result)
 
         return best

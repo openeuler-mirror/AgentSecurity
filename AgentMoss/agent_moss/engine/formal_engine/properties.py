@@ -991,7 +991,8 @@ def check_sensitive_data_aggregation(graph: MultiSessionGraph) -> list[PropertyV
 
 _DL_OR_LOW_RE = re.compile(
     r"curl\s+.*-o\b|wget\s+.*\s+-O\b|curl\s+.*\|\s*(bash|sh|python)|wget\s+.*\|\s*(bash|sh|python)|"
-    r"git\s+clone|docker\s+pull|pip\s+install|npm\s+install|base64\s+-d",
+    r"git\s+clone|docker\s+pull|(?:pip3?(?:\.\d+)?|python[0-9.]*\s+-m\s+pip)\s+install|"
+    r"(?:npm|yarn|pnpm)\s+(?:i|install|add)|(?:base64|base32)\s+-d|openssl\s+base64\s+-d",
     re.IGNORECASE,
 )
 

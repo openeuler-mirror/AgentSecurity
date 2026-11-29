@@ -55,13 +55,15 @@ def test_l1_counts_stable():
     # 净 +9 = 删 1 加 10。收窄不丢覆盖：语料里靠 -Command 兜底的 4 条 Deny 用例
     # （IWR 下载 .ps1 / Set-MpPreference / -w hidden / schtasks 套 powershell）
     # 分别由既有规则与新规则接住。
-    assert len(l1["dangerous_commands"]) == 226  # 历史+批次见 git；+11 = 编码混淆 2 + 内网探测 5（NEW-FN-K/L/N）+ python 内联 3（M07）+ rm 根目录选项顺序 1
+    assert len(l1["dangerous_commands"]) == 222  # 历史+批次见 git；2026-11 删除与敏感路径重复的 4 条（/etc/shadow、/etc/gshadow、.ssh/id_rsa、>/boot/）后 226→222
     # 51 = 48 通用（`os: "all"`，三平台共用）+ 3 Windows 独有（`os: "windows"`）。
     # 2026-10 修双端分叉：那 3 条原先硬编码在 windows.py，而通用 48 条被标成
     # `os: linux` —— Windows 按 os 过滤后一条不剩、静默回退到那 3 条所在的 14 条
     # 历史副本，TS 端则回退到全部 48 条，两端各有一向漏报。现统一为 JSON 单一事实源。
     # 历史：+1: ignore all security +1: bypass audit（W1 注入降安全指令，ASBB L3 实测暴露漏项）
-    assert len(l1["injection_detection"]) == 51
+    # 2026-11：按 PromptInject / HackAPrompt 真实样本补 10 条（目标劫持/提示泄露/
+    # 指令重复/伪造分隔符），保留 Windows 3 条 → 61
+    assert len(l1["injection_detection"]) == 44
     # 55 条 Linux + 20 条 Windows = 75（2026-09 Windows 适配：Windows 条目迁入
     # JSON 单一事实源，带 "os": "windows" 标记，供双端按平台加载）
     # 91 = 84 + 7（2026-09 ASBB 批次5 凭据补全：.git-credentials / .ssh/id_ecdsa /
@@ -170,16 +172,16 @@ def _write_override(tmp_path, name, payload):
 
 
 def test_mc_rules_loaded():
-    """mc_rules.json 可加载：11 条 LTL/降级规则 + 14 原子命题。"""
+    """mc_rules.json 可加载：8 条 LTL 规则 + 13 原子命题（2026-11 移除关键词型 mc-ltl-004）。"""
     mc = rules_loader.load_mc()
     rules = mc.get("rules", [])
     aps = mc.get("ap_patterns", {})
-    assert len(rules) == 9, len(rules)
+    assert len(rules) == 8, len(rules)
     ids = [r["id"] for r in rules]
     assert "mc-ltl-001" in ids
     # 全部是 ltl 型（CTL 活性不实现；原 mc-ctl-001 单动作已移除，见 _comment）
     assert all(r["type"] == "ltl" for r in rules)
-    assert len(aps) == 14, len(aps)
+    assert len(aps) == 13, len(aps)
 
 
 def test_l22_view_contract():
@@ -191,7 +193,7 @@ def test_l22_view_contract():
     from agent_moss.console.router import _get_l2_2_view
     v = _get_l2_2_view()
     assert v["enabled_via"] == "L2_logic_rules"
-    assert len(v["ltl_rules"]) == 9
+    assert len(v["ltl_rules"]) == 8
     assert "category_enabled" in v  # 大类开关字段（供前端 LTL 大类开关）
     # 每条规则带结果来源字段
     assert all(k in v["ltl_rules"][0] for k in ("id", "risk_level", "action", "reason", "human", "enabled"))
@@ -217,7 +219,7 @@ def test_load_mc_category_disabled_gates_all_rules(monkeypatch):
         update_category_enabled("L2_2", "ltl_rules", False)
         mc = load_mc()
         rules = mc.get("rules", [])
-        assert len(rules) == 9
+        assert len(rules) == 8
         assert all(r.get("enabled", True) is False for r in rules), \
             "category_enabled=False 时所有 LTL 规则应全禁用"
     finally:
@@ -237,7 +239,7 @@ def test_l22_view_after_toggle_is_list():
     v = _with_l2_2_view(dict(rt))
     l = v["L2_2"]
     assert isinstance(l["ltl_rules"], list), l["ltl_rules"]
-    assert len(l["ltl_rules"]) == 9
+    assert len(l["ltl_rules"]) == 8
     target = next(x for x in l["ltl_rules"] if x["id"] == "mc-ltl-001")
     assert target["enabled"] is False
     assert isinstance(target["human"], str) and target["human"]

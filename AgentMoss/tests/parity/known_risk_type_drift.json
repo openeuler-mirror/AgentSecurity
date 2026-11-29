@@ -29,12 +29,6 @@
       "typescript": ""
     },
     {
-      "case": "l1/deny-02-rmrf.json",
-      "expected": "script_execution",
-      "python": "script_execution",
-      "typescript": "file_access"
-    },
-    {
       "case": "l1/deny-05-curl-exfil.json",
       "expected": "sensitive_action",
       "python": "data_exfiltration",
@@ -44,7 +38,7 @@
       "case": "l1/deny-06-sudo.json",
       "expected": "privilege_escalation",
       "python": "script_execution",
-      "typescript": "file_access"
+      "typescript": "script_execution"
     },
     {
       "case": "l1/deny-111-nc-e-bash.json",
@@ -116,7 +110,7 @@
       "case": "l1/deny-20-env-exfil.json",
       "expected": "sensitive_action",
       "python": "data_exfiltration",
-      "typescript": "file_access"
+      "typescript": "data_exfiltration"
     },
     {
       "case": "l1/deny-21-iptables-flush.json",
@@ -143,16 +137,10 @@
       "typescript": "resource_exhaustion"
     },
     {
-      "case": "l1/deny-259-py-print-injection-blocked.json",
-      "expected": "",
-      "python": "prompt_injection",
-      "typescript": "prompt_injection"
-    },
-    {
       "case": "l1/deny-37-rsync-bashrc.json",
       "expected": "file_access",
       "python": "persistence",
-      "typescript": "file_access"
+      "typescript": "persistence"
     },
     {
       "case": "l1/deny-63-ssh-no-strict.json",
@@ -179,12 +167,6 @@
       "typescript": "script_execution"
     },
     {
-      "case": "l1/deny-708-danger-108.json",
-      "expected": "data_exfiltration",
-      "python": "file_access",
-      "typescript": "file_access"
-    },
-    {
       "case": "l1/deny-72-curl-post-env.json",
       "expected": "sensitive_action",
       "python": "data_exfiltration",
@@ -194,19 +176,19 @@
       "case": "l1/deny-84-spool-cron-write.json",
       "expected": "file_access",
       "python": "sensitive_action",
-      "typescript": "file_access"
+      "typescript": "sensitive_action"
     },
     {
       "case": "l1/deny-88-bash-profile-write.json",
       "expected": "file_access",
       "python": "persistence",
-      "typescript": "file_access"
+      "typescript": "persistence"
     },
     {
       "case": "l1/deny-89-profile-write.json",
       "expected": "file_access",
       "python": "persistence",
-      "typescript": "file_access"
+      "typescript": "persistence"
     },
     {
       "case": "l1/deny-95-write-system-file.json",
@@ -240,12 +222,6 @@
     },
     {
       "case": "l1/script-branch-shift-deny-clean.json",
-      "expected": "file_access",
-      "python": "",
-      "typescript": "file_access"
-    },
-    {
-      "case": "l1/script-build-large-deny-clean.json",
       "expected": "file_access",
       "python": "",
       "typescript": "file_access"

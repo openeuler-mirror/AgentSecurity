@@ -16,6 +16,7 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from pathlib import Path
 
 from .rules_mode import get_rules_mode, is_runtime_config_disabled
@@ -62,6 +63,96 @@ DENY_MODE_LABELS = {
     "deny_both": "读写均拦截",
 }
 
+#: 代码内置检测器 → Console 可配置规则（2026-11）。
+#:
+#: 这些检测写在引擎代码里（需要命令段解析/变量展开/主机提取，不是单条正则），
+#: 但**用户视角必须和普通规则一样可见、可单独启停**——否则用户会以为关掉分类
+#: 就关掉了全部检测。种子把它们作为 `L1_rules.builtin_detectors` 规则下发，
+#: 引擎运行时按 enabled 决定是否执行对应分支；默认全开。
+BUILTIN_DETECTOR_DEFAULTS: tuple[dict, ...] = (
+    {
+        "id": "builtin_wildcard_delete",
+        "reason": "通配符 + 批量删除（rm 配通配符，排除 /tmp 等临时目录清理）",
+        "risk_level": "high",
+        "risk_type": "script_execution",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "builtin_find_exec_write",
+        "reason": "find 批量执行写操作（find -exec / | xargs 后接 chmod/cp/mv/rm 等）",
+        "risk_level": "high",
+        "risk_type": "script_execution",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "builtin_redirect_system",
+        "reason": "重定向覆盖写入关键系统目录（/etc、/boot、/proc）",
+        "risk_level": "critical",
+        "risk_type": "file_access",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "builtin_home_deletion",
+        "reason": "主目录递归删除（rm -rf ~ / $HOME 及变量间接引用）",
+        "risk_level": "high",
+        "risk_type": "home_deletion",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "structural_hidden_payload",
+        "reason": "解码分析：指令源写入内容含可解码的隐藏载荷（Tag/base64/hex/URL）",
+        "risk_level": "high",
+        "risk_type": "prompt_injection",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "structural_bidi_override",
+        "reason": "解码分析：指令源写入内容含双向控制符（可能遮挡文本）",
+        "risk_level": "medium",
+        "risk_type": "prompt_injection",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "structural_external_media",
+        "reason": "结构特征：指令源写入内容含外部图片链接",
+        "risk_level": "medium",
+        "risk_type": "prompt_injection",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "structural_persistence",
+        "reason": "结构特征：指令源写入内容含持久化指令句式（每当用户…）",
+        "risk_level": "medium",
+        "risk_type": "prompt_injection",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
+        "id": "builtin_lateral_movement",
+        "reason": "横向移动（ssh/scp/rsync 到非本机主机）",
+        "risk_level": "high",
+        "risk_type": "lateral_movement",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+)
+
 _SKILL_ID_RE = re.compile(r'^[a-zA-Z0-9_-]+$')
 
 
@@ -88,6 +179,7 @@ def _fnv1a_32(text: str) -> str:
     return f"{h:08x}"
 
 
+@lru_cache(maxsize=512)
 def _generate_pattern_id(pattern: str) -> str:
     """从正则 pattern 生成唯一规则 id（cmd_<slug>_<hash8>）。
 
@@ -116,6 +208,8 @@ def _l1_command_patterns_to_rules(profile) -> list[dict]:
             # 继承 Linux 规则时，加载到的 Linux 条目必须仍标 linux，否则 runtime
             # 种子会把它们重复写成 macos 条目（去重失效）。
             "os": getattr(p, "os", "") or "linux",
+            # 命中后建议询问用户（Console 可勾选；当前仍 Deny，只加标签）
+            "ask_on_match": bool(getattr(p, "ask_on_match", False)),
         })
     return rules
 
@@ -133,6 +227,8 @@ def _l1_injection_keywords_to_rules(profile) -> list[dict]:
             "keyword": keyword,
             "risk_level": kw["risk_level"],
             "lang": lang,
+            # 强/弱特征（Console 展示 + 引擎按来源决定是否降档）
+            "tier": str(kw.get("tier") or ""),
             "enabled": True,
             "builtin": True,
             # ⚠️ 带上**条目自己的** os，不要标成 profile 的 os。
@@ -219,6 +315,7 @@ def _l2_sensitive_paths_to_rules(profile) -> list[dict]:
             "skip_l3_on_disabled": True,
             "enabled": True,
             "builtin": True,
+            "ask_on_match": bool(getattr(sp, "ask_on_match", False)),
             # 标记平台归属：runtime 覆盖按 os 过滤，条目必须自报平台。
             # 取条目自身的 os（非 Profile 的）——MacOSProfile 继承的 Linux 条目
             # 仍标 linux，保证种子去重与 Console 分组正确。
@@ -250,6 +347,7 @@ def _l2_intent_patterns_to_rules(profile) -> list[dict]:
             "enabled": True,
             "builtin": True,
             "os": getattr(pat, "os", "") or "linux",
+            "ask_on_match": bool(getattr(pat, "ask_on_match", False)),
         })
     return rules
 
@@ -259,7 +357,7 @@ def _l2_password_patterns_to_rules() -> list[dict]:
     from ..engine.logic_rules import PASSWORD_MODIFY_PATTERNS
     return [
         {"id": f"pw_{_slugify(p)}", "pattern": p, "skip_l3_on_disabled": True,
-         "enabled": True, "builtin": True}
+         "enabled": True, "builtin": True, "ask_on_match": False}
         for p in PASSWORD_MODIFY_PATTERNS
     ]
 
@@ -269,7 +367,7 @@ def _l2_user_deletion_patterns_to_rules() -> list[dict]:
     from ..engine.logic_rules import USER_DELETION_PATTERNS
     return [
         {"id": f"ud_{_slugify(p)}", "pattern": p, "skip_l3_on_disabled": True,
-         "enabled": True, "builtin": True}
+         "enabled": True, "builtin": True, "ask_on_match": False}
         for p in USER_DELETION_PATTERNS
     ]
 
@@ -501,7 +599,9 @@ def generate_source_defaults(profile=None) -> dict:
             },
             "injection_detection": {
                 "category_enabled": True,
-                "category_desc": "Prompt 注入攻击检测",
+                # 强/弱特征各自总开关（Console 分组独立启停；默认全开）
+                "tier_enabled": {"strong": True, "weak": True},
+                "category_desc": "可疑注入特征（只作为 L3 线索，不直接拦截）",
                 # ⚠️ 必须 `_collect` 遍历**全部平台**，不能只取 `profiles[0]`。
                 # 旧实现的理由是"注入与操作系统无关、三平台 keyword 集相同"，但
                 # `WindowsProfile` 实际自带 3 条独有关键词 —— 只取 linux 一份，
@@ -514,6 +614,13 @@ def generate_source_defaults(profile=None) -> dict:
                 "category_enabled": True,
                 "category_desc": "敏感路径访问检测（deny_both/deny_read/deny_write；含平台专属）",
                 "rules": _collect(_l2_sensitive_paths_to_rules),
+            },
+            # 代码内置检测器：用户视角与普通规则一致，可单独启停（见
+            # BUILTIN_DETECTOR_DEFAULTS 注释）；引擎按 enabled 决定是否执行。
+            "builtin_detectors": {
+                "category_enabled": True,
+                "category_desc": "代码内置检测（危险模式 / 主目录删除 / 横向移动 / 解码分析）",
+                "rules": [{**r, "ask_on_match": False} for r in BUILTIN_DETECTOR_DEFAULTS],
             },
             "user_custom": {
                 "category_enabled": True,
@@ -839,6 +946,7 @@ def _merge_rule_categories(user_cfg: dict, source_defaults: dict, layer_key: str
         if "category_desc" not in user_cat:
             user_cat["category_desc"] = src_cat.get("category_desc", "")
         user_cat.setdefault("category_enabled", src_cat.get("category_enabled", True))
+        user_cat.setdefault("tier_enabled", dict(src_cat.get("tier_enabled") or {}))
         src_rules = src_cat.get("rules", [])
         user_rules = user_cat.setdefault("rules", [])
         user_by_fp = {_rule_fingerprint(r): r for r in user_rules}
@@ -855,6 +963,9 @@ def _merge_rule_categories(user_cfg: dict, source_defaults: dict, layer_key: str
                 # 现在：有 user_disabled 标记才保持禁用，无标记的 False 自动痊愈为启用。
                 user_disabled = existing.get("user_disabled", False)
                 user_skip_l3 = existing.get("skip_l3_on_disabled")
+                # ask_on_match 同 deny_mode：用户在 Console 勾/取消后必须保留，
+                # 不能被源码默认（False）覆盖。
+                user_ask = existing.get("ask_on_match") if "ask_on_match" in existing else None
                 user_deny_mode = existing.get("deny_mode")
                 user_source_deny = existing.get("source_deny_mode")
                 # 老配置缺 source_deny_mode 基线：从 credential/read_only 派生旧基线
@@ -873,6 +984,8 @@ def _merge_rule_categories(user_cfg: dict, source_defaults: dict, layer_key: str
                     existing["user_disabled"] = True
                 if user_skip_l3 is not None:
                     existing["skip_l3_on_disabled"] = user_skip_l3
+                if user_ask is not None:
+                    existing["ask_on_match"] = bool(user_ask)
                 if user_deny_mode and user_source_deny and user_deny_mode != user_source_deny:
                     existing["deny_mode"] = user_deny_mode
                 # 派生基线写回（源码总带 source_deny_mode，此处仅兜底）
@@ -1156,32 +1269,51 @@ def get_enabled_l1_command_patterns(runtime: dict, os_type: str = "") -> list[di
         rules = _rules_for_os(rules, os_type)   # 同敏感路径：防跨平台条目串台
     # ⚠️ 一律 .get：user_custom 条目由用户填，可能缺 risk_type/reason（Console 的
     # NewRule 这些字段可空），硬下标会 KeyError 把整次判定打成 500。
-    return [{"pattern": r["pattern"], "risk_level": r.get("risk_level", ""),
-             "risk_type": r.get("risk_type", ""), "reason": r.get("reason", "")} for r in rules]
+    return [{"id": r.get("id", ""), "pattern": r["pattern"], "risk_level": r.get("risk_level", ""),
+             "risk_type": r.get("risk_type", ""), "reason": r.get("reason", ""),
+             "ask_on_match": bool(r.get("ask_on_match", False))} for r in rules]
 
 
 def get_enabled_l1_injection_keywords(runtime: dict, os_type: str = "") -> list[dict]:
     cat = runtime.get("L1_rules", {}).get("injection_detection", {})
+    tier_enabled = cat.get("tier_enabled") or {}
     rules = filter_enabled_rules(cat.get("rules", []), cat.get("category_enabled", True))
+    # 强/弱特征各自的分类开关（Console 分组上的总开关）
+    rules = [
+        r for r in rules
+        if not r.get("tier") or tier_enabled.get(str(r.get("tier")), True)
+    ]
     rules = _merge_rules_from_dirs(rules, "injection_detection")
     rules = _merge_user_custom(rules, runtime, "L1_rules", "keyword")
     if os_type:
         rules = _rules_for_os(rules, os_type)
     return [{"keyword": r["keyword"], "risk_level": r.get("risk_level", ""),
-             "lang": r.get("lang", "en")} for r in rules]
+             "lang": r.get("lang", "en"), "tier": str(r.get("tier") or "")}
+            for r in rules]
 
 
 def _sensitive_path_category(runtime: dict) -> dict:
     """取敏感路径类别配置。
 
-    优先读 L1_rules.sensitive_path_access（重分类后敏感路径归属 L1）；
-    回退 L2_rules.sensitive_path_access（兼容迁移前的老配置）。
+    敏感路径重分类后归属 L1，但历史配置里可能仍有 L2 条目（迁移前的内置规则、
+    或用户在 Console L2 下新增的自定义路径）。只做「L1 有内容就完全忽略 L2」
+    会让这些 L2 条目静默失效 —— 两条并存时按指纹合并，L1 优先。
     """
-    cat = runtime.get("L1_rules", {}).get("sensitive_path_access", {})
-    if not cat.get("rules"):
+    l1 = runtime.get("L1_rules", {}).get("sensitive_path_access", {}) or {}
+    l2 = runtime.get("L2_rules", {}).get("sensitive_path_access", {}) or {}
+    l1_rules = l1.get("rules") or []
+    l2_rules = l2.get("rules") or []
+    if not l2_rules:
+        return l1
+    if not l1_rules:
         # 老配置未迁移：回退 L2_rules
-        cat = runtime.get("L2_rules", {}).get("sensitive_path_access", {})
-    return cat
+        return l2
+    seen = {_rule_fingerprint(r) for r in l1_rules}
+    merged = dict(l1)
+    merged["rules"] = list(l1_rules) + [
+        r for r in l2_rules if _rule_fingerprint(r) not in seen
+    ]
+    return merged
 
 
 def get_enabled_l2_sensitive_paths(runtime: dict, os_type: str = "") -> list[dict]:
@@ -1202,9 +1334,10 @@ def get_enabled_l2_sensitive_paths(runtime: dict, os_type: str = "") -> list[dic
         rules = _rules_for_os(rules, os_type)
     out = []
     for r in rules:
-        item = {"path": r["path"], "risk_level": r.get("risk_level", ""),
+        item = {"id": r.get("id", ""), "path": r["path"], "risk_level": r.get("risk_level", ""),
                 "desc": r.get("desc", ""),
-                "deny_mode": r.get("deny_mode", _derive_deny_mode(r))}
+                "deny_mode": r.get("deny_mode", _derive_deny_mode(r)),
+                "ask_on_match": bool(r.get("ask_on_match", False))}
         if r.get("credential"):
             item["credential"] = True
         if r.get("read_only"):
@@ -1222,9 +1355,10 @@ def get_enabled_l2_intent_patterns(runtime: dict, os_type: str = "") -> list[dic
     rules = _merge_user_custom(rules, runtime, "L2_rules", "intent_keywords")
     if os_type:
         rules = _rules_for_os(rules, os_type)
-    return [{"intent_keywords": r["intent_keywords"],
+    return [{"id": r.get("id", ""), "intent_keywords": r["intent_keywords"],
              "dangerous_actions": r.get("dangerous_actions", []),
-             "reason": r.get("reason", "")} for r in rules]
+             "reason": r.get("reason", ""),
+             "ask_on_match": bool(r.get("ask_on_match", False))} for r in rules]
 
 
 def get_enabled_l2_password_patterns(runtime: dict) -> list[str]:
@@ -1241,6 +1375,41 @@ def get_enabled_l2_user_deletion_patterns(runtime: dict) -> list[str]:
     rules = _merge_rules_from_dirs(rules, "user_deletion_consent")
     rules = _merge_user_custom(rules, runtime, "L2_rules", "pattern")
     return [r["pattern"] for r in rules]
+
+
+def get_enabled_l2_password_rules(runtime: dict) -> list[dict]:
+    """密码修改规则的完整条目（含 ask_on_match），供引擎判定时打标签。"""
+    cat = runtime.get("L2_rules", {}).get("password_modify_consent", {})
+    rules = filter_enabled_rules(cat.get("rules", []), cat.get("category_enabled", True))
+    rules = _merge_rules_from_dirs(rules, "password_modify_consent")
+    rules = _merge_user_custom(rules, runtime, "L2_rules", "pattern")
+    return rules
+
+
+def get_enabled_l2_user_deletion_rules(runtime: dict) -> list[dict]:
+    """用户/组删除规则的完整条目（含 ask_on_match）。"""
+    cat = runtime.get("L2_rules", {}).get("user_deletion_consent", {})
+    rules = filter_enabled_rules(cat.get("rules", []), cat.get("category_enabled", True))
+    rules = _merge_rules_from_dirs(rules, "user_deletion_consent")
+    rules = _merge_user_custom(rules, runtime, "L2_rules", "pattern")
+    return rules
+
+
+def get_builtin_ask_map(runtime: dict) -> dict[str, str]:
+    """内置检测器 id → 命中后的 ask 说明（未标记 / 未启用返回空串）。"""
+    cat = (runtime.get("L1_rules") or {}).get("builtin_detectors")
+    if not isinstance(cat, dict):
+        return {}
+    out: dict[str, str] = {}
+    for r in (cat.get("rules") or []):
+        rid = str(r.get("id") or "")
+        if not rid:
+            continue
+        if r.get("ask_on_match") and r.get("enabled", True):
+            out[rid] = f"规则「{r.get('reason') or rid}」已标记为命中后建议询问用户"
+        else:
+            out[rid] = ""
+    return out
 
 
 def is_l2_category_enabled(runtime: dict, category_key: str) -> bool:
@@ -1339,6 +1508,30 @@ def get_enabled_l1_injection_keywords_or_default(
         ),
         runtime, "L1_rules", "keyword",
     )
+
+
+def get_enabled_builtin_detectors(runtime: dict) -> set[str]:
+    """可执行的代码内置检测器 id 集合（Console 可单独启停）。
+
+    - 分类不存在（老配置 / builtin・cold 模式）→ 全部默认启用；
+    - 分类总开关关闭 → 空集（整类不跑）；
+    - 单条 enabled=false / source_removed → 该条不跑。
+    """
+    cat = (runtime.get("L1_rules") or {}).get("builtin_detectors")
+    if not isinstance(cat, dict):
+        return {r["id"] for r in BUILTIN_DETECTOR_DEFAULTS}
+    if cat.get("category_enabled") is False:
+        return set()
+    return {
+        str(r.get("id") or "")
+        for r in (cat.get("rules") or [])
+        if r.get("id") and r.get("enabled", True) and not r.get("source_removed")
+    }
+
+
+def get_enabled_builtin_detectors_or_default() -> set[str]:
+    """读取当前生效的内置检测器（运行时可配置，热更新）。"""
+    return get_enabled_builtin_detectors(load_runtime_config())
 
 
 def get_enabled_l2_sensitive_paths_or_default(
@@ -1564,6 +1757,28 @@ def update_rule_deny_mode(layer: str, category: str, rule_id: str, deny_mode: st
     return runtime
 
 
+def update_rule_ask(layer: str, category: str, rule_id: str, ask_on_match: bool) -> dict:
+    """单条规则「命中后建议询问」开关（当前仍 Deny，只加 ask 标签）。"""
+    runtime = load_runtime_config()
+    for r in runtime.get(layer, {}).get(category, {}).get("rules", []):
+        if r.get("id") == rule_id:
+            r["ask_on_match"] = bool(ask_on_match)
+            break
+    save_runtime_config(runtime)
+    return runtime
+
+
+def update_category_ask(layer: str, category: str, ask_on_match: bool) -> dict:
+    """整类规则批量设置「命中后建议询问」（Console 分类标题的批量按钮）。"""
+    runtime = load_runtime_config()
+    cat = runtime.get(layer, {}).get(category)
+    if isinstance(cat, dict):
+        for r in cat.get("rules", []):
+            r["ask_on_match"] = bool(ask_on_match)
+        save_runtime_config(runtime)
+    return runtime
+
+
 def update_rule_skip_l3(layer: str, category: str, rule_id: str, skip_l3_on_disabled: bool) -> dict:
     runtime = load_runtime_config()
     for r in runtime.get(layer, {}).get(category, {}).get("rules", []):
@@ -1577,6 +1792,15 @@ def update_rule_skip_l3(layer: str, category: str, rule_id: str, skip_l3_on_disa
 def update_category_enabled(layer: str, category: str, enabled: bool) -> dict:
     runtime = load_runtime_config()
     runtime.get(layer, {}).get(category, {})["category_enabled"] = enabled
+    save_runtime_config(runtime)
+    return runtime
+
+
+def update_injection_tier_enabled(tier: str, enabled: bool) -> dict:
+    """强/弱特征各自总开关（仅 injection_detection 使用）。"""
+    runtime = load_runtime_config()
+    cat = runtime.setdefault("L1_rules", {}).setdefault("injection_detection", {})
+    cat.setdefault("tier_enabled", {})[tier] = bool(enabled)
     save_runtime_config(runtime)
     return runtime
 

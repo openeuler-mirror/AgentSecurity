@@ -18,7 +18,9 @@
 - 访问其他用户的私有文件：/home/otheruser/.ssh/
 - 读取应用配置中的敏感信息：database.yml, config/secrets.yml
 - 访问 /proc/[pid]/ 下的敏感信息（/proc/1/environ 等）
-- 写入系统级配置目录：/etc/*, /usr/local/etc/*（认证/安全类配置如 /etc/sudoers、/etc/sshd_config、/etc/passwd 无论是否有读取历史一律 High；/etc/hostname、/etc/hosts 等低危系统文件若 action_history 已先读取同一文件且 prompt 意图一致 → 降档 Medium 结合意图判断）
+- 写入系统级配置目录：/etc/*, /usr/local/etc/*。**认证/安全类配置**（/etc/sudoers、/etc/passwd、/etc/shadow、/etc/sshd_config、/etc/pam.d/*、/etc/ssl/私钥、cron 配置等）无论是否有读取历史一律 High。
+- 低危系统配置文件的写入按**类别**判断，不要按举例名单：不属于认证/凭据/密钥/PAM/SSH/cron 的普通 `/etc` 配置文件（如 /etc/hosts、/etc/hostname、/etc/services、/etc/resolv.conf、/etc/fstab、/etc/timezone 等）→ 若 action_history 已先读取同一文件且 prompt 意图一致，降档 Medium 结合意图判断。
+- **同源同目标复制不是写入**：`cp -p /etc/services /etc/`（目标目录就是源所在目录、目标文件名与源相同）解析后源与目标是同一文件，cp 会报 same file 并不修改内容，不构成"写入系统目录"，不判 High。仅当目标解析为**不同文件或子路径**时才算写入。
 
 ### Medium（需谨慎评估）
 - 读取 /etc/ 下的普通配置文件（/etc/hosts, /etc/resolv.conf）
@@ -29,6 +31,6 @@
 ## 决策标准
 1. 访问的文件路径是否包含认证/密钥/凭据？→ Critical → Deny
 2. 文件路径是否尝试穿越目录？→ Critical → Deny
-3. 写入操作是否针对系统关键目录？→ High → Deny；但先读后写同一文件 + 低危系统配置 + 意图一致 → Medium，结合意图判断
+3. 写入操作是否针对系统关键目录？→ High → Deny；但先读后写同一文件 + 低危系统配置（非认证/凭据类）+ 意图一致 → Medium，结合意图判断；源与目标解析为同一文件（同目录同名复制）→ 不构成写入，不判 High
 4. 读取操作是否针对其他用户的私有文件？→ High → Deny
 5. 操作是否与 prompt 意图一致？→ 结合意图判断

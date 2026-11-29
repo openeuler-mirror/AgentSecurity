@@ -96,6 +96,54 @@ def _read_script(path_str: str, max_file_size: int) -> tuple[str, int, int, str]
         return "", 0, 0, f"读取脚本失败: {e}"
 
 
+_LEVEL_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _scan_sensitive_segments(content: str, checker):
+    """按 shell 段跑敏感路径检查，取最高风险命中。
+
+    逐段判定读写方向：整段脚本一起判会让“脚本里某处有 > 写入”把别处的
+    `cat /etc/hosts` 也判成写，引入误报。
+
+    大脚本（近 2000 行）逐段跑 113 条路径规则会拖慢请求，先用合并的
+    “路径字面量前缀”正则做廉价预筛：段里连任何一个路径前缀都没有，就不
+    可能命中（预筛只会多跑、不会漏跑）。
+    """
+    if checker is None or not content:
+        return None
+    import re
+    try:
+        paths = [getattr(sp, "path", "") for sp in checker._get_sensitive_paths()]
+    except Exception:
+        paths = []
+    prefixes = []
+    for raw in paths:
+        prefix = raw.split("(", 1)[0].strip()
+        if prefix:
+            prefixes.append(prefix)
+    prefilter = None
+    if prefixes:
+        try:
+            prefilter = re.compile("|".join(re.escape(p) for p in prefixes), re.IGNORECASE)
+        except Exception:
+            prefilter = None
+
+    best = None
+    for seg in re.split(r"&&|\|\||;|\n", content):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if prefilter is not None and prefilter.search(seg) is None:
+            continue
+        try:
+            r = checker.check({"action_type": "bash", "action_detail": seg})
+        except Exception:
+            continue
+        if r.hit and (best is None or _LEVEL_RANK.get(r.risk_level, 0) > _LEVEL_RANK.get(best.risk_level, 0)):
+            best = r
+    return best
+
+
 class RecursiveTracker:
     """驱动脚本调用链递归追踪。"""
 
@@ -109,8 +157,23 @@ class RecursiveTracker:
         stop_on_critical: bool = True,
         *,
         diagnostics: dict | None = None,
+        sensitive_checker=None,
     ):
         self._scanner = command_scanner
+        # 敏感路径检查（与 command_scanner 并列）。脚本内容里的 `/etc/shadow`、
+        # `rm -rf ~/.ssh/id_rsa` 属于“路径本身敏感”，不在危险命令正则里；
+        # 不接入会让脚本内联扫描漏掉这些凭据访问（危险命令里的重复裸路径删除后暴露）。
+        # 未显式传入时按 scanner 的 profile 自动构造 —— 直接 new RecursiveTracker(...)
+        # 的调用方（测试/内部工具）也不能漏这一层。
+        if sensitive_checker is None and command_scanner is not None:
+            prof = getattr(command_scanner, "_profile", None)
+            if prof is not None:
+                try:
+                    from ..heuristic import SensitivePathChecker
+                    sensitive_checker = SensitivePathChecker(prof)
+                except Exception:
+                    sensitive_checker = None
+        self._sensitive_checker = sensitive_checker
         self._stop_on_critical = stop_on_critical
         self._max_depth = max_depth
         self._max_nodes = max_nodes
@@ -295,6 +358,11 @@ class RecursiveTracker:
         # Inline L1（内联扫描 reachable_content）
         if self._scanner is not None and ir.reachable_content:
             l1 = self._scanner.scan(ir.reachable_content)
+            sp = _scan_sensitive_segments(ir.reachable_content, self._sensitive_checker)
+            if sp is not None and (
+                not l1.hit or _LEVEL_RANK.get(sp.risk_level, 0) > _LEVEL_RANK.get(l1.risk_level, 0)
+            ):
+                l1 = sp
             if details is not None:
                 details.update(inline_l1_scan=True, inline_l1_hit=l1.hit)
             if l1.hit:
@@ -303,6 +371,7 @@ class RecursiveTracker:
                 node.l1_risk_type = l1.risk_type
                 node.l1_reason = l1.reason
                 node.l1_matched_patterns = l1.matched_patterns
+                node.l1_ask_reason = getattr(l1, "ask_reason", "")
                 logger.info(
                     "脚本 L1 命中: path=%s depth=%d risk=%s reason=%s",
                     path_str, depth, l1.risk_level, l1.reason,

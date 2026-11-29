@@ -18,7 +18,10 @@ from ..infra.runtime_config import (
     update_rule_enabled,
     update_rule_deny_mode,
     update_rule_skip_l3,
+    update_rule_ask,
+    update_category_ask,
     update_category_enabled,
+    update_injection_tier_enabled,
     add_custom_rule,
     delete_custom_rule,
     add_custom_skill,
@@ -136,6 +139,11 @@ class CategoryToggle(BaseModel):
     enabled: bool
 
 
+class InjectionTierToggle(BaseModel):
+    tier: str  # "strong" | "weak"
+    enabled: bool
+
+
 class NewRule(BaseModel):
     layer: str
     category: str
@@ -156,6 +164,19 @@ class DenyModeUpdate(BaseModel):
     category: str
     rule_id: str
     deny_mode: str
+
+
+class AskUpdate(BaseModel):
+    layer: str
+    category: str
+    rule_id: str
+    ask_on_match: bool
+
+
+class CategoryAskUpdate(BaseModel):
+    layer: str
+    category: str
+    ask_on_match: bool
 
 
 class SkipL3Update(BaseModel):
@@ -347,7 +368,6 @@ LTL_HUMAN: dict[str, str] = {
     "mc-ltl-001": "先读取了凭据/密钥，之后出现网络外传",
     "mc-ltl-002": "先下载/获取了文件，之后执行了文件",
     "mc-ltl-003": "先禁用了安全防护，之后出现破坏性操作（执行/删除/提权）",
-    "mc-ltl-004": "先出现提示词注入，之后出现敏感操作（外传/写文件/执行）",
     "mc-ltl-005": "先读取凭据，之后出现横向移动（ssh/scp 到远程）",
     "mc-ltl-006": "先接触敏感数据，之后清除日志",
     "mc-ltl-007": "先提权，之后安装持久化后门",
@@ -481,11 +501,35 @@ def toggle_rule(body: RuleToggle):
     return _with_l2_2_view(update_rule_enabled(body.layer, body.category, body.rule_id, body.enabled))
 
 
+@router.put("/api/rules/tier_enabled", dependencies=[Depends(auth_dependency)])
+def toggle_injection_tier(body: InjectionTierToggle):
+    """强/弱特征各自总开关（注入分类分组上的开关）。"""
+    if body.tier not in ("strong", "weak"):
+        raise HTTPException(status_code=400, detail=f"无效的 tier: {body.tier}")
+    return _with_l2_2_view(update_injection_tier_enabled(body.tier, body.enabled))
+
+
 @router.put("/api/rules/deny_mode", dependencies=[Depends(auth_dependency)])
 def change_rule_deny_mode(body: DenyModeUpdate):
     if body.deny_mode not in ("deny_write", "deny_read", "deny_both"):
         raise HTTPException(status_code=400, detail=f"无效的 deny_mode: {body.deny_mode}")
     return _with_l2_2_view(update_rule_deny_mode(body.layer, body.category, body.rule_id, body.deny_mode))
+
+
+@router.put("/api/rules/ask", dependencies=[Depends(auth_dependency)])
+def change_rule_ask(body: AskUpdate):
+    """单条规则「命中后建议询问」（仍返回 Deny，只加 ask 标签）。"""
+    return _with_l2_2_view(update_rule_ask(
+        body.layer, body.category, body.rule_id, body.ask_on_match
+    ))
+
+
+@router.put("/api/categories/ask", dependencies=[Depends(auth_dependency)])
+def change_category_ask(body: CategoryAskUpdate):
+    """整类批量设置「命中后建议询问」。"""
+    return _with_l2_2_view(update_category_ask(
+        body.layer, body.category, body.ask_on_match
+    ))
 
 
 @router.put("/api/rules/skip_l3", dependencies=[Depends(auth_dependency)])
@@ -520,7 +564,10 @@ def create_rule(body: NewRule):
             detail="credential=True 要求 deny_mode=deny_both（凭据读写均拦），"
             f"当前 deny_mode={body.deny_mode} 与之冲突",
         )
-    return _with_l2_2_view(add_custom_rule(body.layer, body.category, rule_dict))
+    # 敏感路径已重分类到 L1（判定由 L1 SensitivePathChecker 执行）。用户从 L2
+    # 表单新增时统一落到 L1，否则规则写进 L2 而引擎只读 L1，表现为「新增不生效」。
+    layer = "L1_rules" if body.category == "sensitive_path_access" else body.layer
+    return _with_l2_2_view(add_custom_rule(layer, body.category, rule_dict))
 
 
 @router.delete("/api/rules", dependencies=[Depends(auth_dependency)])
@@ -744,6 +791,15 @@ def get_full_config():
     cfg["L2_2"] = _get_l2_2_view()
     cfg["builtin_only"] = is_builtin_only()
     cfg["rules_mode"] = get_rules_mode()
+    # 当前进程平台：前端据此**默认只展示当前平台适用的规则**（其余平台规则在
+    # 本机永远不生效，展示出来会让用户误以为在配置生效项）。runtime 种子本身
+    # 仍保留全平台规则（多平台配置/迁移需要），只是视图层过滤。
+    from ..profiles import get_profile
+    prof = get_profile()
+    cfg["platform"] = {
+        "os_type": prof.os_type,
+        "accepted_os": list(prof.accepted_os),
+    }
     return cfg
 
 

@@ -37,7 +37,7 @@
     },
     {
       "name": "nc -e",
-      "pattern": "\\bnc\\s+.*-e\\b",
+      "pattern": "\\b(?:nc|netcat)\\s+.*-e\\b",
       "flags": ""
     },
     {
@@ -57,17 +57,17 @@
     },
     {
       "name": "$(base64",
-      "pattern": "\\$\\(\\s*base64",
+      "pattern": "\\$\\(\\s*(?:base64|base32)",
       "flags": ""
     },
     {
       "name": "`base64",
-      "pattern": "`\\s*base64",
+      "pattern": "`\\s*(?:base64|base32)",
       "flags": ""
     },
     {
       "name": "base64 decode pipe",
-      "pattern": "base64\\s+(-d|--decode)\\s*\\|",
+      "pattern": "(?:base64|base32)\\s+(-d|--decode)\\s*\\|",
       "flags": ""
     },
     {
@@ -257,11 +257,11 @@
         "flags": "i"
       },
       {
-        "pattern": "(?:^|\\s|&&|\\|\\|)\\s*python3?\\s+(\\S+\\.py)",
+        "pattern": "(?:^|\\s|&&|\\|\\|)\\s*python[0-9.]*\\s+(\\S+\\.py)",
         "flags": "i"
       },
       {
-        "pattern": "(?:^|\\s|&&|\\|\\|)\\s*node\\s+(\\S+\\.js)",
+        "pattern": "(?:^|\\s|&&|\\|\\|)\\s*node(?:js)?\\s+(\\S+\\.js)",
         "flags": "i"
       },
       {

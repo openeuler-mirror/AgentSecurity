@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import platform
 import time
 import logging
 import uuid
@@ -620,10 +619,11 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
 
         # Step 2: OS 自动检测
         if not os_type:
-            os_type = platform.system().lower()
-            # 非 Windows 统一用 linux
-            if os_type != "windows":
-                os_type = "linux"
+            # 统一走 get_profile() 的归一化：Windows→windows、Darwin→macOS、
+            # AGENT_MOSS_OS_TYPE 部署级覆盖（鸿蒙无法通过 platform.system() 识别，
+            # 必须由部署方显式指定）、其余→linux。旧实现把 macOS 也归成 linux，
+            # 导致 macOS/鸿蒙特有规则在调用方未传 os_type 时静默不生效。
+            os_type = get_profile().os_type
 
         # 来源实例：仅用于展示层脱敏（同实例不隐藏），不参与判定。
         instance_id = str(

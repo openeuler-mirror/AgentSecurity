@@ -617,6 +617,8 @@ class _AstProcessCalls:
         while pending:
             node, complete, optional, identity = pending.pop()
             if not complete:
+                if isinstance(node, ast.Constant) or not node._fields:
+                    continue
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     captured[node] = bindings.strings.get(node.id)
                     continue
@@ -685,6 +687,17 @@ class _AstProcessCalls:
                 self.found[node] = calls
 
 
+def _import_statements(tree):
+    # ImportFrom is a statement and cannot occur inside an expression.
+    pending = deque([tree])
+    while pending:
+        node = pending.popleft()
+        if isinstance(node, ast.ImportFrom):
+            yield node
+        elif not isinstance(node, ast.expr):
+            pending.extend(ast.iter_child_nodes(node))
+
+
 def _extract_calls_ast(
     tree: ast.Module, source: str, reachable_lines: set | None = None, *, conditions: dict | None = None,
 ) -> list[ScriptCall]:
@@ -695,7 +708,7 @@ def _extract_calls_ast(
         bindings = _FallbackBindings()
         bindings.cwd = None  # Legacy full-AST calls use the source directory until an explicit change.
         analysis.block(tree.body, bindings)
-    for node in ast.walk(tree):
+    for node in (ast.walk(tree) if analysis.found else _import_statements(tree)):
         if isinstance(node, ast.Call):
             calls.extend(analysis.found.get(node, ()))
         elif isinstance(node, ast.ImportFrom) and node.level:

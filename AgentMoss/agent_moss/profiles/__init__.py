@@ -1,6 +1,7 @@
 """OS Profile 工厂 — 根据操作系统类型获取对应的 Profile 实例"""
 
 import logging
+import os
 import platform
 from .base import OSProfile
 
@@ -32,20 +33,27 @@ def get_profile(os_type: str = "") -> OSProfile:
         OSProfile: 对应操作系统的 Profile 实例
     """
     if not os_type:
-        raw = platform.system().lower()
-        if raw == "windows":
-            os_type = "windows"
-        elif raw == "darwin":
-            os_type = "macos"  # macOS 的 platform.system() 返回 "Darwin"
+        # 部署级覆盖优先：鸿蒙内核下 platform.system() 返回 "Linux"、容器里也可能
+        # 看不到宿主系统，无法靠自动检测区分 → 部署方用 AGENT_MOSS_OS_TYPE 指定
+        # （取值与请求 os_type 一致，支持 hmos/openharmony/hongmeng 别名）。
+        env_os = os.environ.get("AGENT_MOSS_OS_TYPE", "").strip().lower()
+        if env_os:
+            os_type = env_os
         else:
-            os_type = "linux"
-    else:
-        os_type = os_type.strip().lower()
-        # 别名归一化：平台自报名与常见写法统一到规范值
-        if os_type in ("darwin", "mac", "macosx", "osx"):
-            os_type = "macos"
-        if os_type in ("hmos", "openharmony", "hongmeng"):
-            os_type = "harmony"
+            raw = platform.system().lower()
+            if raw == "windows":
+                os_type = "windows"
+            elif raw == "darwin":
+                os_type = "macos"  # macOS 的 platform.system() 返回 "Darwin"
+            else:
+                os_type = "linux"
+    # 别名归一化：请求参数、AGENT_MOSS_OS_TYPE 部署覆盖都要走同一套
+    # （平台自报名与常见写法统一到规范值）。
+    os_type = os_type.strip().lower()
+    if os_type in ("darwin", "mac", "macosx", "osx"):
+        os_type = "macos"
+    if os_type in ("hmos", "openharmony", "hongmeng"):
+        os_type = "harmony"
 
     if os_type not in ("linux", "windows", "macos", "harmony"):
         logger.warning(

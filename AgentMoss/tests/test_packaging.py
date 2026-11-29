@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import fnmatch
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -35,20 +36,46 @@ def _manifest_patterns() -> list[tuple[str, str]]:
     return patterns
 
 
+def _gitignored(rels: list[str]) -> set[str]:
+    """返回被 .gitignore 忽略的路径（相对仓库根）。
+
+    本机调试会留下 ``agent_moss/infra/agent_moss_settings.json`` 等
+    gitignored 运行时文件；它们不会被发布，也不应让打包完整性用例误红。
+    """
+    if not rels:
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "--stdin"],
+            cwd=REPO_ROOT, input="\n".join(rels), text=True,
+            capture_output=True, check=False,
+        )
+    except (OSError, ValueError):
+        return set()
+    return set(proc.stdout.splitlines())
+
+
 def test_manifest_covers_all_data_files():
     """MANIFEST.in 应覆盖 `agent_moss/` 下所有需分发的非 .py 资源文件。
 
     漏覆盖 = sdist/wheel 不带该文件 = 安装后崩溃或功能静默失效。
     新增资源文件（规则/模板/示例配置）时必须同步更新 MANIFEST.in。
+    本机 gitignored 的运行时文件（settings/config）不参与检查。
     """
     patterns = _manifest_patterns()
-    missing: list[str] = []
+    candidates: list[tuple[Path, Path]] = []
     for path in (REPO_ROOT / "agent_moss").rglob("*"):
         if not path.is_file():
             continue
         if "__pycache__" in path.parts or path.suffix in (".py", ".pyc"):
             continue
-        rel = path.relative_to(REPO_ROOT)
+        candidates.append((path, path.relative_to(REPO_ROOT)))
+    ignored = _gitignored([str(rel) for _, rel in candidates])
+
+    missing: list[str] = []
+    for path, rel in candidates:
+        if str(rel) in ignored:
+            continue
         covered = any(
             str(rel).startswith(base + "/") and fnmatch.fnmatch(path.name, glob)
             for base, glob in patterns

@@ -83,6 +83,11 @@ class HeuristicResult:
     is_credential: bool = False
     violated_rule: str = ""
     denied_read_path: str = ""  # 原命中的路径规则明确禁止读取时赋值
+    #: 命中规则被 Console 标记为「Ask」时的说明（空=不需要询问）。
+    #: 当前仍返回 Deny，由 coordinator 转成 SecurityJudgment.ask_recommended / ask_reason。
+    ask_reason: str = ""
+    #: 命中的内置检测器 id（builtin_* / structural_*），供 detect 补 ask 标签。
+    rule_id: str = ""
 
 
 @dataclass
@@ -97,6 +102,8 @@ class LogicRuleResult:
     is_credential: bool = False  # 是否命中凭据文件（凭据文件无论读写都拦截，不进 inline 跳过）
     #: L2 不确定但值得 L3 关注的结构化提示（不拦截，只注入 L3）。
     l3_hint: str = ""
+    #: 命中规则被 Console 标记为「Ask」时的说明（空=不需要询问）。
+    ask_reason: str = ""
 
 
 @dataclass
@@ -130,6 +137,8 @@ class ScriptNode:
     l1_risk_type: str = ""
     l1_reason: str = ""
     l1_matched_patterns: list[str] = field(default_factory=list)
+    #: 命中的脚本内规则被标记 Ask 时的说明（空=不需要询问）
+    l1_ask_reason: str = ""
 
     # L2 扫描结果（LogicRulesChecker 对 preprocessed_content 的扫描结果）
     l2_hit: bool = False

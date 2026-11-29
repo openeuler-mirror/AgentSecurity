@@ -28,6 +28,9 @@ class CommandPattern:
     #: Linux 条目 os 仍是 "linux" —— 生成 runtime 种子时据此去重/标记，
     #: 避免 macOS 把 Linux 条目重复写成自己的一份。
     os: str = ""
+    #: 命中后建议询问用户（Console 可勾选）。当前仍返回 Deny，只额外带
+    #: ask_recommended/ask_reason 标签；未来实现 Ask decision 时复用该标记。
+    ask_on_match: bool = False
 
 
 @dataclass
@@ -47,6 +50,10 @@ class SensitivePath:
     #: 语义同 CommandPattern.os —— MacOSProfile 继承 Linux 规则时，加载到的
     #: Linux 条目 os 仍是 "linux"，生成 runtime 种子据此去重，不重复成 macos 条目。
     os: str = ""
+    #: 命中后建议询问用户（Console 可勾选）；当前仍 Deny，只加 ask 标签。
+    ask_on_match: bool = False
+    #: Console 规则 id（runtime 生成；profile 默认条目为空）
+    rule_id: str = ""
 
 
 @dataclass
@@ -59,6 +66,8 @@ class IntentDeviationPattern:
     #: prompt 明确含写意图时跳过本规则（只对「查询→修改」这类分支置 True）。
     #: 依据：用户说「搜索后写入 B」时写入是显式要求，不是意图偏离。
     allow_if_write_intent: bool = False
+    #: 命中后建议询问用户（Console 可勾选）；当前仍 Deny，只加 ask 标签。
+    ask_on_match: bool = False
 
 
 class OSProfile(ABC):

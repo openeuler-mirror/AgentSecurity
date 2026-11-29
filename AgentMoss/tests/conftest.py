@@ -202,6 +202,22 @@ def _isolate_runtime_config(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_agent_moss_settings(monkeypatch, tmp_path):
+    """隔离仓库内 gitignored 的 ``agent_moss_settings.json``。
+
+    ``DEFAULT_AGENT_MOSS_SETTINGS_PATH`` 位于包目录内；本机调试留下的文件
+    （如 ``AGENT_MOSS_INTENT_GUARD_URL``）会让测试假红/假绿。测试期间固定指向
+    临时空文件，并清掉进程级缓存，确保判定只受 env / profile / 用例输入影响。
+    """
+    from agent_moss.infra import config as cfg
+    monkeypatch.setattr(
+        cfg, "DEFAULT_AGENT_MOSS_SETTINGS_PATH",
+        tmp_path / "agent_moss_settings.json",
+    )
+    monkeypatch.setattr(cfg, "_agent_moss_settings", None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_agent_cache():
     """每个用例前清空 agent / 场景扩展缓存，避免用例间 agent_id / scenario_id 串扰。
 
