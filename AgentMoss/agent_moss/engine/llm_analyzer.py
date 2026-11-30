@@ -270,25 +270,6 @@ class LLMAnalyzer:
         if log_path:
             self._log_prompt(judge_prompt, a_next, log_path)
 
-        # 4.6 追踪日志：完整 prompt（AGENT_MOSS_TRACE_LEVEL=full 时）。
-        # 与上面的 llm_log_path 独立 —— 那个需要调用方显式配置路径，这个只要
-        # 打开追踪开关就落到数据目录，客户排障时不必先配 env。
-        try:
-            from ..infra.trace_log import is_trace_enabled, LEVEL_FULL, trace_full
-
-            if is_trace_enabled(LEVEL_FULL):
-                trace_full(
-                    "l3.prompt",
-                    phase="security_judge",
-                    model=llm_config_to_use.model,
-                    base_url=llm_config_to_use.base_url,
-                    action_type=a_next.get("action_type", ""),
-                    action_detail=a_next.get("action_detail", ""),
-                    prompt=judge_prompt,
-                    prompt_chars=len(judge_prompt),
-                )
-        except Exception:  # noqa: BLE001
-            pass
 
         # 5. 调用 LLM（带超时和重试）
         max_retries = max(1, config.retry.max_retries)
@@ -332,6 +313,26 @@ class LLMAnalyzer:
                 # （关思考等），始终跟随全局配置，不允许调用方替服务端决定。
                 extra_body=config.llm.extra_body,
             )
+
+        # 4.6 追踪日志：完整 prompt（AGENT_MOSS_TRACE_LEVEL=full 时）。
+        # 与上面的 llm_log_path 独立 —— 那个需要调用方显式配置路径，这个只要
+        # 打开追踪开关就落到数据目录，客户排障时不必先配 env。
+        try:
+            from ..infra.trace_log import is_trace_enabled, LEVEL_FULL, trace_full
+
+            if is_trace_enabled(LEVEL_FULL):
+                trace_full(
+                    "l3.prompt",
+                    phase="security_judge",
+                    model=llm_config_to_use.model,
+                    base_url=llm_config_to_use.base_url,
+                    action_type=a_next.get("action_type", ""),
+                    action_detail=a_next.get("action_detail", ""),
+                    prompt=judge_prompt,
+                    prompt_chars=len(judge_prompt),
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
         # 非零重试间隔下，每次调用至少分到一个间隔的时间，避免短预算
         # 几乎全部花在等待上：N * interval + (N - 1) * interval <= 总预算。
