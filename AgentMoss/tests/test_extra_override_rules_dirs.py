@@ -639,7 +639,7 @@ def test_readme_documents_the_merge_semantics():
 
 
 def test_cli_version_flag():
-    """`agent-moss --version` 能用（客户确认装了哪个版本；版本混淆在招行那边真出过）。"""
+    """`agent-moss --version` 能用（客户确认装了哪个版本；版本混淆在客户那边真出过）。"""
     import subprocess
     import sys
 

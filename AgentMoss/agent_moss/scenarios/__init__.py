@@ -170,6 +170,18 @@ def get_scenario_extensions(scenario_id: str) -> AgentExtensions | None:
                     _cache[scenario_id] = (fp, None)
                 return None
 
+        # runtime_config 的 scenario 分区目前不保存 policy；客户场景的放行策略
+        # 以 rules.json 为准，runtime 覆盖时也补挂，避免 Console 种子里丢失。
+        if ext is not None and getattr(ext, "policy", None) is None:
+            rules_file = overridden_file or (_scenarios_dir() / scenario_id / "rules.json")
+            if rules_file.exists():
+                try:
+                    file_ext = AgentExtensions.from_json(rules_file, id_key="scenario_id")
+                    if file_ext.policy is not None:
+                        ext.policy = file_ext.policy
+                except Exception:  # noqa: BLE001 — policy 读取失败不阻断规则加载
+                    pass
+
         if not readonly:
             _cache[scenario_id] = (fp, ext)
         logger.info(

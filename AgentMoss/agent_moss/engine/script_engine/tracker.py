@@ -181,17 +181,25 @@ class RecursiveTracker:
         self._max_total_size = max_total_size
         self._result = ScriptChainAnalysisResult()
         self._visiting: set[str] = set()   # 当前 DFS 路径（循环检测）
-        self._visited: dict[str, set[tuple[bool, tuple[str, ...] | None, Path | None]]] = {}
+        self._visited: dict[str, set[tuple[bool, tuple[str, ...] | None, Path | None, bool]]] = {}
         self._diagnostics = diagnostics
         self._diagnostic_nodes: list[dict] = []
         self._budget_skips = {"depth": 0, "nodes": 0, "total_bytes": 0}
 
-    def track(self, entry_path: str, entry_args: list[str] | None, cwd: str = "") -> ScriptChainAnalysisResult:
+    def track(
+        self, entry_path: str, entry_args: list[str] | None, cwd: str | WorkingDirectory = "", *,
+        args_known: bool = True, follow_process_cwd: bool = False,
+    ) -> ScriptChainAnalysisResult:
         """从入口脚本开始追踪调用链。"""
-        process_cwd = Path(cwd or ".").absolute()
-        resolved = _resolve_path(entry_path, process_cwd)
+        process_cwd = None if cwd is WorkingDirectory.UNKNOWN else Path(cwd or ".").absolute()
+        if process_cwd is None and not Path(entry_path).is_absolute():
+            return self._result
+        resolved = _resolve_path(entry_path, process_cwd or Path("/"))
         self._result.entry_path = resolved
-        self._visit_script(resolved, depth=0, process_cwd=process_cwd, args=entry_args)
+        self._visit_script(
+            resolved, depth=0, process_cwd=process_cwd, args=entry_args, args_known=args_known,
+            follow_process_cwd=follow_process_cwd,
+        )
 
         # 汇总
         result = self._result
@@ -240,6 +248,7 @@ class RecursiveTracker:
         *,
         is_import: bool = False,
         args_known: bool = True,
+        follow_process_cwd: bool = False,
     ) -> None:
         """递归处理单个脚本节点及其子脚本。"""
         path_str = str(Path(path_str).resolve())
@@ -250,7 +259,7 @@ class RecursiveTracker:
             return
         if not args_known:
             args = None
-        invocation = (args_known, tuple(args) if args is not None else None, process_cwd)
+        invocation = (args_known, tuple(args) if args is not None else None, process_cwd, follow_process_cwd)
         seen = self._visited.get(path_str)
         # 不能因为“是 import”就跳过：同一脚本可能先以带参直接调用扫描过，
         # import 时以无参上下文执行，sys.argv 分支可能完全不同（会漏掉危险分支）。
@@ -302,11 +311,7 @@ class RecursiveTracker:
         if error:
             # unanalyzable 只在**「文件过大」**时置位 —— 那才是"我们主动不读"的情况，
             # 不能当安全放行（实测：把 rm -rf / 的脚本用注释撑到 2MB 就绕过内容扫描）。
-            # ⚠️ 不能连"读取失败（权限）"一起算：内联脚本提取会把 `open('/etc/shadow')`
-            # 的**数据文件路径**当成脚本路径，读它必然 Permission denied —— 一律标
-            # unanalyzable 会把 `python3 -c "open('/etc/shadow')"` 这类用例的
-            # critical/file_access 误降成 high/script_execution（实测踩过）。
-            # 「脚本不存在/不是文件」同理不算（跑也跑不起来）。
+            # 读取失败、文件不存在或目标不是文件，均保留各自的诊断信息。
             _unanalyzable = error.startswith("脚本文件过大")
             node = ScriptNode(script_path=path_str, depth=depth, error=error, file_size=size,
                               line_count=lines, unanalyzable=_unanalyzable)
@@ -321,7 +326,9 @@ class RecursiveTracker:
 
         # 解析 IR（按语言分派 backend）
         backend = _pick_backend(path_str)
-        if not args_known:
+        if type(backend) is ShellBackend:
+            ir = backend.parse(content, args, args_known=args_known, diagnostics=details, process_cwd=process_cwd)
+        elif not args_known:
             ir = backend.parse(content, None, args_known=False, diagnostics=details)
         elif details is not None and type(backend) in (ShellBackend, PythonBackend):
             ir = backend.parse(content, args, diagnostics=details)
@@ -397,7 +404,8 @@ class RecursiveTracker:
                     child_cwd = directory
                 elif process_cwd is not None:
                     child_cwd = process_cwd / directory
-            if call.launch_cwd is not None:
+            explicit_cwd = call.launch_cwd is not None or follow_process_cwd
+            if call.launch_cwd is not None or (follow_process_cwd and not call.is_import):
                 if child_cwd is not None:
                     path_base = child_cwd
                 elif not Path(call.path).expanduser().is_absolute():
@@ -411,6 +419,7 @@ class RecursiveTracker:
                 args=call.args,  # 关键：子脚本用自己的调用参数
                 is_import=call.is_import,
                 args_known=call.args_known,
+                follow_process_cwd=explicit_cwd,
             )
             if self._stop_on_critical and self._result.has_critical:
                 break

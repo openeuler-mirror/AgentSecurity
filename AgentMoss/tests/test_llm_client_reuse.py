@@ -1,6 +1,6 @@
 """回归：异步 LLM 客户端不能跨 ``asyncio.run`` 的事件循环复用。
 
-背景（2026-11 招行）：``call_llm`` 每次都在独立线程里新建短生命周期事件循环，
+背景（2026-11 客户）：``call_llm`` 每次都在独立线程里新建短生命周期事件循环，
 但 ``AsyncOpenAI`` 曾被全局缓存；第一次调用结束后循环关闭，第二次复用同一个
 客户端就会报 ``APIConnectionError: Connection error.``，异常链里是
 ``RuntimeError: Event loop is closed``。表现为 L3 时好时坏、两次重试都在 0 秒

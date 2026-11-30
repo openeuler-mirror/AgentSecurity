@@ -28,7 +28,7 @@ import re
 import tokenize
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePath
 from typing import Optional
 
@@ -410,6 +410,9 @@ _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _COLLECTION_CONSTRUCTORS = {"list", "tuple", "set", "frozenset", "dict"}
 
 
+_INLINE_FILE_BUILTINS = ("open", "compile", "exec", "eval")
+
+
 class _AstProcessCalls:
     """Evaluate bindings in statement order; the caller emits results in AST breadth-first order."""
 
@@ -433,6 +436,11 @@ class _AstProcessCalls:
         if isinstance(node, ast.If):
             self.expression(node.test, bindings)
             decision = self.conditions.get(node)
+            if decision is None and bindings.inline:
+                try:
+                    decision = bindings._condition_value(node.test)
+                except RecursionError:
+                    pass
             if decision is None:
                 left, right = bindings.fork(), bindings.fork()
                 self.block(node.body, left)
@@ -481,13 +489,17 @@ class _AstProcessCalls:
             if isinstance(node, ast.AugAssign):
                 self.expression(node.target, bindings)
             value = getattr(node, "value", None)
-            if value is not None:
-                self.expression(value, bindings)
+            source, handle = self.expression(value, bindings) if value is not None else (None, None)
             if not isinstance(node, ast.AugAssign):
                 for target in targets:
                     self.expression(target, bindings)
-            if _assigned_name(node) is not None:
+            target_name = _assigned_name(node)
+            if target_name is not None:
                 bindings.record_assignment(node, fields_already_evaluated=True)
+                if source is not None:
+                    bindings.inline_sources[target_name] = source
+                if handle is not None:
+                    bindings.inline_handles[target_name] = handle
             else:
                 for target in targets:
                     self.forget_target(target, bindings)
@@ -507,12 +519,26 @@ class _AstProcessCalls:
             return
         if isinstance(node, (ast.With, ast.AsyncWith)):
             body = bindings.fork()
+            opened_handles = []
             for item in node.items:
-                self.expression(item.context_expr, body)
-                if item.optional_vars is not None:
-                    self.forget_target(item.optional_vars, body)
+                _, handle = self.expression(item.context_expr, body)
+                target = item.optional_vars
+                if target is not None:
+                    self.forget_target(target, body)
+                if handle is not None and isinstance(node, ast.With):
+                    opened_handles.append(handle)
+                    if isinstance(target, ast.Name):
+                        body.inline_handles[target.id] = handle
             self.block(node.body, body)
+            if opened_handles:
+                closed = {id(handle) for handle in opened_handles}
+                body.inline_handles = {
+                    name: handle for name, handle in body.inline_handles.items() if id(handle) not in closed
+                }
             bindings.merge([bindings, body])
+            if len(opened_handles) == len(node.items):
+                # Builtin file contexts do not suppress exceptions from the body.
+                bindings.inline_sources = body.inline_sources
             return
         if isinstance(node, ast.Expr):
             self.expression(node.value, bindings, standalone=True)
@@ -554,9 +580,12 @@ class _AstProcessCalls:
 
     @staticmethod
     def forget_target(target, bindings):
-        for name in ast.walk(target):
-            if isinstance(name, ast.Name) and isinstance(name.ctx, (ast.Store, ast.Del)):
-                bindings._forget(name.id)
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bindings._forget(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if _is_sys_executable(node, bindings):
+                    bindings.modules = {name: module for name, module in bindings.modules.items() if module != "sys"}
 
     def comprehension(self, node, bindings, *, consumed):
         # Python evaluates the first iterable outside the comprehension scope.
@@ -575,7 +604,7 @@ class _AstProcessCalls:
 
         # Only iteration variables are local. Other writes and call effects
         # in a possibly empty iterable may still invalidate outer bindings.
-        for field in ("modules", "functions", "strings", "wrappers"):
+        for field in bindings.binding_fields:
             outer, inner = getattr(bindings, field), getattr(local, field)
             for name in targets:
                 if name in outer:
@@ -612,6 +641,9 @@ class _AstProcessCalls:
     def expression(self, root, bindings, *, standalone=False, consume_generator=False):
         # Use an explicit stack for long expressions on a single physical line.
         captured = {}
+        if bindings.inline:
+            inline_files = {}
+            inline_code = {}
         consumed_generators = {root} if consume_generator else set()
         pending = [(root, False, False, None)]
         while pending:
@@ -621,6 +653,11 @@ class _AstProcessCalls:
                     continue
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     captured[node] = bindings.strings.get(node.id)
+                    if bindings.inline:
+                        if node.id in bindings.inline_sources:
+                            inline_code[node] = bindings.inline_sources[node.id]
+                        if node.id in bindings.inline_handles:
+                            inline_files[node] = bindings.inline_handles[node.id]
                     continue
                 if isinstance(node, _COMPREHENSIONS):
                     self.comprehension(node, bindings, consumed=node in consumed_generators)
@@ -659,6 +696,14 @@ class _AstProcessCalls:
                 bindings._forget(node.target.id)
                 if value is not None and not optional:
                     bindings.strings[node.target.id] = value
+                if bindings.inline and node.value in inline_code:
+                    inline_code[node] = inline_code[node.value]
+                    if not optional:
+                        bindings.inline_sources[node.target.id] = inline_code[node]
+                continue
+            if bindings.inline and self.inline_file_call(
+                node, identity, bindings, captured, inline_files, inline_code,
+            ):
                 continue
             if identity is None:
                 forwarded = bindings.wrapper_calls(node, self.source)
@@ -685,6 +730,41 @@ class _AstProcessCalls:
                     if call.launch_cwd is None:
                         call.launch_cwd = directory
                 self.found[node] = calls
+        if bindings.inline:
+            return inline_code.get(root), inline_files.get(root)
+        return None, None
+
+    def inline_file_call(self, node, identity, bindings, captured, files, code) -> bool:
+        """Link a file to execution only through a recognized source operand."""
+        if identity == ("builtins", "open"):
+            keywords = _call_keywords(node)
+            if keywords is not None and not any(isinstance(arg, ast.Starred) for arg in node.args):
+                path_arg = node.args[0] if node.args else keywords.get("file")
+                mode_arg = node.args[1] if len(node.args) > 1 else keywords.get("mode")
+                path = _literal_text(path_arg, bindings, captured) if path_arg is not None else None
+                mode = "r" if mode_arg is None else _literal_text(mode_arg, bindings, captured)
+                if mode in ("r", "rt", "rb"):
+                    # Opening chooses the source path. Execution can happen after a chdir.
+                    source_path = bindings.directory_for(path)
+                    if source_path is not WorkingDirectory.UNKNOWN:
+                        files[node] = ScriptCall(path=source_path, interpreter="python3", args_known=False)
+            return True
+        if identity == ("builtins", "compile"):
+            if (len(node.args) >= 3 and node.args[0] in code
+                    and _literal_text(node.args[2], bindings, captured) in ("exec", "eval", "single")):
+                code[node] = code[node.args[0]]
+            return True
+        if identity in (("builtins", "exec"), ("builtins", "eval")):
+            if node.args and node.args[0] in code:
+                source = code[node.args[0]]
+                self.found[node] = [replace(source, launch_cwd=bindings.cwd)]
+            return True
+        func = node.func
+        if (isinstance(func, ast.Attribute) and func.attr == "read"
+                and func.value in files and not node.args and not node.keywords):
+            code[node] = files[func.value]
+            return True
+        return False
 
 
 def _import_statements(tree):
@@ -699,14 +779,16 @@ def _import_statements(tree):
 
 
 def _extract_calls_ast(
-    tree: ast.Module, source: str, reachable_lines: set | None = None, *, conditions: dict | None = None,
+    tree: ast.Module, source: str, reachable_lines: set | None = None, *,
+    conditions: dict | None = None, inline_cwd: str | WorkingDirectory | None = None,
 ) -> list[ScriptCall]:
     calls: list[ScriptCall] = []
     import_calls: list[ScriptCall] = []
     analysis = _AstProcessCalls(reachable_lines, conditions or {})
-    if _has_python_call_hint(source):
-        bindings = _FallbackBindings()
-        bindings.cwd = None  # Legacy full-AST calls use the source directory until an explicit change.
+    if inline_cwd is not None or _has_python_call_hint(source):
+        bindings = _FallbackBindings(inline=inline_cwd is not None)
+        # File-based AST calls use the source directory until an explicit change.
+        bindings.cwd = inline_cwd
         analysis.block(tree.body, bindings)
     for node in (ast.walk(tree) if analysis.found else _import_statements(tree)):
         if isinstance(node, ast.Call):
@@ -733,6 +815,15 @@ def _extract_calls_ast(
             seen.add(key)
             unique.append(c)
     return unique
+
+
+def extract_inline_calls(source: str, *, cwd: str | WorkingDirectory) -> list[ScriptCall]:
+    """Return file-backed calls from a Python command string."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    return [call for call in _extract_calls_ast(tree, source, inline_cwd=cwd) if not call.is_import]
 
 
 def _extract_calls_regex(source: str) -> list[ScriptCall]:
@@ -763,7 +854,7 @@ _ENV_PROGRAMS = frozenset({"env", "/bin/env", "/usr/bin/env"})
 
 
 def _call_key(call: ScriptCall) -> tuple:
-    return call.path, tuple(call.args), call.interpreter, call.launch_cwd
+    return call.path, tuple(call.args), call.interpreter, call.launch_cwd, call.args_known
 
 
 def _legacy_literal_calls(command: str, source: str | None) -> list[ScriptCall]:
@@ -837,7 +928,7 @@ def _literal_shell_commands(command: str) -> Iterator[tuple[list[str] | None, st
             words.append("".join(parts))
 
 
-def _literal_shell_calls(command: str, source: str | None) -> list[ScriptCall]:
+def _literal_shell_calls(command: str, source: str | None, *, allow_direct: bool = False) -> list[ScriptCall]:
     calls = []
     eligible = None
     # On a conditional list, some paths may skip this command and retain
@@ -856,7 +947,7 @@ def _literal_shell_calls(command: str, source: str | None) -> list[ScriptCall]:
             head = words[0] if words else ""
             replaces_shell = head == "exec" and len(words) > 1
             program = words[1:] if replaces_shell else words
-            call = _literal_script_call(_env_command(program))
+            call = _literal_script_call(_env_command(program), allow_direct=allow_direct)
             if call is not None:
                 if eligible is None or _call_key(call) in eligible:
                     calls.append(call)
@@ -914,19 +1005,54 @@ def _shell_program_operand(words: list[str]) -> tuple[str, int] | None:
     return None
 
 
-def _literal_script_call(words: list[str]) -> ScriptCall | None:
-    if len(words) < 2:
+def _python_program_operand(words: list[str], index: int) -> tuple[str, int] | None:
+    """Find a Python file or inline command after interpreter options."""
+    while index < len(words):
+        option = words[index]
+        if option == "--":
+            return ("file", index + 1) if index + 1 < len(words) else None
+        if option == "-":
+            return None
+        if not option.startswith("-"):
+            return "file", index
+        if option == "--check-hash-based-pycs":
+            index += 2
+            continue
+        for offset, flag in enumerate(option[1:], 1):
+            if flag in "bBdEiIOPqRsSuvx":
+                continue
+            last = offset == len(option) - 1
+            if flag == "c" and last and index + 1 < len(words):
+                return "command", index + 1
+            if flag not in "WX":
+                return None
+            index += int(last)
+            break
+        index += 1
+    return None
+
+
+def _literal_script_call(words: list[str], *, allow_direct: bool = False) -> ScriptCall | None:
+    if not words or any("\0" in word for word in words):
         return None
     interpreter = words[0]
     name = interpreter.rsplit("/", 1)[-1]
     if name not in _SCRIPT_INTERPRETERS and not _VERSIONED_PYTHON.fullmatch(name):
+        if (allow_direct and "/" in interpreter and not interpreter.startswith(("$", "~"))
+                and name.endswith((".sh", ".bash", ".py", ".pl", ".rb", ".js", ".php", ".lua"))):
+            return ScriptCall(path=interpreter, args=words[1:])
         return None
-    if any("\0" in word for word in words):
+    if len(words) < 2:
         return None
     index = 1
     if name in _SHELL_INTERPRETERS:
         operand = _shell_program_operand(words)
         if operand is None or operand[0] != "script":
+            return None
+        index = operand[1]
+    elif allow_direct and (name in ("python", "python3") or _VERSIONED_PYTHON.fullmatch(name)):
+        operand = _python_program_operand(words, index)
+        if operand is None or operand[0] != "file":
             return None
         index = operand[1]
     elif words[index].startswith("-"):
@@ -982,6 +1108,11 @@ def _call_keywords(node: ast.Call) -> dict[str, ast.expr] | None:
     return values
 
 
+def _is_sys_executable(node: ast.expr, bindings: "_FallbackBindings") -> bool:
+    return (bindings.inline and isinstance(node, ast.Attribute) and node.attr == "executable"
+            and isinstance(node.value, ast.Name) and bindings.modules.get(node.value.id) == "sys")
+
+
 def _subprocess_calls(
     command: ast.expr, options: dict[str, ast.expr], source: str | None, bindings: "_FallbackBindings",
     captured: dict | None = None,
@@ -1002,15 +1133,23 @@ def _subprocess_calls(
         if isinstance(command, (ast.List, ast.Tuple)) and command.elts:
             command = command.elts[0]
         text = _literal_text(command, bindings, captured)
-        return _literal_shell_calls(text, source) if text is not None else []
+        return _literal_shell_calls(text, source, allow_direct=bindings.inline) if text is not None else []
     if shell is not False:
         return []
     if not isinstance(command, (ast.List, ast.Tuple)):
         return []
     words = []
-    for operand in command.elts:
-        word = _literal_text(operand, bindings, captured)
-        if word is None or "\0" in word:
+    args_known = True
+    for index, operand in enumerate(command.elts):
+        word = "python3" if index == 0 and _is_sys_executable(operand, bindings) else (
+            _literal_text(operand, bindings, captured)
+        )
+        if word is None:
+            if not bindings.inline:
+                return []
+            args_known = False
+            break
+        if "\0" in word:
             return []
         words.append(word)
     # On POSIX executable chooses the running program while argv[1:] stays intact.
@@ -1019,8 +1158,11 @@ def _subprocess_calls(
     words = _env_command(words)
     program = _shell_program_operand(words)
     if program is not None and program[0] == "command":
-        return _literal_shell_calls(words[program[1]], source)
-    call = _literal_script_call(words)
+        return _literal_shell_calls(words[program[1]], source, allow_direct=bindings.inline)
+    call = _literal_script_call(words, allow_direct=bindings.inline)
+    if call is not None and not args_known:
+        call.args.clear()
+        call.args_known = False
     return [call] if call is not None else []
 
 
@@ -1078,7 +1220,7 @@ def _decode_process_call(
             call.launch_cwd = launch_cwd
         return calls
     text = _literal_text(operand, bindings, captured)
-    return _literal_shell_calls(text, source) if text is not None else []
+    return _literal_shell_calls(text, source, allow_direct=bindings.inline) if text is not None else []
 
 
 def _fallback_calls_from_ast(
@@ -1128,11 +1270,16 @@ class _FallbackBindings:
     )
     _WRITES = frozenset("= += -= *= /= //= %= **= @= &= |= ^= <<= >>=".split())
 
-    def __init__(self):
+    def __init__(self, *, inline: bool = False):
+        self.inline = inline
         self.cwd: str | WorkingDirectory | None = "."
         self.modules = {name: name for name in _CALL_FUNCTIONS}
         self.builtin_print = True
         self.functions: dict[str, tuple[str, str]] = {}
+        if inline:
+            self.functions.update({name: ("builtins", name) for name in _INLINE_FILE_BUILTINS})
+            self.inline_sources: dict[str, ScriptCall] = {}
+            self.inline_handles: dict[str, ScriptCall] = {}
         self.wrappers: dict[str, ast.Call] = {}
         self._after_decorator = False
         self.strings: dict[str, str] = {"__name__": "__main__"}
@@ -1147,20 +1294,26 @@ class _FallbackBindings:
         self.functions.clear()
         self.wrappers.clear()
         self.strings.clear()
-        self.modules = {name: module for name, module in self.modules.items() if name == module}
+        if self.inline:
+            self.inline_sources.clear()
+            self.inline_handles.clear()
+        self.modules = {name: module for name, module in self.modules.items() if name == module and module != "sys"}
+
+    @property
+    def binding_fields(self) -> tuple[str, ...]:
+        fields = ("modules", "functions", "strings", "wrappers")
+        return (*fields, "inline_sources", "inline_handles") if self.inline else fields
 
     def fork(self):
-        other = _FallbackBindings()
-        other.modules = self.modules.copy()
-        other.functions = self.functions.copy()
-        other.wrappers = self.wrappers.copy()
-        other.strings = self.strings.copy()
+        other = _FallbackBindings(inline=self.inline)
+        for field_name in self.binding_fields:
+            setattr(other, field_name, getattr(self, field_name).copy())
         other.builtin_print = self.builtin_print
         other.cwd = self.cwd
         return other
 
     def merge(self, paths) -> None:
-        for field_name in ("modules", "functions", "strings", "wrappers"):
+        for field_name in self.binding_fields:
             first, *rest = [getattr(path, field_name) for path in paths]
             setattr(self, field_name, {k: v for k, v in first.items() if all(d.get(k) == v for d in rest)})
         first = paths[0].cwd
@@ -1240,6 +1393,9 @@ class _FallbackBindings:
         self.strings.pop(name, None)
         self.modules.pop(name, None)
         self.wrappers.pop(name, None)
+        if self.inline:
+            self.inline_sources.pop(name, None)
+            self.inline_handles.pop(name, None)
 
     def record_wrapper(self, definition) -> bool:
         """Defer a direct alias call in a parameterless wrapper until it is invoked."""
@@ -1584,7 +1740,7 @@ class _FallbackBindings:
             self._forget(name)
             if isinstance(statement, ast.Import):
                 module = alias.name if alias.asname else name
-                if module in _CALL_FUNCTIONS:
+                if module in _CALL_FUNCTIONS or (self.inline and module == "sys"):
                     self.modules[name] = module
             elif isinstance(statement, ast.ImportFrom) and not statement.level:
                 module = statement.module

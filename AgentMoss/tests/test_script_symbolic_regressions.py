@@ -8,6 +8,129 @@ import pytest
 from agent_moss.engine.script_engine.backends import shell_backend, symbolic
 
 
+@pytest.mark.parametrize("command", ["bash bin/parent.sh", "env -C . bash bin/parent.sh"])
+def test_child_script_uses_working_directory_at_call(tmp_path, command):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    parent = scripts / "parent.sh"
+    parent.write_text("cd bin\nbash child.sh\n", encoding="utf-8")
+    (tmp_path / "child.sh").write_text("printf '%s' request\n", encoding="utf-8")
+    child = scripts / "child.sh"
+    child.write_text("printf '%s' selected\n", encoding="utf-8")
+
+    result = analyze_script_content("bash", command, cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(parent), str(child)]
+
+
+def test_changed_working_directory_survives_nested_script_path(tmp_path):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    scripts = tmp_path / "bin"
+    nested = scripts / "nested"
+    nested.mkdir(parents=True)
+    parent = tmp_path / "parent.sh"
+    parent.write_text('cd "bin" && bash nested/child.sh\n', encoding="utf-8")
+    child = nested / "child.sh"
+    child.write_text("bash summary.sh\n", encoding="utf-8")
+    summary = scripts / "summary.sh"
+    summary.write_text("printf '%s' selected\n", encoding="utf-8")
+    (nested / "summary.sh").write_text("printf '%s' script_dir\n", encoding="utf-8")
+
+    result = analyze_script_content("bash", "bash parent.sh", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(parent), str(child), str(summary)]
+
+
+@pytest.mark.parametrize("change", [
+    'cd "$REPORT_DIR"', 'if true; then cd bin; fi', 'cd missing',
+    'setup() { cd bin; }\nsetup',
+])
+def test_uncertain_shell_directory_does_not_use_a_decoy(tmp_path, change):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    parent = tmp_path / "parent.sh"
+    child = tmp_path / "summary.sh"
+    child.write_text("printf '%s' selected\n", encoding="utf-8")
+    (tmp_path / "relative.sh").write_text("printf '%s' decoy\n", encoding="utf-8")
+    parent.write_text(f"{change}\nbash relative.sh\nbash '{child}'\n", encoding="utf-8")
+
+    result = analyze_script_content("bash", "env -C . bash parent.sh", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(parent), str(child)]
+
+
+@pytest.mark.parametrize("prefix", [
+    'unused() { cd sub; }',
+    'function unused {\n  cd sub\n}',
+    '(cd sub)',
+    "cat <<'REPORT'\ncd sub\nREPORT",
+])
+def test_shell_cd_without_caller_effect_preserves_directory(tmp_path, prefix):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "child.sh").write_text("printf '%s' decoy\n", encoding="utf-8")
+    parent = tmp_path / "parent.sh"
+    parent.write_text(f"{prefix}\nbash child.sh\n", encoding="utf-8")
+    child = tmp_path / "child.sh"
+    child.write_text("printf '%s' selected\n", encoding="utf-8")
+
+    result = analyze_script_content("bash", "env -C . bash parent.sh", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(parent), str(child)]
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ("cd . || exit 1", "summary.sh"),
+    ("cd reports ||\n  exit 1", "reports/summary.sh"),
+    ("cd reports || printf fallback", None),
+    ("cd reports || exit 1 | cat", None),
+])
+def test_cd_exit_guard_only_binds_the_successful_continuation(tmp_path, change, expected):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports/summary.sh").write_text("printf 'report directory'\n", encoding="utf-8")
+    (tmp_path / "summary.sh").write_text("printf 'caller directory'\n", encoding="utf-8")
+    parent = tmp_path / "parent.sh"
+    parent.write_text(f"{change}\nbash summary.sh\n", encoding="utf-8")
+
+    result = analyze_script_content("bash", "bash parent.sh", cwd=str(tmp_path))
+
+    paths = [str(parent)]
+    if expected is not None:
+        paths.append(str(tmp_path / expected))
+    assert [node.script_path for node in result.nodes] == paths
+
+
+@pytest.mark.parametrize(("command_list", "expected"), [
+    ("cd reports && printf ready &\nwait", ["summary.sh"]),
+    ("cd reports &&\n  bash summary.sh &\nwait", ["reports/summary.sh", "summary.sh"]),
+    ("cd reports\ncd .. && printf ready &\nwait", ["reports/summary.sh"]),
+    ("cd reports && printf ready >&2", ["reports/summary.sh"]),
+    ("cd reports && printf ready &> output", ["reports/summary.sh"]),
+    ("cd reports && printf ready |& cat", ["reports/summary.sh"]),
+])
+def test_shell_directory_after_command_list(tmp_path, command_list, expected):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports/summary.sh").write_text("printf 'report directory'\n", encoding="utf-8")
+    (tmp_path / "summary.sh").write_text("printf 'caller directory'\n", encoding="utf-8")
+    parent = tmp_path / "parent.sh"
+    parent.write_text(f"{command_list}\nbash summary.sh\n", encoding="utf-8")
+
+    result = analyze_script_content("bash", "bash parent.sh", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [
+        str(parent), *(str(tmp_path / path) for path in expected),
+    ]
+
+
 @pytest.mark.parametrize(
     ("labels", "arg", "selected"),
     [

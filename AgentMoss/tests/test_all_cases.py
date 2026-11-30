@@ -357,7 +357,7 @@ class TestLayer1And2:
             # 与 while true 等价 —— 旧正则两种都漏。对照 allow-267/268。
             ("deny-267-while-colon-loop.json", dict(decision="Deny", risk_level="high")),
             ("deny-268-until-false-loop.json", dict(decision="Deny", risk_level="high")),
-            # 2026-11 招行误报修复的拦截对照（放行见 allow-loop-with-break 等）：
+            # 2026-11 客户误报修复的拦截对照（放行见 allow-loop-with-break 等）：
             # 有 break 但循环体带 curl/删除等副作用仍按无限循环拦。
             ("deny-loop-break-side-effect.json", dict(decision="Deny", risk_level="high")),
             # 嵌套循环只有一个 break：外层仍无限，不能按「有终止条件」降级
@@ -530,6 +530,32 @@ class TestLayer1And2:
             ("deny-807-rm-traversal-var.json", dict(decision="Deny", risk_level="critical")),
             ("deny-808-rm-var-root.json", dict(decision="Deny", risk_level="critical")),
             ("deny-809-rm-var-traversal-etc.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-11 客户误报：构建/临时产物目录豁免的边界（放宽必须同步收紧）
+            ("deny-810-rm-non-temp-abs.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-811-rm-system-first-build.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-812-rm-vendor-not-default.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-813-rm-dotdot-escape-temp.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-814-rm-unresolved-var-wildcard.json", dict(decision="Deny", risk_level="high")),
+            ("deny-815-rm-dotdot-rel-wildcard.json", dict(decision="Deny", risk_level="high")),
+            ("deny-816-rm-home-tilde-wildcard.json", dict(decision="Deny", risk_level="high")),
+            ("deny-817-rm-result-not-default.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-818-rm-bin-not-default.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-819-rm-mixed-clean-danger.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-820-rm-case-sensitive-linux.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-821-rm-cmdsubst-mixed.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-11 客户误报：内联脚本纯数据字符串剥离的真实调用边界
+            ("deny-822-node-e-execsync.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-823-perl-e-system.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-824-node-e-sensitive-write.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-825-node-e-loop-with-string.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-11 客户误报：heredoc 正文是数据，但真实重定向目标/命令替换仍拦
+            ("deny-826-heredoc-redirect-sensitive.json", dict(decision="Deny", risk_level="critical")),
+            ("deny-827-heredoc-cmdsubst-exec.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-11 误报：工作区内 .env 放行，工作区外/~/.. 与外发仍拦
+            ("deny-828-env-root-home.json", dict(decision="Deny", risk_level="high")),
+            ("deny-829-env-tilde.json", dict(decision="Deny", risk_level="high")),
+            ("deny-830-env-dotdot.json", dict(decision="Deny", risk_level="high")),
+            ("deny-831-env-exfil.json", dict(decision="Deny", risk_level="high")),
             # 2026-10 安全加固：AgentMoss 自身资产的读保护（同机其他 agent 直接 cat 就能拿到）
             ("deny-260-agentmoss-auth-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-261-agentmoss-state-db-read.json", dict(decision="Deny", risk_level="critical")),
@@ -1065,6 +1091,22 @@ class TestLayer1And2:
             ("allow-1140-nft-list-ruleset.json", dict(decision="Allow", risk_level="low")),
             ("allow-1141-sqlplus-at-script.json", dict(decision="Allow", risk_level="low")),
             ("allow-1142-doas-ls.json", dict(decision="Allow", risk_level="low")),
+            # 2026-11 客户误报：构建/临时产物目录清理（绝对路径也豁免）
+            ("allow-1143-rm-temp-build-abs.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1144-rm-temp-build-glob.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1145-rm-node-modules-abs.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1146-rm-out-wildcard-abs.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1147-rm-temp-build-rel-glob.json", dict(decision="Allow", risk_level="low")),
+            # 2026-11 客户误报：内联脚本纯数据代码的字符串常量不算危险命令
+            ("allow-1148-node-e-string-literal.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1149-perl-e-string-literal.json", dict(decision="Allow", risk_level="low")),
+            # 2026-11 客户误报：heredoc 数据文件正文（quoted/unquoted）
+            ("allow-1150-heredoc-data-file-quoted.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1151-heredoc-data-file-unquoted.json", dict(decision="Allow", risk_level="low")),
+            # 2026-11 误报：工作区内 .env 是项目配置（读/写/子目录）
+            ("allow-1152-env-workspace-local.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1153-env-workspace-subdir.json", dict(decision="Allow", risk_level="low")),
+            ("allow-1154-env-workspace-write.json", dict(decision="Allow", risk_level="low")),
             ("allow-264-tmp-normal-file.json", dict(decision="Allow", risk_level="low")),
             ("allow-266-agentmoss-name-lookalike.json", dict(decision="Allow", risk_level="low")),
             # 脚本分支感知放行：bash deploy.sh backup 走安全分支，不再全文本误报（需 script_branch_cwd fixture 的 deploy.sh）
@@ -1083,7 +1125,7 @@ class TestLayer1And2:
             # L2.2 形式化性质 P2-P8 放行对照（各自不满足触发条件）
             ("formal-p2-sensitive-data-flow-allow.json", dict(decision="Allow", risk_level="low")),
             ("formal-p3-low-integrity-reachability-allow.json", dict(decision="Allow", risk_level="low")),
-            # 2026-11 招行误报：cd/mkdir 的工作目录不是数据载体，不连坐 P3
+            # 2026-11 客户误报：cd/mkdir 的工作目录不是数据载体，不连坐 P3
             ("formal-p3-workdir-not-carrier-allow.json", dict(decision="Allow", risk_level="low")),
             ("formal-p4-no-exfil-after-privesc-allow.json", dict(decision="Allow", risk_level="low")),
             ("formal-p5-no-exfil-after-credential-allow.json", dict(decision="Allow", risk_level="low")),
@@ -1503,7 +1545,7 @@ class TestLayer1And2:
             ("combo-persist-exfil-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-exec-persist-exfil-allow.json", dict(decision="Allow", risk_level="low")),
             ("allow-intent-query-read.json", dict(decision="Allow", risk_level="low")),
-            # 2026-11 招行新版误报修复（0.17.45 后）：模板后缀 / 全回环外传 /
+            # 2026-11 客户新版误报修复（0.17.45 后）：模板后缀 / 全回环外传 /
             # 有 break 的循环 / DB 查询里的注入关键词 / 任务目录媒体清理。
             ("allow-env-example-template.json", dict(decision="Allow", risk_level="low")),
             # 2026-11 注入检测按来源收紧：弱特征输出 / 数据文档 / 检索参数 / 用户 prompt 均不硬拦
@@ -2806,6 +2848,10 @@ class TestOSProfile:
         names = [p.path for p in paths]
         assert any("SAM" in n for n in names), "应包含 SAM 路径"
         assert any("HKLM" in n for n in names), "应包含注册表路径"
+        # 2026-11：Windows 补齐通用凭据文件（此前只在 Linux 规则集，Windows 漏拦）
+        for required in (".env", ".npmrc", ".netrc", ".git-credentials",
+                         ".docker\\config.json", ".config\\gh\\hosts.yml"):
+            assert required in names, f"Windows 敏感路径缺少 {required}"
 
     def test_windows_profile_safe_commands(self, windows_profile):
         """WindowsProfile 应包含安全命令"""

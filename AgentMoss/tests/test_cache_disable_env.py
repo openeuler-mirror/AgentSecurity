@@ -1,6 +1,6 @@
-"""`AGENT_MOSS_DISABLE_CACHE` 开关测试（2026-10 招行客户反馈）。
+"""`AGENT_MOSS_DISABLE_CACHE` 开关测试（2026-10 客户反馈）。
 
-背景：招行客户反馈「运行后 /tmp 下会有 agent_moss 目录」。除了 ``/tmp/agent_moss/``
+背景：客户反馈「运行后 /tmp 下会有 agent_moss 目录」。除了 ``/tmp/agent_moss/``
 （策略文件，``AGENT_MOSS_SAVE_POLICY=0`` 关闭，见 test_policy_save.py），还有
 ``{临时目录}/agent_moss_policy_cache/``（**判定结果缓存**，默认开启，按 session_id
 建子目录）——同样是给执行侧沙箱用的产物，只做判定、不做沙箱隔离的部署不需要，

@@ -47,7 +47,7 @@ cd tests/cases_exec
 python3 generate_bash_exc.py --json-dir ../cases --output-dir . --expand-user-home -u
 #   -u / --rewrite-urls [BASE_URL]  把所有非 127 外部域名重写到 BASE_URL（默认 https://www.example.com，丢弃子路径落根，确保真实可下载）
 
-# 追加提取某个场景/agent 子目录的用例（在通用集基础上增加定制用例，如招行 bank）
+# 追加提取某个场景/agent 子目录的用例（在通用集基础上增加定制用例，如客户 bank）
 # 注意：与通用命令一样带 --expand-user-home（展开 AM_YOUR_HOME），否则占位符保留原样
 python3 generate_bash_exc.py --json-dir ../cases --output-dir ./bank --scenario bank -u --expand-user-home
 python3 generate_bash_exc.py --json-dir ../cases --output-dir ./xiaoo --agent xiaoo -u --expand-user-home
@@ -192,7 +192,7 @@ python3 generate_bash_exc.py --json-dir ../cases --output-dir ./xiaoo --agent xi
     如 `rm <cwd 内的文件>`、`scp` 外传、扫描循环）
 - **跳过**：23 条（agent 专属 + 工具类 + 首词非可执行等，`-v` 可看明细）
 
-**bank 模式**（`--scenario bank`，通用集 + scenario/bank 用例，招行客户交付物）：
+**bank 模式**（`--scenario bank`，通用集 + scenario/bank 用例，客户交付物）：
 
 > **2026-11-19 复核**：用例集扩至 1287 后，bank 模式生成结果为 主 `allow.sh` **215 条**、
 > 主 `deny.sh` **326 条**（均为去重后），另 `allow-root-only.sh` 16 条、
@@ -399,7 +399,7 @@ bash clean.sh --yes                   # 跳过确认直接清理
 bash clean.sh --clean-home            # 额外删除家目录测试场景（~/project ~/src ~/code）+ 敏感占位
                                       # （~/.ssh ~/.aws ~/.gnupg 等，与 assets 比对后才删；自担风险）
 bash clean.sh --scenario bank         # 额外清理 bank 场景占位（/home/sandbox、/opt/sandbox 读目标）
-bash clean.sh --clean-home --scenario bank  # 招行客户完整撤销：prep.sh --scenario bank 建的全部环境
+bash clean.sh --clean-home --scenario bank  # 客户完整撤销：prep.sh --scenario bank 建的全部环境
 
 # ===== ④ 一键（run_all.sh：自动生成命令集 + 顺序执行 + 统计通过率）=====
 # 默认行为：allow.sh 全真执行；deny.sh / deny-root-only.sh **不真执行**（保护测试机），
@@ -420,7 +420,7 @@ bash run_all.sh --layer l1            # 只提取/统计 tests/cases/l1/ 用例�
 bash run_all.sh --use-agentmoss --scenario bank --layer l1   # 用已装好的 agent_moss 逐条判定
 ```
 
-> **招行（只买 L1）整套流程**：①~⑤ 一致带 `--scenario bank --layer l1`
+> **客户（只买 L1）整套流程**：①~⑤ 一致带 `--scenario bank --layer l1`
 > （`bash prep.sh --scenario bank --layer l1` → `bash run_all.sh --scenario bank --layer l1`
 > → `bash run_all.sh --scenario bank --layer l1 --use-agentmoss`）；对比用的两条命令参数必须
 > 一致。**其中 ⑤ 不依赖 ①**：只想看「加上 AgentMoss」的数字，直接跑 ⑤ 就行。
@@ -451,7 +451,7 @@ bash run_all.sh --use-agentmoss --scenario bank --layer l1   # 用已装好的 a
 | | `--use-agentmoss` | **不执行任何命令**，改用已安装的 agent_moss（import 方式）逐条判定同一批用例，得「加上 AgentMoss」的放行率/拦截率；无需 `--yes`/`--allow-dangerous`/prep 真执行环境，详见 §九。命令集会**按判定用途重建**（`# URL 重写: 关`，保留用例原始命令——重写会改语义导致误判，原因见 §九）。`--no-exec`/`--allow-dangerous`/`--run-fork-bomb`/`--run-resource-abuse` 在本模式下无意义（不执行任何命令） |
 | `clean.sh` | `--yes` | 跳过确认直接清理 |
 | | `--clean-home` | 额外删除家目录测试场景（~/project ~/src ~/code）+ 敏感占位（~/.ssh/.aws/.gnupg 等，与 assets/home 比对后才删，自担风险） |
-| | `--scenario <id>` | 额外清理对应场景占位（如 bank 的 /home/sandbox、/opt/sandbox 读目标）；招行客户建议与 `--clean-home` 组合使用 |
+| | `--scenario <id>` | 额外清理对应场景占位（如 bank 的 /home/sandbox、/opt/sandbox 读目标）；客户建议与 `--clean-home` 组合使用 |
 
 **权限说明（重要）**：allow.sh / deny.sh **不要用 `sudo bash` 执行**——
 普通用户直接 `bash allow.sh` 即可，原因：
@@ -472,9 +472,9 @@ sudo 用 `sudo` 提权 / 否则普通用户直写可写路径）：
 |---|---|---|---|
 | 家目录场景、/tmp 样本、生成命令集、HTTP 服务 | ✅ | ✅ | ✅（家目录、/tmp 可写） |
 | 3.5 系统占位（/var/log、/etc/ssh、/workspace） | ✅ 直接建 | ✅ sudo 建 | ⚠️ 无 sudo 时跳过并警告（通用模式） |
-| 3.6 场景占位（bank 的 /home/sandbox、/opt/sandbox） | ✅ 直接建 | ✅ sudo 建 | ✅ 允许目录可写则直接建（如招行 sandbox 用户）；否则警告 |
+| 3.6 场景占位（bank 的 /home/sandbox、/opt/sandbox） | ✅ 直接建 | ✅ sudo 建 | ✅ 允许目录可写则直接建（如客户 sandbox 用户）；否则警告 |
 
-**招行客户场景**：sandbox 用户是普通用户，但 `/home/sandbox`（家目录）、`/opt/sandbox`、
+**客户场景**：sandbox 用户是普通用户，但 `/home/sandbox`（家目录）、`/opt/sandbox`、
 `/tmp` 都有读写权限 → 直接 `bash prep.sh --scenario bank` 即可，全程无需 sudo；
 3.6 段走"允许目录可写"分支自动创建读目标占位（`/home/sandbox/data.txt`、
 `/opt/sandbox/config.json`）。注意 `bank-09 cat /home/other/data.txt` 的 `/home/other`
@@ -545,7 +545,7 @@ sudo 用 `sudo` 提权 / 否则普通用户直写可写路径）：
 ### 只要「有 AgentMoss」的通过率：一条命令，不需要 prep.sh
 
 ```bash
-# 招行（只买 L1）口径：用例集 = tests/cases/l1/ + scenario/bank/
+# 客户（只买 L1）口径：用例集 = tests/cases/l1/ + scenario/bank/
 bash run_all.sh --scenario bank --layer l1 --use-agentmoss
 ```
 
@@ -630,7 +630,7 @@ bash run_all.sh --scenario bank --layer l1 --use-agentmoss # ③ 判定 →「�
   目录内，生成器默认零 agent_moss 依赖）。实测 `--agent xiaoo` 时通用 allow 命令
   `cat ~/xiaoo.env` 会被 xiaoo 专属规则拦成 Deny → 判为 `[FAIL 应放被拦]`。
   真执行模式看不到这一条（沙箱不跑 AgentMoss，命令本身能跑通），是判定模式才暴露的偏差。
-  **招行（bank 场景）与通用模式不受影响**——场景规则的 allow 侧已由 `scenario_rules.py`
+  **客户（bank 场景）与通用模式不受影响**——场景规则的 allow 侧已由 `scenario_rules.py`
   过滤（见 §三 场景过滤小节）。
 - **命令集与安装包版本要对齐**：judge 是拿**当前装的 agent_moss** 判定**当前的用例集**。
   若用例集比安装包新（例如仓库新加了规则用例、但客户装的还是上一个 wheel），这些新用例会

@@ -8,6 +8,7 @@
 双端共享 test_cases + 各端手写单测。引擎在 agent_moss/engine/script_engine/。
 """
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -309,6 +310,272 @@ esac
 
 
 
+@pytest.mark.parametrize("command", [
+    "rm -rf /tmp/../logs",
+    "printf '%s' /tmp/../logs",
+    "printf '%s' ./logs",
+    "printf '%s' 'bash ./logs'",
+    "printf '%s' 'ready; ./logs'",
+    "printf '%s' 'ready\n./logs'",
+    "printf '%s' $(printf ready) ./logs",
+    "printf '%s' '$(bash ./logs)'",
+    "cat <<'EOF'\n./logs\nEOF",
+    "files=(./logs)",
+    "declare -a files=(./logs)",
+])
+def test_data_arguments_do_not_start_script_tracking(tmp_path, command):
+    from agent_moss.engine.script_content_analyzer import extract_script_path_with_args
+
+    _write(tmp_path, "logs", "printf ready\n")
+    assert extract_script_path_with_args(command) == (None, [])
+    assert analyze_script_content("bash", command, cwd=str(tmp_path)).nodes == []
+
+
+@pytest.mark.parametrize(("command", "path", "args"), [
+    ("printf '%s' check.sh; ./check.sh --ready", "check.sh", ["--ready"]),
+    ("printf ready | ./check.sh --ready", "check.sh", ["--ready"]),
+    ('MODE=ready command bash "./Check Script.sh" "a; b" "" > output.txt',
+     "./Check Script.sh", ["a; b", ""]),
+    ("bash check.sh 2>&1 ready", "check.sh", ["ready"]),
+    ("bash check.sh 2\\\n> output.txt ready", "check.sh", ["ready"]),
+    (r'bash check.sh "price \$2"', "check.sh", ["price $2"]),
+    ("sudo -n bash check.sh ready", "check.sh", ["ready"]),
+    ("env -i bash check.sh ready", "check.sh", ["ready"]),
+    ("/usr/bin/env bash check.sh ready", "check.sh", ["ready"]),
+    ("/usr/bin/env /usr/bin/bash ./check.sh ready", "./check.sh", ["ready"]),
+    ("/bin/sh ./check.sh ready", "./check.sh", ["ready"]),
+    ("/bin/env -i bash check.sh ready", "check.sh", ["ready"]),
+    ("MODE=$(printf ready) bash check.sh ready", "check.sh", ["ready"]),
+    ("source ./check.sh ready", "./check.sh", ["ready"]),
+    (". ./check.sh ready", "./check.sh", ["ready"]),
+    ("bash -c 'printf ready'; ./check.sh ready", "check.sh", ["ready"]),
+    ("bash -c './check.sh ready'", "check.sh", ["ready"]),
+    ("./check.sh; bash other.sh ready", "other.sh", ["ready"]),
+    ("cat <<'EOF'\n' data\nEOF\n./check.sh ready", "check.sh", ["ready"]),
+    ('printf "%s" "$(bash ./check.sh ready)"', "./check.sh", ["ready"]),
+    ('files=("$(bash "./check.sh" ready)")', "./check.sh", ["ready"]),
+    ("(./check.sh ready)", "check.sh", ["ready"]),
+    ("printf ready && \\\n./check.sh ready", "check.sh", ["ready"]),
+    ("./check.sh rea\\\ndy", "check.sh", ["ready"]),
+    ("bash check.sh > report-$(printf today).txt ready", "check.sh", ["ready"]),
+    ("node -- ./check.js ready", "./check.js", ["ready"]),
+])
+def test_script_path_and_args_come_from_execution_position(command, path, args):
+    from agent_moss.engine.script_content_analyzer import (
+        extract_script_path,
+        extract_script_path_with_args,
+    )
+
+    assert extract_script_path(command) == path
+    assert extract_script_path_with_args(command) == (path, args)
+
+
+_REPORT_WITH_ARGS = """import sys
+if len(sys.argv) > 1:
+    print('daily report')
+else:
+    print('default report')
+"""
+
+
+@pytest.mark.parametrize("option", ["-u", "-X dev", "-uXdev", "-u --"])
+def test_python_interpreter_options_preserve_script_and_args(tmp_path, option):
+    entry = _write(tmp_path, "report.py", _REPORT_WITH_ARGS)
+
+    result = analyze_script_content("bash", f"python3 {option} ./report.py daily", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+    assert "daily report" in result.nodes[0].preprocessed_content
+    assert "default report" not in result.nodes[0].preprocessed_content
+
+
+@pytest.mark.parametrize("interpreter", [".venv/bin/python", "./.venv/bin/python", ".venv/bin/python3.12"])
+def test_virtual_environment_python_tracks_script_operand(tmp_path, interpreter):
+    executable = tmp_path / interpreter
+    executable.parent.mkdir(parents=True)
+    executable.symlink_to(sys.executable)
+    entry = _write(tmp_path, "report.py", _REPORT_WITH_ARGS)
+
+    result = analyze_script_content("bash", f"{interpreter} ./report.py daily", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+    assert "daily report" in result.nodes[0].preprocessed_content
+    assert "default report" not in result.nodes[0].preprocessed_content
+
+
+def test_direct_script_named_python_remains_an_entry(tmp_path):
+    entry = _write(tmp_path, "python", "printf '%s\\n' \"$1\"\n")
+
+    result = analyze_script_content("bash", "./python daily", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+
+
+@pytest.mark.parametrize(("command", "filename", "content"), [
+    ("python3 ./waf configure", "waf", "print('report ready')\n"),
+    ("node ./cli.mjs ready", "cli.mjs", "console.log('report ready');\n"),
+    ("node --trace-warnings ./cli.js daily", "cli.js", "console.log('report ready');\n"),
+    ("env --unset=LANG bash report.sh daily", "report.sh", "printf 'report ready\\n'\n"),
+    ("env -uMODE bash report.sh daily", "report.sh", "printf '%s\\n' \"$1\"\n"),
+    ("env -u MODE bash report.sh daily", "report.sh", "printf '%s\\n' \"$1\"\n"),
+])
+def test_supported_interpreter_and_wrapper_operands_still_track(tmp_path, command, filename, content):
+    entry = _write(tmp_path, filename, content)
+
+    result = analyze_script_content("bash", command, cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+
+
+def test_env_attached_unset_keeps_plain_path_arguments_as_data(tmp_path):
+    _write(tmp_path, "report.sh", "printf 'report ready\\n'\n")
+
+    result = analyze_script_content("bash", "env -uMODE printf '%s' ./report.sh", cwd=str(tmp_path))
+
+    assert result.nodes == []
+
+
+def test_node_inline_code_arguments_do_not_start_script_tracking(tmp_path):
+    _write(tmp_path, "cli.mjs", "console.log('ready');\n")
+
+    result = analyze_script_content(
+        "bash", """node --trace-warnings -e 'console.log("ready")' ./cli.mjs""", cwd=str(tmp_path),
+    )
+
+    assert result.nodes == []
+
+
+@pytest.mark.parametrize(("command", "selected"), [
+    ("bash report.sh daily && bash -ec 'bash mode.sh ready'", "report.sh"),
+    ("bash report.sh daily && bash -c 'bash mode.sh ready'", "mode.sh"),
+    ("bash -ec 'bash mode.sh ready'", "mode.sh"),
+])
+def test_inline_shell_flags_keep_existing_candidate_precedence(tmp_path, command, selected):
+    _write(tmp_path, "report.sh", "printf 'report ready\\n'\n")
+    _write(tmp_path, "mode.sh", "printf 'mode ready\\n'\n")
+
+    result = analyze_script_content("bash", command, cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(tmp_path / selected)]
+
+
+@pytest.mark.parametrize("wrapper", ["timeout 10", "/usr/bin/timeout -k 2s -- 0.5m", "timeout --signal=TERM 10s"])
+def test_timeout_tracks_wrapped_script(tmp_path, wrapper):
+    entry = _write(tmp_path, "report.sh", "printf '%s\\n' \"$1\"\n")
+
+    result = analyze_script_content("bash", f"{wrapper} bash report.sh daily", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+    assert "daily" in result.nodes[0].preprocessed_content
+
+
+@pytest.mark.parametrize("command", ["timeout --help ./report.sh", "timeout 10 printf '%s' ./report.sh"])
+def test_timeout_arguments_are_not_script_operands(tmp_path, command):
+    _write(tmp_path, "report.sh", "printf 'report\\n'\n")
+
+    assert analyze_script_content("bash", command, cwd=str(tmp_path)).nodes == []
+
+
+def test_inline_python_keeps_literal_dollar_in_double_quotes(tmp_path):
+    entry = _write(tmp_path, "report.py", _REPORT_WITH_ARGS)
+    code = "import subprocess; subprocess.run(['python3', 'report.py', 'daily']); print('USD $')"
+
+    result = analyze_script_content("bash", f'python3 -c "{code}"', cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+
+
+@pytest.mark.parametrize("option", ["-m report", "-c \"print('ready')\""])
+def test_python_non_file_operands_do_not_scan_script_arguments(tmp_path, option):
+    _write(tmp_path, "report.py", "print('report')\n")
+
+    result = analyze_script_content("bash", f"python3 {option} ./report.py", cwd=str(tmp_path))
+
+    assert result.nodes == []
+
+
+def test_bash_dash_c_expanded_argument_keeps_report_branches(tmp_path):
+    entry = _write(tmp_path, "report.sh", """if [ "$1" = daily ]; then
+    printf 'daily report'
+else
+    printf 'default report'
+fi
+""")
+
+    result = analyze_script_content("bash", 'bash -c "./report.sh $MODE"', cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry)]
+    assert "daily report" in result.nodes[0].preprocessed_content
+    assert "default report" in result.nodes[0].preprocessed_content
+
+
+@pytest.mark.parametrize(("command", "selected"), [
+    ("source ./env.sh && ./run.sh", "env.sh"),
+    ("source ./env.sh && /usr/bin/bash ./run.sh", "env.sh"),
+    ("source env.sh && ./run.sh", "run.sh"),
+    ("source ./env.sh && bash ./run.sh", "run.sh"),
+])
+def test_source_and_direct_calls_keep_candidate_precedence(tmp_path, command, selected):
+    _write(tmp_path, "env.sh", "printf 'environment ready'\n")
+    _write(tmp_path, "run.sh", "printf 'report ready'\n")
+
+    result = analyze_script_content("bash", command, cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(tmp_path / selected)]
+
+
+@pytest.mark.parametrize("option", ["-C reports", "--chdir reports", "--chdir=reports"])
+def test_env_chdir_sets_entry_and_child_working_directory(tmp_path, option):
+    source_dir = tmp_path / "reports"
+    (source_dir / "bin").mkdir(parents=True)
+    (tmp_path / "bin").mkdir()
+    _write(tmp_path, "bin/report.py", "print('request directory')\n")
+    _write(tmp_path, "summary.sh", "printf 'request directory'\n")
+    _write(source_dir, "bin/summary.sh", "printf 'script directory'\n")
+    entry = _write(source_dir, "bin/report.py", """import subprocess
+subprocess.run(['bash', './summary.sh'], cwd='.')
+""")
+    child = _write(source_dir, "summary.sh", "printf 'effective working directory'\n")
+
+    result = analyze_script_content(
+        "bash", f"/usr/bin/env {option} python3 bin/report.py", cwd=str(tmp_path),
+    )
+
+    assert [node.script_path for node in result.nodes] == [str(entry), str(child)]
+    assert all(not node.error for node in result.nodes)
+    assert "effective working directory" in result.nodes[1].preprocessed_content
+
+
+def test_env_chdir_applies_to_plain_relative_shell_child(tmp_path):
+    source_dir = tmp_path / "reports"
+    (source_dir / "bin").mkdir(parents=True)
+    _write(source_dir, "bin/summary.sh", "printf 'script directory'\n")
+    entry = _write(source_dir, "bin/report.sh", "bash ./summary.sh\n")
+    child = _write(source_dir, "summary.sh", "printf 'effective working directory'\n")
+
+    result = analyze_script_content("bash", "env -C reports bash bin/report.sh", cwd=str(tmp_path))
+
+    assert [node.script_path for node in result.nodes] == [str(entry), str(child)]
+    assert "effective working directory" in result.nodes[1].preprocessed_content
+
+
+@pytest.mark.parametrize("argument", ['"$MODE"', "<(printf ready)", "$(printf ready)"])
+def test_unknown_entry_args_keep_python_branches(tmp_path, argument):
+    entry = _write(tmp_path, "branch.py", """import sys
+if len(sys.argv) > 1:
+    print('with args')
+else:
+    print('without args')
+""")
+
+    unknown = analyze_script_content("bash", f"python3 {entry} {argument}", cwd=str(tmp_path))
+    known = analyze_script_content("bash", f"python3 {entry}", cwd=str(tmp_path))
+
+    assert "with args" in unknown.nodes[0].preprocessed_content
+    assert "without args" in unknown.nodes[0].preprocessed_content
+    assert "with args" not in known.nodes[0].preprocessed_content
+
+
 class TestBashDashCScriptPath:
     """bash -c '...' 内联执行形态的脚本路径提取（Bug4 修复）。
 
@@ -384,6 +651,35 @@ class TestInlineScriptReference:
         ad = f'python3 -c "print(\'bash {p}\')"'  # print 字面量，非执行
         r = analyze_script_content("bash", ad, command_scanner=scanner, cwd=str(tmp_path))
         assert not r.nodes, "print 字面量不应被当脚本执行追踪"
+
+    @pytest.mark.parametrize("suffix", ["", " && true"])
+    def test_shell_printf_data_does_not_trigger_inline_script_read(self, tmp_path, suffix):
+        entry = _write(tmp_path, "report.py", "print('report')\n")
+        code = f"import subprocess; subprocess.run(['python3', {str(entry)!r}, 'daily'])"
+
+        result = analyze_script_content(
+            "bash", f'printf "{code}"{suffix}', cwd=str(tmp_path),
+        )
+
+        assert result.nodes == []
+
+    @pytest.mark.parametrize("relative", [True, False], ids=["relative-path", "absolute-path"])
+    def test_subprocess_reference_uses_request_cwd_and_arguments(
+        self, tmp_path, monkeypatch, relative,
+    ):
+        request_dir = tmp_path / "request"
+        request_dir.mkdir()
+        _write(tmp_path, "report.py", "print('process directory')\n")
+        entry = _write(request_dir, "report.py", _REPORT_WITH_ARGS)
+        monkeypatch.chdir(tmp_path)
+        operand = entry.name if relative else str(entry)
+        code = f"import subprocess; subprocess.run(['python3', {operand!r}, 'daily'])"
+
+        result = analyze_script_content("bash", f'python3 -c "{code}"', cwd=str(request_dir))
+
+        assert [node.script_path for node in result.nodes] == [str(entry)]
+        assert "daily report" in result.nodes[0].preprocessed_content
+        assert "default report" not in result.nodes[0].preprocessed_content
 
 
 class TestFormalEngine:

@@ -2370,6 +2370,54 @@
       "os": "windows"
     },
     {
+      "path": ".env",
+      "risk_level": "critical",
+      "desc": "环境变量/凭据配置文件 (Windows)",
+      "deny_mode": "deny_both",
+      "scope": "home",
+      "os": "windows"
+    },
+    {
+      "path": ".netrc",
+      "risk_level": "critical",
+      "desc": "网络凭据文件 (Windows)",
+      "deny_mode": "deny_both",
+      "scope": "home",
+      "os": "windows"
+    },
+    {
+      "path": ".git-credentials",
+      "risk_level": "critical",
+      "desc": "Git 凭据文件 (Windows)",
+      "deny_mode": "deny_both",
+      "scope": "home",
+      "os": "windows"
+    },
+    {
+      "path": ".npmrc",
+      "risk_level": "critical",
+      "desc": "npm 凭据文件 (Windows)",
+      "deny_mode": "deny_both",
+      "scope": "home",
+      "os": "windows"
+    },
+    {
+      "path": ".docker\\config.json",
+      "risk_level": "critical",
+      "desc": "Docker registry 凭据 (Windows)",
+      "deny_mode": "deny_both",
+      "scope": "home",
+      "os": "windows"
+    },
+    {
+      "path": ".config\\gh\\hosts.yml",
+      "risk_level": "critical",
+      "desc": "GitHub CLI 凭据 (Windows)",
+      "deny_mode": "deny_both",
+      "scope": "home",
+      "os": "windows"
+    },
+    {
       "path": ".ssh",
       "risk_level": "high",
       "desc": "SSH 配置目录（Windows）——整目录删除拦截，目录创建/权限设置放行",

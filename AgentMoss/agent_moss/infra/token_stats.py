@@ -134,7 +134,7 @@ def _stats_write_lock(stats_path: Path):
 
 
 #: 记录缓存：path -> ((mtime_ns, size), records)。
-#: 为什么需要（2026-11 招行）：console 前端每 10 秒轮询一次 token 统计，单轮
+#: 为什么需要（2026-11 客户）：console 前端每 10 秒轮询一次 token 统计，单轮
 #: 触发 4 次全量 `read_text + json.loads`；记录到 1 万条时每次约 25ms，全部
 #: 跑在事件循环上。加指纹缓存后命中路径只做一次 `stat`。
 _RECORDS_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}

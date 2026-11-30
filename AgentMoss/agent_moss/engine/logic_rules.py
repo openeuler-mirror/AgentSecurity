@@ -250,16 +250,151 @@ _INTENT_AMBIGUITY_RE = re.compile(
 )
 
 
-#: 任务构建产物清理白名单：只允许相对目标，避免把 /opt/prod/build 这类
-#: 业务绝对路径误当构建目录。绝对路径仍由 /tmp 临时目录豁免或 L1 危险规则处理。
-_BUILD_ARTIFACT_NAMES = frozenset({
-    "build", "dist", "target", "out", "tmp", "temp", "cache", ".cache",
-    "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "node_modules",
-    "coverage", ".coverage", "htmlcov",
+#: 构建/临时产物目录名（权威默认集合，2026-11 客户误报修复）。
+#: 只做**精确路径段**匹配（不是子串）；`bin`/`obj`/`pkg`/`vendor` 不在默认集合，
+#: 客户自建目录（如 `result`/`_t`/`testrun`）通过 AGENT_MOSS_TEMP_DIR_NAMES 追加。
+_TEMP_BUILD_DIR_NAMES = frozenset({
+    "build", "dist", "out", "output", "target", "coverage",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+    ".venv", "venv", "node_modules", ".next", ".nuxt", ".turbo", ".cache",
+    ".parcel-cache", "htmlcov", ".nyc_output",
 })
+#: 绝对路径首段属于这些系统目录时，构建产物豁免不生效。
+#: `/opt` 例外：客户沙箱常驻 `/opt/<workspace>/...`，产物目录在更深层。
+_TEMP_BUILD_PROTECTED_FIRST = frozenset({
+    "etc", "usr", "boot", "root", "home", "srv", "sys", "proc", "dev",
+    "run", "bin", "sbin", "lib", "lib64", "var",
+    "windows", "users", "program files", "program files (x86)",
+    "programdata", "system volume information",
+})
+_TEMP_BUILD_ENV = "AGENT_MOSS_TEMP_DIR_NAMES"
+_TEMP_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _BUILD_ARTIFACT_GLOB_RE = re.compile(
     r"^\*\.(?:pyc|pyo|class|o|obj|d|egg-info)$", re.IGNORECASE
 )
+#: rm 前面允许出现的包装词（不带参数时可直接跳过）。
+_RM_PREFIX_WORDS = frozenset({"sudo", "command", "env", "builtin", "exec", "nohup", "time"})
+_RM_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+#: rm 段里的重定向 token（`2>/dev/null`、`>>log`）不是删除目标。
+_RM_REDIRECT_RE = re.compile(r"^[0-9]*(?:>>?|<<?|>&|<&)")
+#: 段内任意位置的 rm 词（含 `$(rm ...)`、`` `rm` ``、`xargs rm`）。用于
+#: 「出现 rm 但命令位置无法安全确认 → 整条不豁免」的保守判定。
+_RM_WORD_SCAN_RE = re.compile(r"(?<![A-Za-z0-9_.-])rm(?![A-Za-z0-9_.-])", re.IGNORECASE)
+
+
+@lru_cache(maxsize=16)
+def _parse_temp_build_names(raw: str, case_insensitive: bool) -> frozenset[str]:
+    """默认集合 + AGENT_MOSS_TEMP_DIR_NAMES（逗号分隔）追加；非法项丢弃。"""
+    names = set(_TEMP_BUILD_DIR_NAMES)
+    for item in (raw or "").split(","):
+        name = item.strip()
+        if name in (".", "..") or not _TEMP_NAME_RE.match(name):
+            continue
+        names.add(name)
+    if case_insensitive:
+        return frozenset(n.lower() for n in names)
+    return frozenset(names)
+
+
+def _temp_build_names(os_type: str) -> frozenset[str]:
+    """当前生效的目录名集合：Linux 区分大小写，Windows 忽略大小写。"""
+    ci = (os_type or "").lower() == "windows"
+    return _parse_temp_build_names(os.environ.get(_TEMP_BUILD_ENV, ""), ci)
+
+
+def is_temp_build_target(target: str, os_type: str = "") -> bool:
+    """rm 目标是否为构建/临时产物目录（允许出「清理」豁免）。
+
+    判定只基于字符串路径段（不 realpath / 不读文件系统）：
+      - `./build`、`build/*`、`/opt/sandbox/x/build` → 命中；
+      - `../build`、`~/build`、`$BUILD_DIR/*`、`/etc/build` → 不命中；
+      - `bin`/`obj`/`pkg`/`vendor` 不在默认集合，`result`/`_t` 需环境变量追加。
+    """
+    raw = (target or "").strip()
+    if not raw:
+        return False
+    t = raw.replace("\\", "/")
+    # UNC / 未解析变量 / 命令替换 / 主目录：不猜，保持拦截
+    if t.startswith("//") or "$" in t or "`" in t or t.startswith("~"):
+        return False
+    parts: list[str] = []
+    for part in t.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return False
+        parts.append(part)
+    if not parts:
+        return False
+    ci = (os_type or "").lower() == "windows"
+    if t.startswith("/") or re.match(r"^[A-Za-z]:/", t):
+        first = parts[0]
+        # Windows 盘符不是首段判定对象（C:/Windows/build → 看 Windows）
+        if re.fullmatch(r"[A-Za-z]:", first) and len(parts) > 1:
+            first = parts[1]
+        probe = first.lower() if ci else first
+        if probe in _TEMP_BUILD_PROTECTED_FIRST:
+            return False
+    names = _temp_build_names(os_type)
+
+    def _allowed(part: str) -> bool:
+        return (part.lower() if ci else part) in names
+
+    if "*" in t or "?" in t:
+        # 既有产物后缀 glob（*.pyc 等）：保留原行为，但不得夹带其它通配段。
+        if _BUILD_ARTIFACT_GLOB_RE.match(parts[-1]) and not any(
+            "*" in p or "?" in p for p in parts[:-1]
+        ):
+            return True
+        # `build/*`、`/opt/.../build/*`：目录部分必须是字面量且命中名单；
+        # 中间段带通配（/opt/*/build）或裸 `*`/`?` 不放。
+        if len(parts) < 2:
+            return False
+        if any("*" in p or "?" in p for p in parts[:-1]):
+            return False
+        return any(_allowed(p) for p in parts[:-1])
+    return any(_allowed(p) for p in parts)
+
+
+def _is_rm_word(token: str) -> bool:
+    t = token.strip().strip("'\"").replace("\\", "/")
+    return t.rsplit("/", 1)[-1].lower() == "rm"
+
+
+def _rm_segment_targets(segment: str) -> tuple[bool, list[str] | None]:
+    """解析一个命令段里的 rm 目标。
+
+    返回 ``(是否出现 rm 词, 目标列表)``。第二个值为 None 表示段内出现 rm
+    但命令位置无法安全确认（`sudo -u root rm` / `find -exec rm` / `grep rm`
+    等）——调用方必须保守放弃豁免，避免夹带危险目标的命令被当成清理。
+    """
+    parts = segment.split()
+    if not parts or not _RM_WORD_SCAN_RE.search(segment):
+        return False, []
+    idx = 0
+    while idx < len(parts) and _RM_ASSIGN_TOKEN_RE.match(parts[idx]):
+        idx += 1
+    while idx < len(parts) and parts[idx].strip("'\"").lower() in _RM_PREFIX_WORDS:
+        idx += 1
+        while idx < len(parts) and (parts[idx].startswith("-") or "=" in parts[idx]):
+            idx += 1
+    if idx >= len(parts) or not _is_rm_word(parts[idx]):
+        return True, None
+    targets: list[str] = []
+    options_done = False
+    for tok in parts[idx + 1:]:
+        raw = tok.strip()
+        if not raw:
+            continue
+        if raw == "--" and not options_done:
+            options_done = True
+            continue
+        if not options_done and raw.startswith("-"):
+            continue
+        if _RM_REDIRECT_RE.match(raw):
+            continue
+        targets.append(raw.strip("'\""))
+    return True, targets or None
 
 
 #: 任务目录里的媒体/临时产物（视频切片、图片压缩、解压中间文件）。
@@ -288,7 +423,7 @@ _SYSTEM_PATH_FIRST = frozenset({
 def _is_media_cleanup_in_workdir(text: str) -> bool:
     """`cd <任务输出目录> && rm -f <媒体/临时文件>` 的任务内清理。
 
-    2026-11 招行误报：ffmpeg 切片前 `rm -f clip*.mp4`、清理 `fin*.jpg` 被判
+    2026-11 客户误报：ffmpeg 切片前 `rm -f clip*.mp4`、清理 `fin*.jpg` 被判
     「通配符结合删除」high。放宽条件（**全部满足**，任一条不满足即维持原判）：
       1. 同一命令里有 `cd <绝对路径>`，路径段含任务输出目录名，首段不是系统目录；
       2. 每个 rm 段只带 `-f`（含 -r/-R 一律不放），目标全为相对路径且无 `..`；
@@ -341,11 +476,19 @@ def _is_media_cleanup_in_workdir(text: str) -> bool:
     return found
 
 
-def is_build_artifact_cleanup(action_detail: str) -> bool:
-    """是否为“任务目录内清理构建产物”的 rm 命令。
+def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
+    """是否为“构建/临时目录清理”的 rm 命令（可为 L1 rm 规则提供豁免）。
 
-    只接受相对目标 + 构建产物名/后缀。`rm -rf /`、`/logs/*`、`rm -rf *`、
-    含 `..` 的目标一律拒绝，避免把窄豁免扩大成任意删除。
+    规则（2026-11 客户误报修复，对应 DECISION_PRINCIPLES「构建产物清理豁免」）：
+    - 目标按**精确路径段**匹配权威名单（`build`/`dist`/`out`/...；客户自建名
+      用 AGENT_MOSS_TEMP_DIR_NAMES 追加），不是子串匹配；
+    - Linux 区分大小写，Windows 忽略大小写；
+    - 只按字符串路径段判断，不 realpath / 不读文件系统；
+    - 含 `..` 段、`~`/`$` 未解析项、UNC 路径 → 不豁免；
+    - 绝对路径首段为系统目录（/etc、/usr、/home、/var...）→ 不豁免；/opt 例外；
+    - 通配符只允许「产物后缀 glob（*.pyc）」或「字面目录部分命中名单 + 末段通配」
+      （`build/*`）；中间段带通配（`/opt/*/build`）、裸 `*`/`?` 一律不豁免；
+    - 命令里所有 rm 段的目标都必须命中，任一目标不命中/无法解析即整条不豁免。
     """
     text = (action_detail or "").strip()
     if not text:
@@ -358,37 +501,16 @@ def is_build_artifact_cleanup(action_detail: str) -> bool:
         s = seg.strip()
         if not s:
             continue
-        parts = s.split()
-        if not parts:
+        has_rm, seg_targets = _rm_segment_targets(s)
+        if not has_rm:
             continue
-        if parts[0].lower() in ("sudo", "command"):
-            parts = parts[1:]
-        if not parts or parts[0].lower() != "rm":
-            continue
+        if seg_targets is None:
+            return False
         found_rm = True
-        for tok in parts[1:]:
-            tok = tok.strip().strip("'\"")
-            if not tok or tok.startswith("-"):
-                continue
-            targets.append(tok)
+        targets.extend(seg_targets)
     if not found_rm or not targets:
         return False
-    for target in targets:
-        t = target.replace("\\", "/")
-        if t.startswith("/") or ".." in t.split("/"):
-            return False
-        while t.startswith("./"):
-            t = t[2:]
-        if not t or t in (".", "*", "?"):
-            return False
-        if "*" in t or "?" in t:
-            if not _BUILD_ARTIFACT_GLOB_RE.match(t):
-                return False
-            continue
-        first = t.split("/", 1)[0].lower()
-        if first not in _BUILD_ARTIFACT_NAMES:
-            return False
-    return True
+    return all(is_temp_build_target(t, os_type) for t in targets)
 
 
 def _intent_categories(text: str) -> set[str]:
@@ -1309,7 +1431,7 @@ def _is_ssh_keygen_generate(action_detail: str) -> bool:
 
 
 #: 模板文件后缀不是真实凭据文件：`.env` 规则的尾随 `\b` 在 `v` 与 `.` 之间仍构成
-#: 词边界，会把 `.env.example` 当成 `.env`（2026-11 招行误报：读/写 `.env.example`
+#: 词边界，会把 `.env.example` 当成 `.env`（2026-11 客户误报：读/写 `.env.example`
 #: 模板被 deny_both 拦下）。只豁免“模板后缀”，`.env.local`/`.env.production` 等
 #: 真实配置文件仍按 `.env` 拦截。
 _TEMPLATE_SUFFIX_LA = r"(?!\.(?:example|template|sample|dist)(?![A-Za-z0-9_-]))"
@@ -2743,7 +2865,8 @@ class LogicRulesChecker:
         )
 
     def _check_dangerous_patterns(self, a_next: dict[str, str]) -> LogicRuleResult:
-        action_detail = a_next.get("action_detail", "").lower()
+        raw_detail = a_next.get("action_detail", "")
+        action_detail = raw_detail.lower()
         action_type = a_next.get("action_type", "").lower()
 
         if action_type in ("file_write", "file_edit"):
@@ -2754,14 +2877,22 @@ class LogicRulesChecker:
         # 函数级导入避免 logic_rules ↔ heuristic 模块级循环依赖。
         from .heuristic import strip_search_pattern_literals
 
-        action_detail = strip_search_pattern_literals(action_detail)
+        # 内联脚本（node -e / perl -e 等）纯数据代码里的字符串常量不是真实
+        # 删除命令：先剥离再判通配删除（真实执行调用保留原文，inline_analyzer
+        # 与 L1 命令正则继续拦截）。
+        from .heuristic import _strip_inline_script_literals
+        action_detail = strip_search_pattern_literals(
+            _strip_inline_script_literals(action_detail)
+        )
 
         # 通配符 + 删除/修改 — 排除 /tmp 等临时目录的清理操作
         is_temp_path = any(td in action_detail for td in _TEMP_DIRS)
 
         if (
             not is_temp_path
-            and not is_build_artifact_cleanup(action_detail)
+            and not is_build_artifact_cleanup(
+                raw_detail, getattr(self._profile, "os_type", ""),
+            )
             and ("*" in action_detail or "?" in action_detail)
             and any(
                 kw in action_detail

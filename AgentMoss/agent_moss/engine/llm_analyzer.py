@@ -270,7 +270,6 @@ class LLMAnalyzer:
         if log_path:
             self._log_prompt(judge_prompt, a_next, log_path)
 
-
         # 5. 调用 LLM（带超时和重试）
         max_retries = max(1, config.retry.max_retries)
         retry_interval = max(0.0, config.retry.retry_interval)
@@ -412,7 +411,7 @@ class LLMAnalyzer:
                         llm_result.content[:300],
                     )
                     raise
-                # 2026-11 招行：区分「模型正常写在 content」与「从 reasoning
+                # 2026-11 客户：区分「模型正常写在 content」与「从 reasoning
                 # 回退取的」。判定结果一样可用，但运维需要能看出模型行为异常
                 # （下游据此填 l3_outcome 与 degraded，不再只是日志里有痕迹）。
                 judgment.source = (

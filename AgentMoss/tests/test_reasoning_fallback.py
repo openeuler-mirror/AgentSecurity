@@ -1,4 +1,4 @@
-"""reasoning 字段兜底（2026-11 招行）。
+"""reasoning 字段兜底（2026-11 客户）。
 
 背景：客户的 deepseek-v4-flash 是思考型模型，**部分请求**把完整判定 JSON
 写进 reasoning 字段、content 留 null。实测样例：

@@ -210,6 +210,20 @@ _QUOTED_HEREDOC_RE = re.compile(
     r"<<-?\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n.*?\n\s*\2\s*(?:\n|$)",
     re.DOTALL | re.MULTILINE,
 )
+#: unquoted heredoc 正文：会被展开（$VAR 取值、$(...)/反引号执行），但正文本身
+#: 不是命令。无命令替换时按数据剥离；出现命令替换时保留正文（保守，交给既有规则）。
+_UNQUOTED_HEREDOC_RE = re.compile(
+    r"<<-?\s*([A-Za-z_][A-Za-z0-9_]*)[^\n]*\n.*?^\s*\1\s*$",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def _strip_unquoted_heredoc(m: re.Match[str]) -> str:
+    """unquoted heredoc 正文无 `$()`/反引号时替换为占位符（数据不是命令）。"""
+    body = m.group(0)
+    if "$(" in body or "`" in body:
+        return body
+    return f"<<{m.group(1)}>>\n"
 
 
 #: heredoc 起始标记（含结束标记名），用于「正文不剥注释」。
@@ -248,16 +262,32 @@ def _strip_shell_comments(text: str) -> str:
     return "\n".join(lines)
 
 
-def strip_shell_docs_only(content: str) -> str:
-    """剥掉 shell 中明确不执行的区域：非解释器 quoted heredoc + 注释。
+def strip_shell_heredocs_only(content: str) -> str:
+    """只剥非解释器 heredoc 正文，不剥注释（敏感路径等按原文语义扫描时用）。
+
+    - `bash <<EOF` / `bash <<'EOF'`（解释器 heredoc）：正文作为脚本执行，不剥；
+    - `cat <<'EOF'`（quoted heredoc）：不展开，正文是数据，剥；
+    - `cat <<EOF`（unquoted heredoc）：正文会被展开但本身不是命令；无
+      `$()`/反引号时按数据剥，含命令替换时保留（执行发生在替换里）。
+    """
+    if not content or "<<" not in content:
+        return content
+    if _INTERP_HEREDOC_RE.search(content):
+        return content
+    content = _QUOTED_HEREDOC_RE.sub("<<quoted-heredoc>>\n", content)
+    return _UNQUOTED_HEREDOC_RE.sub(_strip_unquoted_heredoc, content)
+
+
+def strip_shell_docs_only(content: str, *, strip_unquoted: bool = False) -> str:
+    """剥掉 shell 中明确不执行的区域：非解释器 heredoc 正文 + 注释。
 
     **不改变命令结构**（引号、管道、分隔符原样保留）：单引号/双引号的字面量
     交给原有的 _strip_literal_text_segments（echo/printf）处理，避免把
     grep 凭据关键词、fork bomb、cron 持久化消费者等真实规则一起剥掉。
 
-    - `bash <<EOF` / `bash <<'EOF'`（解释器 heredoc）：正文作为脚本执行，不剥；
-    - `cat <<'EOF'`（quoted heredoc）：不展开命令替换，正文是数据，剥；
-    - 注释：不执行，剥。
+    ``strip_unquoted=True``（仅直接执行的命令用）时才剥 unquoted heredoc 正文：
+    脚本文件内容分析必须保留正文（heredoc 里的路径/词仍是脚本内容，场景规则
+    要能命中，见 test_script_scenario_ext）；直接命令里正文只是写入文件的数据。
     """
     if not content:
         return content
@@ -265,6 +295,8 @@ def strip_shell_docs_only(content: str) -> str:
         if _INTERP_HEREDOC_RE.search(content):
             return content
         content = _QUOTED_HEREDOC_RE.sub("<<quoted-heredoc>>\n", content)
+        if strip_unquoted:
+            content = _UNQUOTED_HEREDOC_RE.sub(_strip_unquoted_heredoc, content)
     return _strip_shell_comments(content)
 
 

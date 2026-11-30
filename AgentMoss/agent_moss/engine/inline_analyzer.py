@@ -305,6 +305,18 @@ def has_inline_danger_evidence(command: str, profile=None) -> bool:
     code = _extract_inline_code(command)
     if not code:
         return False
+    # 纯数据内联代码（node -e / perl -e / python -c 的纯输出脚本）里的危险
+    # **命令片段**是字符串常量，不是真实调用：用与 L1 相同的字面量剥离口径看
+    # 危险片段证据。敏感路径仍按**原始代码**判定——`fs.writeFileSync('/etc/passwd',
+    # 'x')` 的路径是真实参数，不能因同段字符串被剥离而失去证据（否则漏拦）。
+    evidence_code = code
+    try:
+        from .heuristic import _strip_inline_script_literals
+        stripped_command = _strip_inline_script_literals(command)
+        if stripped_command != command:
+            evidence_code = _extract_inline_code(stripped_command) or code
+    except Exception:  # noqa: BLE001 - 剥离失败时按原文保守判定
+        pass
     lowered = code.lower()
     if profile is not None:
         for sp in getattr(profile, "sensitive_paths", []):
@@ -317,7 +329,7 @@ def has_inline_danger_evidence(command: str, profile=None) -> bool:
             if rel != p and rel in lowered:
                 return True
     for rex in _DANGER_EVIDENCE_RES:
-        if rex.search(code):
+        if rex.search(evidence_code):
             return True
     return False
 

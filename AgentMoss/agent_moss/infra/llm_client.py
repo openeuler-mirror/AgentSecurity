@@ -34,7 +34,7 @@ class LLMResult:
     completion_tokens: int = 0  # LLM 生成的 token 数
     total_tokens: int = 0       # 总 token 数（prompt + completion）
     model: str = ""             # 实际使用的模型名称（可能被 Provider 路径修改）
-    # 2026-11 招行：content 为空、判定 JSON 实际落在 reasoning 类字段。
+    # 2026-11 客户：content 为空、判定 JSON 实际落在 reasoning 类字段。
     # 供上层把「本次判定取自 reasoning」透出到响应/指标，而不是静默自愈 ——
     # 兜底能让判定继续工作，但模型行为异常这件事必须让运维看得见。
     used_reasoning_fallback: bool = False
@@ -239,7 +239,7 @@ def create_client(config: LLMConfig | None = None) -> OpenAI:
 def _response_field_lengths(msg) -> dict[str, int]:
     """枚举 message 里所有**非空**字段的长度（诊断空返回的必备信息）。
 
-    历史教训（2026-11 招行）：模型返回 ``completion_tokens=185`` 但
+    历史教训（2026-11 客户）：模型返回 ``completion_tokens=185`` 但
     ``content`` 为空，旧诊断只打了 ``content`` / ``reasoning_content`` 两个
     字段，看不到内容到底落在哪 —— 只能猜。这里把 message 的**所有字段**
     实际长度都列出来，包括网关通过 ``model_extra`` 塞进来的非标准字段
@@ -309,7 +309,7 @@ def _describe_response(response) -> str:
 #: 循环上，而 ``call_llm`` 每次都在独立线程里用 ``asyncio.run`` 建一个短生命
 #: 周期循环；若把异步客户端也缓存，下一次调用会复用一个事件循环已关闭的连接池，
 #: 立即报 ``APIConnectionError: Connection error.`` / ``Event loop is closed``
-#: （2026-11 招行现场，0.17.35 起的回归）。异步客户端必须每次新建。
+#: （2026-11 客户现场，0.17.35 起的回归）。异步客户端必须每次新建。
 _CLIENT_CACHE: dict[tuple, object] = {}
 _CLIENT_LOCK = threading.Lock()
 
@@ -385,7 +385,7 @@ def _record_llm_metrics(result: str, elapsed: float) -> None:
 def _dump_full_message(msg, limit: int = 8000) -> str:
     """把 message 的**完整原始结构**序列化成可读文本（空返回诊断用）。
 
-    为什么默认就要打全（2026-11 招行）：之前只打 ``content`` / ``reasoning_content``
+    为什么默认就要打全（2026-11 客户）：之前只打 ``content`` / ``reasoning_content``
     两个字段的长度，客户日志里明明有 ``completion_tokens=185`` 却看不出内容去了哪
     —— 排查只能靠猜。空返回是**异常路径**、频率低，打全不会把日志撑爆，却能一次
     定位到具体字段。超过 ``limit`` 字符才截断（防止恶意/异常的超大响应）。
@@ -481,7 +481,7 @@ def _reasoning_fallback_with_field(message) -> tuple[str, str]:
 
 def _reasoning_fallback_content(message) -> str:
     """content 为空时，从 ``reasoning`` / ``reasoning_content`` / ``thinking``
-    里提取**完整判定 JSON**（2026-11 招行兜底）。
+    里提取**完整判定 JSON**（2026-11 客户兜底）。
 
     背景：客户的 ``deepseek-v4-flash`` 是思考型模型，**部分请求**会把最终判定
     JSON 整个写进 ``reasoning`` 字段，``content`` 留 ``null``。实测样例：
@@ -678,7 +678,7 @@ async def _call_llm_with_client(
         )
 
     _llm_t0 = time.monotonic()
-    # 兜底标记（2026-11 招行）：非流式/流式两条路径都可能在 content 为空时
+    # 兜底标记（2026-11 客户）：非流式/流式两条路径都可能在 content 为空时
     # 从 reasoning 类字段取回判定，这里统一记录，随 LLMResult 透出到上层。
     _fallback_used = False
     _fb_field = ""
@@ -707,7 +707,7 @@ async def _call_llm_with_client(
                 _trace_empty_response(response)
                 # 默认就把**完整响应**打出来（不需要开任何开关）：空返回是异常
                 # 路径，频率低、日志量可控，但这是定位「token 去哪了」的唯一直接
-                # 证据。2026-11 招行就是只打两个字段，导致排查只能靠猜。
+                # 证据。2026-11 客户就是只打两个字段，导致排查只能靠猜。
                 full = _dump_full_message(message)
                 # 空返回/长度耗尽也要把实际消耗的 token 带出去（否则统计少算）。
                 _usage = response.usage
@@ -722,7 +722,7 @@ async def _call_llm_with_client(
                     if _usage
                     else None
                 )
-                # 2026-11 招行兜底：部分推理模型把**完整判定 JSON** 写进了
+                # 2026-11 客户兜底：部分推理模型把**完整判定 JSON** 写进了
                 # `reasoning` 字段、`content` 留 null。只在 reasoning 是合法
                 # JSON 且含判定字段时才回退使用；纯思考文本不采纳。
                 _fallback, _fb_field = _reasoning_fallback_with_field(message)
@@ -810,7 +810,7 @@ async def _call_llm_with_client(
                     delta_content = delta.content
                     if delta_content:
                         chunks_content.append(delta_content)
-                    # 2026-11 招行：思考型模型把答案放在 reasoning 里（流式时
+                    # 2026-11 客户：思考型模型把答案放在 reasoning 里（流式时
                     # 通过 delta.reasoning / reasoning_content / thinking 逐块下发）。
                     for _rk in ("reasoning", "reasoning_content", "thinking"):
                         _rv = getattr(delta, _rk, None)
@@ -841,7 +841,7 @@ async def _call_llm_with_client(
                     pass
 
             content = "".join(chunks_content)
-            # 2026-11 招行兜底：content 空但流式 reasoning 里是完整判定 JSON
+            # 2026-11 客户兜底：content 空但流式 reasoning 里是完整判定 JSON
             if not content and chunks_reasoning:
                 _raw_reasoning = "".join(chunks_reasoning)
                 _fb = _reasoning_text_fallback(_raw_reasoning)

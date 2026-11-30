@@ -426,7 +426,7 @@ async def health(request: Request):
 
     指标的意义：
     - ``loop_lag_ms`` / ``loop_lag_max_ms``：事件循环延迟。正常 <10ms；
-      持续几百毫秒说明有同步代码在阻塞（2026-11 招行 console 打不开就是这个）。
+      持续几百毫秒说明有同步代码在阻塞（2026-11 客户 console 打不开就是这个）。
     - ``pools``：各并发池当前占用。``pool:biz`` 打满 = 新 analyze 会被 503。
     - ``chain_nodes`` / ``chain_db_bytes``：链状态规模，用于提前发现膨胀。
     """
@@ -1043,7 +1043,7 @@ async def review(req: ReviewRequest):
     ⚠️ **必须在 executor 里跑**（2026-11 修）：本接口要读最多 10 万条
     AgentGate 记录、seed 全量时间线、跑 FormalEngine 全量验证，单次实测
     数百毫秒到数秒。而 AgentGate 是**每 100 次 analyze 自动触发一次**
-    ——跑在事件循环上时，招行现场表现为「analyze 一多，console 就打不开、
+    ——跑在事件循环上时，客户现场表现为「analyze 一多，console 就打不开、
     随后 503」。与 analyze 同样的处理：整体丢进线程池。
 
     路径解析与允许目录校验也在工作线程中执行，校验通过后才打开历史文件。

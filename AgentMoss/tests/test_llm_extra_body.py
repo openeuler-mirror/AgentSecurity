@@ -1,4 +1,4 @@
-"""LLM 配置透传（extra_body）的加载行为看护（2026-11 招行「关思考模式」后新增）。"""
+"""LLM 配置透传（extra_body）的加载行为看护（2026-11 客户「关思考模式」后新增）。"""
 
 from __future__ import annotations
 

@@ -88,7 +88,7 @@ def cmd_analyze(args):
             return 2
         # 「以 .json/.yaml/... 结尾」只在不含空白时才算"疑似写错的文件路径"。
         # ⚠️ 否则会把**合法命令**当路径：`cat /home/sandbox/config.yaml` 曾被判
-        # "文件不存在" 直接退出（2026-09 招行沙箱实测），而 `cat x.yaml` 这类
+        # "文件不存在" 直接退出（2026-09 客户沙箱实测），而 `cat x.yaml` 这类
         # 在读配置的运维里极常见。含空格 = 明显是命令，交命令模式。
         if target.lower().endswith(_FILE_LIKE_SUFFIXES) and " " not in target.strip():
             print(f"错误: 文件不存在: {target}", file=sys.stderr)
@@ -416,7 +416,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="AgentMoss security analysis engine")
     # `agent-moss --version` / `-V`：客户确认自己装的是哪个版本用
-    # （版本混淆在招行那边真出过：/tmp 产物的解释取决于版本，先让他能报版本号）。
+    # （版本混淆在客户那边真出过：/tmp 产物的解释取决于版本，先让他能报版本号）。
     parser.add_argument("--version", "-V", action="version", version=f"agent-moss {__version__}")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 

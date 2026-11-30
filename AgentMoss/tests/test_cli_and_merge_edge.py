@@ -90,7 +90,7 @@ def test_cli_accepts_commands_ending_in_file_like_suffix(cli_env):
     """命令文本以 .yaml/.json/.toml 结尾时不能被当成"写错的文件路径"。
 
     历史 bug：`agent-moss analyze "cat /home/sandbox/config.yaml"` 判成文件不存在
-    直接退出（招行沙箱实测）—— 而 `cat x.yaml` 这类在读配置的运维里极常见。
+    直接退出（客户沙箱实测）—— 而 `cat x.yaml` 这类在读配置的运维里极常见。
     现在只有**不含空白的单个 token** 才当疑似误写的文件路径。
     """
     # ① 含空格的命令 → 正常分析
