@@ -524,6 +524,7 @@ def analyze_script_content(
     stop_on_critical: bool = True,
     *,
     diagnostics: "ScriptDiagnostics | None" = None,
+    sensitive_checker=None,
 ) -> ScriptChainAnalysisResult:
     """分析脚本内容（递归追踪 + 预处理 + L1/L2 扫描）。
 
@@ -564,11 +565,19 @@ def analyze_script_content(
     # RecursiveTracker 消费 ShellBackend 的 IR：case/if 控制流切片 + 子脚本
     # 调用参数传递（修复子调用参数丢失 + 深层链漏追踪）。
     from .script_engine.tracker import RecursiveTracker
+    # 未显式传入时按 command_scanner 的 profile 构造默认敏感路径检查器：
+    # 脚本内容里的凭据路径不在危险命令正则里，任何调用方都不能漏这一层。
+    if sensitive_checker is None and command_scanner is not None:
+        prof = getattr(command_scanner, "_profile", None)
+        if prof is not None:
+            from .heuristic import SensitivePathChecker
+            sensitive_checker = SensitivePathChecker(prof)
     diagnostic_data = diagnostics.begin() if diagnostics is not None else None
     tracker = RecursiveTracker(
         command_scanner=command_scanner,
         stop_on_critical=stop_on_critical,
         diagnostics=diagnostic_data,
+        sensitive_checker=sensitive_checker,
     )
     chain_result = tracker.track(
         entry_path=script_path,

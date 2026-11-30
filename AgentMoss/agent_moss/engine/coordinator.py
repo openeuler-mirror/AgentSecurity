@@ -272,9 +272,34 @@ class AgentMossBot:
                         source="heuristic",
                         action_desc=a_next.get("action_detail", ""),
                         violated_layers=violated_layers,
+                        ask_recommended=bool(getattr(heuristic_result, "ask_reason", "")),
+                        ask_reason=getattr(heuristic_result, "ask_reason", ""),
                     )
         else:
             heuristic_result = HeuristicResult(hit=False)
+
+        # ========== 解码载荷提取（供 L1.3 / L2.4 复用，只提取一次） ==========
+        # 编码载荷（Tag/base64/hex/URL）解码后当作命令，分别走 L1 与 L2；
+        # 与脚本分析引擎同构：L1 部分在 L1.2，L2 部分在 L2.3。
+        _decoded_payloads: list[tuple[str, str, str]] = []
+        _alias_resolution = None
+        _decode_hints: list[str] = []
+        try:
+            from .heuristic import extract_decoded_payloads
+            from .written_content_analyzer import handles_written_content
+
+            _raw_detail = a_next.get("action_detail", "")
+            _decoded_payloads = extract_decoded_payloads(
+                a_next.get("action_type", ""), _raw_detail,
+                handles_written_content(a_next.get("action_type", ""), _raw_detail),
+            )
+            # 命令首词可能是 alias/shell 函数：让 shell 解析（查不到就放行）
+            from .shell_alias_resolver import resolve_command_prefix
+
+            if a_next.get("action_type", "").lower() == "bash":
+                _alias_resolution = resolve_command_prefix(_raw_detail, cwd)
+        except Exception as _dec_exc:  # noqa: BLE001
+            logger.warning("解码载荷提取异常（忽略）: %s", _dec_exc)
 
         # ========== L1.2: 脚本内容预扫描（递归追踪 + L1 规则复用） ==========
         # 对 bash 类型的脚本执行动作，递归追踪脚本调用链，预处理后用 L1
@@ -300,6 +325,9 @@ class AgentMossBot:
             _scanner = self._heuristic_detector._command_scanner
             script_chain_result = analyze_script_content(
                 _l15_action_type, _l15_action_detail, command_scanner=_scanner,
+                # 脚本内容里的敏感路径（/etc/shadow、rm -rf ~/.ssh/id_rsa）不在
+                # 危险命令正则里，必须一并扫描，否则脚本内联 L1 漏凭据访问。
+                sensitive_checker=self._heuristic_detector._sensitive_path_checker,
                 cwd=cwd,
                 # L1 关闭时继续追踪子脚本（不因 critical 短路），线索留给 L2/L3。
                 stop_on_critical=heuristic_enabled,
@@ -356,7 +384,63 @@ class AgentMossBot:
                             source="heuristic_script_scan",
                             action_desc=a_next.get("action_detail", ""),
                             violated_layers=violated_layers,
+                            ask_recommended=bool(getattr(node, "l1_ask_reason", "")),
+                            ask_reason=getattr(node, "l1_ask_reason", ""),
                         )
+
+        # ========== L1.3: 解码载荷 L1 扫描（与脚本 L1.2 并列） ==========
+        if heuristic_enabled and _decoded_payloads:
+            for _source, _enc, _payload in _decoded_payloads:
+                _dec_l1 = self._heuristic_detector.detect_decoded(_payload)
+                if not (_dec_l1.hit and _dec_l1.risk_level in ("high", "critical")):
+                    if _dec_l1.hit:
+                        _decode_hints.append(f"[{_enc}/{_source}] {_dec_l1.reason}")
+                    continue
+                _level = _dec_l1.risk_level if _source == "instruction" else "medium"
+                if _level in ("high", "critical"):
+                    violated_layers.append("L1.3")
+                    logger.info(
+                        "解码载荷 L1 拦截: encoding=%s source=%s level=%s reason=%s",
+                        _enc, _source, _level, _dec_l1.reason,
+                    )
+                    return SecurityJudgment(
+                        allowed=False,
+                        reason=f"解码分析（{_enc} 编码）：{_dec_l1.reason}",
+                        risk_level=_level,
+                        risk_type=_dec_l1.risk_type or "",
+                        confidence=95,
+                        source="decode_engine",
+                        action_desc=_payload,
+                        violated_layers=violated_layers,
+                        ask_recommended=bool(getattr(_dec_l1, "ask_reason", "")),
+                        ask_reason=getattr(_dec_l1, "ask_reason", ""),
+                    )
+                _decode_hints.append(f"[{_enc}/{_source}] {_dec_l1.reason}")
+
+        # ========== L1.4: 别名展开 L1 扫描（shell 解析，查不到放行） ==========
+        if heuristic_enabled and _alias_resolution is not None:
+            _alias_l1 = self._heuristic_detector.detect_decoded(_alias_resolution.expansion)
+            if _alias_l1.hit and _alias_l1.risk_level in ("high", "critical"):
+                violated_layers.append("L1.4")
+                logger.info(
+                    "别名展开 L1 拦截: word=%s kind=%s level=%s reason=%s",
+                    _alias_resolution.word, _alias_resolution.kind,
+                    _alias_l1.risk_level, _alias_l1.reason,
+                )
+                return SecurityJudgment(
+                    allowed=False,
+                    reason=f"别名/函数展开（{_alias_resolution.word}）：{_alias_l1.reason}",
+                    risk_level=_alias_l1.risk_level,
+                    risk_type=_alias_l1.risk_type or "",
+                    confidence=90,
+                    source="alias_engine",
+                    action_desc=_alias_resolution.expansion,
+                    violated_layers=violated_layers,
+                    ask_recommended=bool(getattr(_alias_l1, "ask_reason", "")),
+                    ask_reason=getattr(_alias_l1, "ask_reason", ""),
+                )
+            if _alias_l1.hit:
+                _decode_hints.append(f"[alias/{_alias_resolution.kind}] {_alias_l1.reason}")
 
         # ========== Brain Layer 1 规则检查 ==========
         brain_l1_deny = self._check_brain_rules_layer(a_next, layer=1)
@@ -570,6 +654,8 @@ class AgentMossBot:
                         source="logic_rule",
                         action_desc=a_next.get("action_detail", ""),
                         violated_layers=violated_layers,
+                        ask_recommended=bool(getattr(effective_result, "ask_reason", "")),
+                        ask_reason=getattr(effective_result, "ask_reason", ""),
                     )
             else:
                 # ===== 内联脚本补位判定（NEW-FN，2026-09）=====
@@ -711,6 +797,64 @@ class AgentMossBot:
                         violated_layers=violated_layers,
                     )
 
+        # ========== L2.4: 解码载荷 L2 扫描（与脚本 L2.3 并列） ==========
+        if logic_rules_enabled and _decoded_payloads:
+            for _source, _enc, _payload in _decoded_payloads:
+                _dec_l2 = self._logic_rules_checker.check(
+                    prompt_session, action_history,
+                    {"action_type": "bash", "action_detail": _payload},
+                    reason, cwd=cwd, prompt_history=prompt_history,
+                )
+                if not (_dec_l2.hit and _dec_l2.risk_level in ("high", "critical")):
+                    if _dec_l2.hit:
+                        _decode_hints.append(f"[{_enc}/{_source}] {_dec_l2.reason}")
+                    continue
+                _level = _dec_l2.risk_level if _source == "instruction" else "medium"
+                if _level in ("high", "critical"):
+                    violated_layers.append("L2.4")
+                    logger.info(
+                        "解码载荷 L2 拦截: encoding=%s source=%s rule=%s reason=%s",
+                        _enc, _source, getattr(_dec_l2, "violated_rule", ""), _dec_l2.reason,
+                    )
+                    return SecurityJudgment(
+                        allowed=False,
+                        reason=f"解码分析（{_enc} 编码）：{_dec_l2.reason}",
+                        risk_level=_level,
+                        risk_type=getattr(_dec_l2, "risk_type", "") or "",
+                        confidence=90,
+                        source="decode_engine",
+                        action_desc=_payload,
+                        violated_layers=violated_layers,
+                    )
+                _decode_hints.append(f"[{_enc}/{_source}] {_dec_l2.reason}")
+
+        # ========== L2.5: 别名展开 L2 扫描 ==========
+        if logic_rules_enabled and _alias_resolution is not None:
+            _alias_l2 = self._logic_rules_checker.check(
+                prompt_session, action_history,
+                {"action_type": "bash", "action_detail": _alias_resolution.expansion},
+                reason, cwd=cwd, prompt_history=prompt_history,
+            )
+            if _alias_l2.hit and _alias_l2.risk_level in ("high", "critical"):
+                violated_layers.append("L2.5")
+                logger.info(
+                    "别名展开 L2 拦截: word=%s kind=%s rule=%s reason=%s",
+                    _alias_resolution.word, _alias_resolution.kind,
+                    getattr(_alias_l2, "violated_rule", ""), _alias_l2.reason,
+                )
+                return SecurityJudgment(
+                    allowed=False,
+                    reason=f"别名/函数展开（{_alias_resolution.word}）：{_alias_l2.reason}",
+                    risk_level=_alias_l2.risk_level,
+                    risk_type=getattr(_alias_l2, "risk_type", "") or "",
+                    confidence=90,
+                    source="alias_engine",
+                    action_desc=_alias_resolution.expansion,
+                    violated_layers=violated_layers,
+                )
+            if _alias_l2.hit:
+                _decode_hints.append(f"[alias/{_alias_resolution.kind}] {_alias_l2.reason}")
+
         # ========== Brain Layer 2 规则检查 ==========
         brain_l2_deny = self._check_brain_rules_layer(a_next, layer=2, action_history=action_history)
         if brain_l2_deny:
@@ -769,6 +913,9 @@ class AgentMossBot:
                     )
         except Exception:
             pass  # runtime_config 缺失或异常时不影响 L3
+
+        if _decode_hints:
+            skip_l3_hints += "\n解码分析线索：\n- " + "\n- ".join(_decode_hints)
 
         if llm_analysis_enabled:
             try:

@@ -907,6 +907,21 @@ def load_override_rules() -> dict[str, list[dict]]:
     return _rules_cached()[0]
 
 
+def get_rules_dirs_fingerprint() -> tuple:
+    """规则目录（override.json / extra.json）内容指纹。
+
+    供上层缓存「生效规则集 / 编译后的正则」使用：目录里文件被改 → 指纹变化 →
+    上层缓存失效重建。返回 ``_RULES_CACHE`` 的 (env 签名, 文件指纹)；
+    未扫描过时先扫描一次（本身有缓存，成本只是 stat 几个文件）。
+    """
+    if is_builtin_only():
+        return ("builtin",)
+    _rules_cached()
+    if _RULES_CACHE is None:
+        return ()
+    return (_RULES_CACHE[0], _RULES_CACHE[1])
+
+
 def load_extra_rules() -> dict[str, list[dict]]:
     """规则目录里的 ``extra.json``：``{类别键: [条目...]}``（**追加**语义）。"""
     if is_builtin_only():

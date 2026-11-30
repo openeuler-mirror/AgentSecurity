@@ -16,7 +16,7 @@ import re
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .config import LLMConfig, get_default_config
 
@@ -59,9 +59,17 @@ class LLMResponseError(ValueError):
     调用方捕获后应把 ``result`` 记入 token 统计，避免失败调用的用量丢失。
     """
 
-    def __init__(self, message: str, result: LLMResult | None = None):
+    def __init__(
+        self,
+        message: str,
+        result: LLMResult | None = None,
+        reasoning_len: int = 0,
+    ):
         super().__init__(message)
         self.result = result
+        #: 本次响应里 reasoning 类字段的长度。>0 说明是**思考型模型**且思考过程
+        #: 占满了 max_tokens（不是普通空返回）——只有这种情况才值得放大预算重试。
+        self.reasoning_len = reasoning_len
 
 
 class LLMCircuitOpenError(ValueError):
@@ -486,6 +494,16 @@ def _reasoning_fallback_content(message) -> str:
     return _reasoning_fallback_with_field(message)[0]
 
 
+def _reasoning_len_of(message) -> int:
+    """响应里 reasoning 类字段的总长度（判断是否为思考型模型被截断）。"""
+    total = 0
+    for key in ("reasoning", "reasoning_content", "thinking"):
+        value = getattr(message, key, None)
+        if isinstance(value, str):
+            total += len(value)
+    return total
+
+
 def _describe_content_state(raw) -> str:
     """描述被兜底替换掉的原始 content 形态，用于日志定位模型行为。
 
@@ -502,6 +520,36 @@ def _describe_content_state(raw) -> str:
     return f"non_empty({len(text)})"
 
 
+def _prepare_async_client(config: LLMConfig | None, timeout: float):
+    """构建异步客户端并返回 (client, config)。同步、快速（首次导入 openai 除外）。"""
+    if config is None:
+        config = get_default_config().llm
+    base_url = config.base_url or OPENROUTER_BASE_URL
+    provider = detect_provider(base_url, config.provider)
+    extra_headers = get_provider_headers(provider)
+    api_key = _resolve_api_key(config)
+    client = _get_shared_client(base_url, api_key, extra_headers, timeout, asynchronous=True)
+    return client, config
+
+
+async def _close_async_client(client) -> None:
+    """带硬上限地关闭异步客户端（慢速滴流时 close 会等响应读完）。
+
+    直接用底层 httpx `aclose()`：取消路径下 `AsyncOpenAI.close()` 会被立即
+    取消（连接不断开），而 `_client.aclose()` 能发 FIN。私有属性缺失时回退
+    `close()`。0.1s 足够主动断开 socket，超时交给 GC。
+    """
+    try:
+        http = getattr(client, "_client", None)
+        aclose = getattr(http, "aclose", None)
+        closer = aclose if aclose is not None else client.close
+        await asyncio.wait_for(closer(), timeout=0.1)
+    except asyncio.CancelledError:
+        raise  # 取消必须继续传播（不能吞）
+    except Exception:  # noqa: BLE001 - 清理失败不能覆盖原始结果
+        pass
+
+
 def call_llm(
     prompt: str,
     timeout: float = 5.0,
@@ -514,16 +562,28 @@ def call_llm(
     超时后调用方立即返回（后台线程会随底层流结束自行退出）。
     """
     async def _bounded() -> LLMResult:
+        # 客户端由这里创建/关闭：超时后 `_bounded` 自身**没有被取消**，
+        # 可以正常 await `aclose()` 真正断开连接；若放在 `_call_llm_async`
+        # 的 finally 里，任务已被 wait_for 取消，close 会被立即取消、连接
+        # 不断开（实测 slow-drip 测试 disconnected=False），且 asyncio.run
+        # 退出还会等慢流读完（1s+，占住线程）。
+        client, cfg = _prepare_async_client(config, timeout)
+        task = asyncio.create_task(
+            _call_llm_async(prompt, timeout=timeout, config=cfg, client=client, close_client=False)
+        )
+        done, _pending = await asyncio.wait({task}, timeout=timeout)
+        if task not in done:
+            task.cancel()
+            await _close_async_client(client)
+            try:
+                await asyncio.wait_for(task, timeout=0.1)
+            except BaseException:  # noqa: BLE001 - 取消清理失败不影响超时结果
+                pass
+            raise TimeoutError(f"LLM 调用超时（{timeout}s）")
         try:
-            # 真异步：超时取消会关闭底层 HTTP 连接（不再只是"调用方返回、
-            # 后台线程继续读 socket"）。慢速滴流（每个 chunk 都在 idle 超时内）
-            # 只有墙钟截止时间能终止。
-            return await asyncio.wait_for(
-                _call_llm_async(prompt, timeout=timeout, config=config),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(f"LLM 调用超时（{timeout}s）") from exc
+            return task.result()
+        finally:
+            await _close_async_client(client)
 
     try:
         asyncio.get_running_loop()
@@ -539,6 +599,9 @@ async def _call_llm_async(
     prompt: str,
     timeout: float = 5.0,
     config: LLMConfig | None = None,
+    *,
+    client=None,
+    close_client: bool = True,
 ) -> LLMResult:
     """
     调用大模型（根据 Provider 自动添加特殊 Headers）。
@@ -556,26 +619,44 @@ async def _call_llm_async(
         LLMResponseError: 响应不可用（可能携带 token 用量）
         Exception: API 调用失败
     """
-    if config is None:
+    if client is None:
+        client, config = _prepare_async_client(config, timeout)
+    elif config is None:
         config = get_default_config().llm
-
-    base_url = config.base_url or OPENROUTER_BASE_URL
-    provider = detect_provider(base_url, config.provider)
-    extra_headers = get_provider_headers(provider)
-    api_key = _resolve_api_key(config)
-
-    client = _get_shared_client(base_url, api_key, extra_headers, timeout, asynchronous=True)
     try:
-        return await _call_llm_with_client(client, prompt, timeout, config)
+        try:
+            return await _call_llm_with_client(client, prompt, timeout, config)
+        except LLMResponseError as exc:
+            # 推理型模型专用兜底（2026-11）：思考过程吃满 max_tokens 时
+            # finish_reason=length、content 为空，但 reasoning 是半截思考而非
+            # 完整判定 JSON（reasoning_fallback 接不住）→ 本次调用失败。
+            # 只在**真的被截断**时把预算翻 4 倍（至少 16384，上限 32768）重试一次；
+            # 非推理模型不会走到这里，默认 max_tokens 保持不变，不增加常态成本。
+            if "推理耗尽 token" not in str(exc):
+                raise
+            # 只有**思考型模型**（响应里确实有 reasoning 内容）才放大预算。
+            # 普通模型返回空/被截断没有 reasoning，按原行为直接失败，不改默认成本。
+            if getattr(exc, "reasoning_len", 0) <= 0:
+                raise
+            budget = int(getattr(config, "max_tokens", 4096) or 4096)
+            escalated = min(max(budget * 4, 16384), 32768)
+            if escalated <= budget:
+                raise
+            logger.warning(
+                "LLM 推理耗尽 token（max_tokens=%d），按推理模型策略提升到 %d 重试一次 "
+                "（model=%s）——非推理模型不会触发此路径",
+                budget, escalated, config.model,
+            )
+            return await _call_llm_with_client(
+                client, prompt, timeout, replace(config, max_tokens=escalated),
+            )
     finally:
         # AsyncOpenAI 的连接池绑定当前事件循环。call_llm 每次用 asyncio.run
         # 建短生命周期循环，必须在循环关闭前显式关闭客户端；否则其 __del__
         # 会在已关闭的循环上调度 aclose，打出
         # "Task exception was never retrieved / Event loop is closed"。
-        try:
-            await client.close()
-        except Exception:  # noqa: BLE001 - 清理失败不能覆盖原始结果
-            pass
+        if close_client:
+            await _close_async_client(client)
 
 
 async def _call_llm_with_client(
@@ -666,7 +747,9 @@ async def _call_llm_with_client(
                             detail, full,
                         )
                         raise LLMResponseError(
-                            "LLM 推理耗尽 token（finish_reason=length），无实际输出", _empty_result
+                            "LLM 推理耗尽 token（finish_reason=length），无实际输出",
+                            _empty_result,
+                            reasoning_len=_reasoning_len_of(message),
                         )
                     logger.error("LLM 返回内容为空: %s | 完整响应: %s", detail, full)
                     raise LLMResponseError("LLM 返回内容为空", _empty_result)
@@ -808,7 +891,9 @@ async def _call_llm_with_client(
                         "LLM 流式推理耗尽 token（finish_reason=length）: %s", detail
                     )
                     raise LLMResponseError(
-                        "LLM 推理耗尽 token（finish_reason=length），无实际输出", _empty_result
+                        "LLM 推理耗尽 token（finish_reason=length），无实际输出",
+                        _empty_result,
+                        reasoning_len=len("".join(chunks_reasoning)),
                     )
                 logger.error("LLM 流式返回内容为空: %s", detail)
                 raise LLMResponseError("LLM 返回内容为空（流式聚合后仍空）", _empty_result)

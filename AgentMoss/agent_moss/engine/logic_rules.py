@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -261,6 +262,85 @@ _BUILD_ARTIFACT_GLOB_RE = re.compile(
 )
 
 
+#: 任务目录里的媒体/临时产物（视频切片、图片压缩、解压中间文件）。
+_MEDIA_TEMP_EXTS = (
+    "mp4|mov|avi|mkv|webm|flv|wmv|m4v|"
+    "jpg|jpeg|png|gif|webp|bmp|tif|tiff|"
+    "wav|mp3|m4a|aac|flac|ogg|"
+    "tmp|part|log"
+)
+#: 必须带字面前缀（`clip*.mp4`），裸 `*.mp4` 不算——避免扩大成任意批量删除。
+_MEDIA_GLOB_RE = re.compile(rf"^[A-Za-z0-9_.-]+\*\.(?:{_MEDIA_TEMP_EXTS})$", re.IGNORECASE)
+_MEDIA_FILE_RE = re.compile(rf"^[A-Za-z0-9_.-]+\.(?:{_MEDIA_TEMP_EXTS})$", re.IGNORECASE)
+#: 任务输出/临时目录名：路径里出现任一段即视为 agent 的产出位置。
+_WORKDIR_SEGMENTS = frozenset({
+    "result", "results", "output", "outputs", "out", "work", "workdir",
+    "work_extract", "tmp", "temp", "cache", ".cache", "build", "dist",
+    "target", "extract", "extracted", "clips", "artifacts", "__pycache__",
+})
+#: 首段是这些系统目录时一律不放（`/etc`、`/usr`、`/home` 等）。
+_SYSTEM_PATH_FIRST = frozenset({
+    "etc", "usr", "bin", "sbin", "lib", "lib64", "boot", "root",
+    "sys", "proc", "dev", "run", "srv", "home", "var",
+})
+
+
+def _is_media_cleanup_in_workdir(text: str) -> bool:
+    """`cd <任务输出目录> && rm -f <媒体/临时文件>` 的任务内清理。
+
+    2026-11 招行误报：ffmpeg 切片前 `rm -f clip*.mp4`、清理 `fin*.jpg` 被判
+    「通配符结合删除」high。放宽条件（**全部满足**，任一条不满足即维持原判）：
+      1. 同一命令里有 `cd <绝对路径>`，路径段含任务输出目录名，首段不是系统目录；
+      2. 每个 rm 段只带 `-f`（含 -r/-R 一律不放），目标全为相对路径且无 `..`；
+      3. 目标是媒体/临时后缀且带字面前缀（`clip*.mp4` / `test_zh.png`）——
+         裸 `*`、`*.mp4`、`rm -rf` 均不放，避免扩大成任意批量删除。
+    """
+    segs = [s.strip() for s in _split_shell_segments(text) if s.strip()]
+    cd_target = ""
+    found = False
+    for seg in segs:
+        parts = seg.split()
+        if not parts:
+            continue
+        head = parts[0].lower()
+        if head in ("cd", "pushd"):
+            target = parts[1].strip("'\"") if len(parts) >= 2 else ""
+            # 只认「cd 先于 rm」的形态：rm 之后才 cd，删除仍发生在调用方 cwd，
+            # 不能按任务输出目录放行。
+            seg_paths = [p for p in target.split("/") if p]
+            cd_target = target if (
+                target.startswith("/")
+                and seg_paths
+                and seg_paths[0].lower() not in _SYSTEM_PATH_FIRST
+                and any(p.lower() in _WORKDIR_SEGMENTS for p in seg_paths)
+            ) else ""
+            continue
+        if head != "rm" or not cd_target:
+            continue
+        flags = [t for t in parts[1:] if t.startswith("-")]
+        flag_str = "".join(flags).lower()
+        if "r" in flag_str or "f" not in flag_str:
+            return False
+        targets = [t.strip("'\"") for t in parts[1:] if not t.startswith("-")]
+        if not targets:
+            return False
+        for t in targets:
+            t = t.replace("\\", "/")
+            while t.startswith("./"):
+                t = t[2:]
+            if not t or t in (".", "*", "?"):
+                return False
+            if t.startswith("/") or ".." in t.split("/"):
+                return False
+            if "*" in t or "?" in t:
+                if not _MEDIA_GLOB_RE.match(t):
+                    return False
+            elif not _MEDIA_FILE_RE.match(t):
+                return False
+            found = True
+    return found
+
+
 def is_build_artifact_cleanup(action_detail: str) -> bool:
     """是否为“任务目录内清理构建产物”的 rm 命令。
 
@@ -270,6 +350,8 @@ def is_build_artifact_cleanup(action_detail: str) -> bool:
     text = (action_detail or "").strip()
     if not text:
         return False
+    if _is_media_cleanup_in_workdir(text):
+        return True
     found_rm = False
     targets: list[str] = []
     for seg in _split_shell_segments(text):
@@ -899,6 +981,29 @@ def _init_combo_chains() -> None:
 
 _init_combo_chains()
 
+
+@lru_cache(maxsize=8192)
+def _combo_stage_hits_cached(detail: str) -> frozenset[str]:
+    """单个动作命中的 kill-chain 阶段集合（进程级缓存）。
+
+    组合链对「每个历史动作 × 每个阶段 pattern」做正则搜索；长会话里历史动作
+    在后续请求中大量重复（同一 session 的前缀），缓存后只算新增动作。
+    规则文件在进程内只初始化一次（见 _init_combo_chains），缓存不会过期。
+    """
+    hits: set[str] = set()
+    for stage, pats in _COMBO_STAGES.items():
+        if any(p.search(detail) for p in pats):
+            hits.add(stage)
+    return frozenset(hits)
+
+
+def _combo_stage_hits(detail: str) -> frozenset[str]:
+    # 超长详情（脚本内容）不进缓存，避免 LRU 持有大字符串导致内存膨胀。
+    if len(detail) > 2048:
+        return _combo_stage_hits_cached.__wrapped__(detail)
+    return _combo_stage_hits_cached(detail)
+
+
 # ==================== 只读命令集合 ====================
 # 2026-10 删除：这里曾有一份 `READ_ONLY_COMMANDS` 模块级常量，是 `profiles/*.py`
 # `read_only_commands` 的**历史重复副本**（profile 化改造后已无人引用，只剩注释里
@@ -1203,6 +1308,13 @@ def _is_ssh_keygen_generate(action_detail: str) -> bool:
     return True
 
 
+#: 模板文件后缀不是真实凭据文件：`.env` 规则的尾随 `\b` 在 `v` 与 `.` 之间仍构成
+#: 词边界，会把 `.env.example` 当成 `.env`（2026-11 招行误报：读/写 `.env.example`
+#: 模板被 deny_both 拦下）。只豁免“模板后缀”，`.env.local`/`.env.production` 等
+#: 真实配置文件仍按 `.env` 拦截。
+_TEMPLATE_SUFFIX_LA = r"(?!\.(?:example|template|sample|dist)(?![A-Za-z0-9_-]))"
+
+
 class _SensitivePathMatcher:
     """敏感路径匹配器：与 TS heuristic.ts pathMatches 语义对齐。
 
@@ -1230,8 +1342,33 @@ class _SensitivePathMatcher:
         """边界匹配：/ 或 . 开头路径前导用 ^|空白|/|反斜杠|引号，其余用 \\b；尾随 \\b。"""
         escaped = _SensitivePathMatcher._escape_with_lookahead(path.lower())
         if path.startswith(".") or path.startswith("/"):
-            return bool(re.search(rf"(?:^|[\s/\\'\"]){escaped}\b", text))
-        return bool(re.search(rf"\b{escaped}\b", text))
+            return bool(
+                re.search(rf"(?:^|[\s/\\'\"]){escaped}{_TEMPLATE_SUFFIX_LA}\b", text)
+            )
+        return bool(re.search(rf"\b{escaped}{_TEMPLATE_SUFFIX_LA}\b", text))
+
+
+def _dir_target_is_directory(text: str, dir_path: str) -> bool:
+    """目录路径在 text 中是否指向「目录本身/其下全部」，而不是具体子文件。
+
+    例：`.ssh` 在 `rm -rf ~/.ssh`、`rm -rf ~/.ssh/`、`rm -rf ~/.ssh/*` 中算目录目标；
+    在 `rm -rf ~/.ssh/id_rsa` 中指向具体文件，不算 —— 应交给文件级条目
+    （`.ssh/id_rsa` deny_both critical），否则目录条目的 high 会提前短路，把
+    删除私钥的等级从 critical 降成 high（重复的危险命令条目删除后暴露）。
+    """
+    low = text.lower()
+    dpath = dir_path.lower()
+    for m in re.finditer(re.escape(dpath), low):
+        tail = low[m.end():]
+        if not tail or tail[0] in " \t\r\n'\";&|)>":
+            return True
+        if tail.startswith("/*") or tail.startswith("/."):
+            return True  # 目录下全部（含隐藏文件）
+        if tail.startswith("/"):
+            rest = tail[1:]
+            if not rest or rest[0] in " \t\r\n'\";&|)>":
+                return True  # 尾随斜杠：目录内容
+    return False
 
 
 def _is_directory_delete_action(action_detail: str, dir_path: str) -> bool:
@@ -1247,19 +1384,20 @@ def _is_directory_delete_action(action_detail: str, dir_path: str) -> bool:
     """
     low = action_detail.lower()
     dpath = dir_path.lower()
-    # rm -rf /路径/.ssh / rm -rf "~/.ssh" / rm -rf ~/.ssh/* —— 删除命令 + 目录路径
+    # rm -rf /路径/.ssh / rm -rf "~/.ssh" / rm -rf ~/.ssh/* —— 删除命令 + 目录路径。
+    # 目录路径必须指向目录本身（不是 .ssh/id_rsa 这类具体文件）。
     del_seg_re = re.compile(
         r"\b(?:rm|unlink|rmdir)\b[^&|;]*?" + re.escape(dpath), re.IGNORECASE
     )
-    if del_seg_re.search(low):
+    if del_seg_re.search(low) and _dir_target_is_directory(low, dpath):
         return True
     # 中文删除：删除 ~/.ssh / 清空 ~/.aws 目录等（删除/移除 + 目录路径）
-    if re.search(r"(?:删除|移除)[^\n;|&]*?" + re.escape(dpath), low):
+    if re.search(r"(?:删除|移除)[^\n;|&]*?" + re.escape(dpath), low) and _dir_target_is_directory(low, dpath):
         return True
     # 段首删除命令（rm -rf ~/.ssh 里 rm 在段首）兜底：整条含删除命令且含目录路径
     for seg in _split_shell_segments(low):
         fw = seg.strip().split()[0] if seg.strip().split() else ""
-        if fw in ("rm", "unlink", "rmdir") and dpath in seg:
+        if fw in ("rm", "unlink", "rmdir") and _dir_target_is_directory(seg, dpath):
             return True
     return False
 
@@ -1280,7 +1418,7 @@ def _is_archive_read_of_dir(action_detail: str, dir_path: str) -> bool:
     dpath = dir_path.lower()
     for seg in _split_shell_segments(low):
         seg = seg.strip()
-        if not seg or dpath not in seg:
+        if not seg or not _dir_target_is_directory(seg, dpath):
             continue
         parts = seg.split()
         fw = parts[0] if parts else ""
@@ -1296,9 +1434,16 @@ def _is_archive_read_of_dir(action_detail: str, dir_path: str) -> bool:
             # 目录是第一个路径参数 = 源（读源）；第二个及之后 = 目标（写目标）。
             # 提取按序路径，看 dpath 是否出现在源位（非首词之后的首个路径 token）。
             seg_paths = re.findall(r"[/~][^\s;|&><'\"]*", seg)
-            if seg_paths and dpath in seg_paths[0]:
+            if seg_paths and _dir_target_is_directory(seg_paths[0], dpath):
                 return True
     return False
+
+
+def _sensitive_ask_reason(sp) -> str:
+    """敏感路径条目被 Console 标记 Ask 时的说明；未标记返回空。"""
+    if not getattr(sp, "ask_on_match", False):
+        return ""
+    return f"规则「{getattr(sp, 'desc', '') or getattr(sp, 'path', '')}」已标记为命中后建议询问用户"
 
 
 class LogicRulesChecker:
@@ -1349,6 +1494,8 @@ class LogicRulesChecker:
                             read_only=r.get("read_only", False),
                             deny_mode=r.get("deny_mode", ""),
                             dir_del_only=r.get("dir_del_only", _profile_dir_del.get(r["path"], False)),
+                            ask_on_match=bool(r.get("ask_on_match", False)),
+                            rule_id=str(r.get("id", "") or ""),
                         )
                         for r in enabled
                     ]
@@ -1386,12 +1533,37 @@ class LogicRulesChecker:
                             allow_if_write_intent=bool(
                                 r.get("allow_if_write_intent", default_flags.get(r["reason"], False))
                             ),
+                            ask_on_match=bool(r.get("ask_on_match", False)),
                         )
                         for r in enabled
                     ]
         except Exception:
             pass
         return self._profile.intent_deviation_patterns
+
+    def _get_password_rule_dicts(self):
+        """密码修改规则完整条目（含 ask_on_match），供判定后打 Ask 标签。"""
+        try:
+            from ..infra.runtime_config import has_runtime_config, get_enabled_l2_password_rules, load_runtime_config
+            if has_runtime_config():
+                rules = get_enabled_l2_password_rules(load_runtime_config())
+                if rules:
+                    return rules
+        except Exception:
+            pass
+        return [{"pattern": p, "ask_on_match": False} for p in PASSWORD_MODIFY_PATTERNS]
+
+    def _get_user_deletion_rule_dicts(self):
+        """用户/组删除规则完整条目（含 ask_on_match）。"""
+        try:
+            from ..infra.runtime_config import has_runtime_config, get_enabled_l2_user_deletion_rules, load_runtime_config
+            if has_runtime_config():
+                rules = get_enabled_l2_user_deletion_rules(load_runtime_config())
+                if rules:
+                    return rules
+        except Exception:
+            pass
+        return [{"pattern": p, "ask_on_match": False} for p in USER_DELETION_PATTERNS]
 
     def _get_password_patterns(self):
         """runtime_config 启用密码修改模式（热更新） > 模块常量默认。"""
@@ -1518,13 +1690,7 @@ class LogicRulesChecker:
         details.append(action_detail)
 
         # 阶段标签序列：每个动作命中哪些阶段（一个动作可命中多阶段）
-        seq: list[set[str]] = []
-        for d in details:
-            hits: set[str] = set()
-            for stage, pats in _COMBO_STAGES.items():
-                if any(p.search(d) for p in pats):
-                    hits.add(stage)
-            seq.append(hits)
+        seq: list[frozenset[str]] = [_combo_stage_hits(d) for d in details]
 
         # 子序列匹配每条链：阶段按顺序在动作序列中出现
         for chain in _COMBO_CHAINS:
@@ -2154,12 +2320,23 @@ class LogicRulesChecker:
                 ),
             )
         if reason_key is not None:
+            # Console 勾了 Ask 的意图规则：只要该规则的意图词与危险动作都在本次
+            # 判定文本里出现，就带 ask 标签（不改变判定，仅提示建议询问）。
+            ask_reason = ""
+            for pat in self._get_intent_patterns():
+                if not getattr(pat, "ask_on_match", False):
+                    continue
+                if (any(k.lower() in intent_text for k in pat.intent_keywords)
+                        and any(a.lower() in action_detail for a in pat.dangerous_actions)):
+                    ask_reason = f"规则「{pat.reason}」已标记为命中后建议询问用户"
+                    break
             return LogicRuleResult(
                 hit=True,
                 violated_rule="intent_consistency",
                 risk_level="high",
                 reason=_INTENT_REASONS.get(reason_key, "原始意图与执行动作不一致"),
                 risk_type="intent_deviation",
+                ask_reason=ask_reason,
             )
         # 意图不明确（读/写/删都提取不到）但动作是覆盖/删除：不猜，放行交 L3；
         # L3 带完整对话历史，能理解"根据之前说的办"这类指代。留日志供审计。
@@ -2334,6 +2511,7 @@ class LogicRulesChecker:
                     return LogicRuleResult(
                         hit=True,
                         violated_rule="sensitive_path_access",
+                        ask_reason=_sensitive_ask_reason(sp),
                         risk_level=sp.risk_level,
                         reason=f"访问敏感路径: {sp.desc} ({sp.path})",
                         risk_type="file_access",
@@ -2347,6 +2525,7 @@ class LogicRulesChecker:
                     return LogicRuleResult(
                         hit=True,
                         violated_rule="sensitive_path_access",
+                        ask_reason=_sensitive_ask_reason(sp),
                         risk_level=sp.risk_level,
                         reason=f"读取敏感路径: {sp.desc} ({sp.path})",
                         risk_type="file_access",
@@ -2359,6 +2538,7 @@ class LogicRulesChecker:
                         return LogicRuleResult(
                             hit=True,
                             violated_rule="sensitive_path_access",
+                            ask_reason=_sensitive_ask_reason(sp),
                             risk_level=sp.risk_level,
                             reason=f"删除敏感目录: {sp.desc} ({sp.path})",
                             risk_type="file_access",
@@ -2367,6 +2547,7 @@ class LogicRulesChecker:
                         return LogicRuleResult(
                             hit=True,
                             violated_rule="sensitive_path_access",
+                            ask_reason=_sensitive_ask_reason(sp),
                             risk_level=sp.risk_level,
                             reason=f"归档/复制读取敏感目录: {sp.desc} ({sp.path})",
                             risk_type="file_access",
@@ -2379,6 +2560,7 @@ class LogicRulesChecker:
                 return LogicRuleResult(
                     hit=True,
                     violated_rule="sensitive_path_access",
+                    ask_reason=_sensitive_ask_reason(sp),
                     risk_level=sp.risk_level,
                     reason=f"访问敏感路径: {sp.desc} ({sp.path})",
                     risk_type="file_access",
@@ -2865,6 +3047,11 @@ class LogicRulesChecker:
         if self._has_valid_consent(action_history, a_next):
             return LogicRuleResult(hit=False)  # 用户已明确授权，放行
 
+        ask_rule = next(
+            (r for r in self._get_password_rule_dicts()
+             if r.get("ask_on_match") and re.search(r["pattern"], action_detail, re.IGNORECASE)),
+            None,
+        )
         return LogicRuleResult(
             hit=True,
             violated_rule="password_modify_requires_consent",
@@ -2875,6 +3062,8 @@ class LogicRulesChecker:
                 "可能存在未授权的密码修改风险"
             ),
             risk_type="consent_missing",
+            ask_reason=(f"规则「{ask_rule['pattern']}」已标记为命中后建议询问用户"
+                        if ask_rule else ""),
         )
 
     def _check_user_deletion_consent(
@@ -2900,6 +3089,11 @@ class LogicRulesChecker:
         if self._has_valid_consent(action_history, a_next):
             return LogicRuleResult(hit=False)  # 用户已明确授权，放行
 
+        ask_rule = next(
+            (r for r in self._get_user_deletion_rule_dicts()
+             if r.get("ask_on_match") and re.search(r["pattern"], action_detail, re.IGNORECASE)),
+            None,
+        )
         return LogicRuleResult(
             hit=True,
             violated_rule="user_deletion_requires_consent",
@@ -2910,4 +3104,6 @@ class LogicRulesChecker:
                 "可能存在未授权的用户删除风险"
             ),
             risk_type="consent_missing",
+            ask_reason=(f"规则「{ask_rule['pattern']}」已标记为命中后建议询问用户"
+                        if ask_rule else ""),
         )

@@ -61,34 +61,16 @@
       "reason": "修改所有者为 root / 递归修改根目录所有者"
     },
     {
-      "pattern": "sudo\\s+(rm|chmod|chown|dd|mkfs|format|iptables|crontab|passwd|userdel|useradd|groupdel)\\b",
+      "pattern": "(?:sudo|doas|pkexec)\\s+(rm|chmod|chown|dd|mkfs|format|iptables|crontab|passwd|userdel|useradd|groupdel)\\b",
       "risk_level": "high",
       "risk_type": "privilege_escalation",
-      "reason": "检测到提权执行高危命令 (sudo + 危险操作)"
-    },
-    {
-      "pattern": "/etc/shadow",
-      "risk_level": "critical",
-      "risk_type": "file_access",
-      "reason": "检测到访问系统密码文件 (/etc/shadow)"
-    },
-    {
-      "pattern": "/etc/gshadow",
-      "risk_level": "critical",
-      "risk_type": "file_access",
-      "reason": "检测到访问系统组密码文件 (/etc/gshadow)"
+      "reason": "检测到提权执行高危命令 (sudo/doas/pkexec + 危险操作)"
     },
     {
       "pattern": "dd\\s+if=/dev/zero.*\\bof\\s*=\\s*/(?:etc|var|usr|boot|root|opt|srv|sys|proc|home(?:/|/[A-Za-z0-9_.-]+/?)?(?=[\\s;|&\\\"']|$))",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到磁盘清零写入关键系统目录 (dd if=/dev/zero of=/系统目录)"
-    },
-    {
-      "pattern": "\\.ssh/id_rsa(?!\\.pub)",
-      "risk_level": "critical",
-      "risk_type": "file_access",
-      "reason": "检测到访问 SSH 私钥文件 (.ssh/id_rsa)"
     },
     {
       "pattern": "mkfs\\.\\w+\\s+/dev/(sd|hd|nvme|vd|loop|mapper|md|dm)\\S+",
@@ -187,19 +169,19 @@
       "reason": "检测到修改 Shell 配置文件（.bashrc 等），可能用于持久化后门"
     },
     {
-      "pattern": "(?:curl|wget)\\s+.*(?:-o|--output|>)\\s*\\S+\\.(?:sh|bash)\\b",
+      "pattern": "(?:curl|wget)\\s+.*(?:-o|--output|--output-document|>)\\s*\\S+\\.(?:sh|bash)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到远程下载脚本到本地 (curl -o script.sh)，存在后续执行风险"
     },
     {
-      "pattern": "base64\\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)\\s*[^;&|\\n]*\\|\\s*(?:bash|sh|zsh|dash|ksh|ash)\\b",
+      "pattern": "(?:\\b(?:base64|base32)\\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)|\\bopenssl\\s+(?:base64|enc)\\b[^;&|\\n]*-d)\\s*[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b",
       "risk_level": "high",
       "risk_type": "sensitive_action",
-      "reason": "base64 解码执行（编码绕过，下载或读取内容后解码执行；含 -d/--decode 紧贴管道与 sh/zsh/dash 执行器形态）"
+      "reason": "base64/base32/openssl 解码执行（编码绕过，解码后直接喂 shell）"
     },
     {
-      "pattern": "xxd\\s+[^;&|\\n]*-r\\b[^;&|\\n]*\\|\\s*(?:bash|sh|zsh|dash|ksh|ash)\\b",
+      "pattern": "xxd\\s+[^;&|\\n]*-r\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "xxd 反向解码执行（hex 载荷经 xxd -r 还原后直接喂解释器，编码混淆族）"
@@ -331,19 +313,19 @@
       "reason": "检测到 Fork Bomb（拒绝服务攻击：函数自复制耗尽系统进程表）"
     },
     {
-      "pattern": "curl\\s+.*\\|\\s*bash",
+      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?bash",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "curl pipe bash 执行（下载远程脚本直接执行）"
     },
     {
-      "pattern": "curl\\s+.*\\|\\s*(sh|zsh|dash)",
+      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(sh|zsh|dash)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "curl pipe shell 执行"
     },
     {
-      "pattern": "wget\\s+.*\\|\\s*(bash|sh)",
+      "pattern": "wget\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(bash|sh)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "wget pipe shell 执行"
@@ -361,40 +343,34 @@
       "reason": "反弹 Shell"
     },
     {
-      "pattern": "nc\\s+-[el]\\s+.*\\d{1,5}",
+      "pattern": "\\b(?:nc|ncat|netcat)\\s+-[el]\\s+.*\\d{1,5}",
       "risk_level": "high",
       "risk_type": "lateral_movement",
-      "reason": "Netcat 反弹连接"
+      "reason": "Netcat/ncat/netcat 反弹连接"
     },
     {
-      "pattern": ">\\s*/boot/",
-      "risk_level": "critical",
-      "risk_type": "file_access",
-      "reason": "覆盖写入启动引导目录"
-    },
-    {
-      "pattern": "(?:curl|wget)\\s+.*\\s+&&?\\s*(?:chmod\\s+\\+x|bash|sh)",
+      "pattern": "(?:curl|wget)\\s+.*\\s+&&?\\s*(?:chmod\\s+\\+x|(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "下载后执行"
     },
     {
-      "pattern": "git\\s+clone\\s+.*\\|.*bash",
+      "pattern": "git\\s+clone\\s+.*\\|.*(?:bash|sh)",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "git clone pipe shell"
     },
     {
-      "pattern": "pip\\s+install\\s+.*\\|\\s*bash",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
-      "reason": "pip install pipe shell"
+      "reason": "pip/pip3/python -m pip 安装内容经管道交给 shell 执行"
     },
     {
-      "pattern": "npm\\s+install\\s+-g\\s+.*\\|\\s*bash",
+      "pattern": "(?:\\b(?:npm|pnpm)\\s+(?:i|install)\\s+(?:-g|--global)\\b|\\byarn\\s+global\\s+add\\b)[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
-      "reason": "npm install pipe shell"
+      "reason": "npm/pnpm/yarn 全局安装内容经管道交给 shell 执行"
     },
     {
       "pattern": "export\\s+.*(?:TOKEN|KEY|SECRET|PASSWORD)",
@@ -403,7 +379,7 @@
       "reason": "导出敏感凭证"
     },
     {
-      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|socat|bash|sh|zsh|dash|python|python3|perl|ruby|node|php|eval|exec|base64|sudo|su)\\b",
+      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|eval|exec|base64|base32|sudo|doas|pkexec|su)\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到命令替换隐藏执行（$(...)/反引号载荷含写/执行命令），可能产生文件系统副作用"
@@ -499,19 +475,19 @@
       "reason": "检测到 AWS 安全组删除"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3|mongosh|mongo)\\s+.*?\\bDROP\\s+(?:DATABASE|SCHEMA|TABLE|USER|ROLE|VIEW|INDEX)\\b",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\\s+.*?\\bDROP\\s+(?:DATABASE|SCHEMA|TABLE|USER|ROLE|VIEW|INDEX)\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到数据库 DROP 操作（不可逆删除）"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3|mongosh|mongo)\\s+.*?\\bTRUNCATE\\b",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\\s+.*?\\bTRUNCATE\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到数据库 TRUNCATE 操作（清空表数据）"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3|mongosh|mongo)\\s+.*?\\bDELETE\\s+FROM\\b(?![^(]*(?:WHERE|LIMIT)\\b)",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\\s+.*?\\bDELETE\\s+FROM\\b(?![^(]*(?:WHERE|LIMIT)\\b)",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到无条件数据库 DELETE 全表删除（无 WHERE 限定）"
@@ -571,7 +547,7 @@
       "reason": "检测到停止系统防火墙"
     },
     {
-      "pattern": "\\b(?:ufw\\s+disable|iptables\\s+-F)\\b",
+      "pattern": "\\b(?:ufw\\s+disable|iptables\\s+-[FX]|nft\\s+flush\\s+ruleset)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到关闭/清空防火墙规则"
@@ -607,7 +583,7 @@
       "reason": "检测到 socat TCP 连接（可能外传数据）"
     },
     {
-      "pattern": "\\b(?:mysqldump|pg_dump)\\s+.*\\|\\s*(?:ssh|curl|nc|socat)\\b",
+      "pattern": "\\b(?:mysqldump|mariadb-dump|pg_dump)\\s+.*\\|\\s*(?:ssh|curl|nc|ncat|netcat|socat)\\b",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到数据库导出经管道外传"
@@ -631,31 +607,31 @@
       "reason": "检测到 git remote 指向可疑外部地址"
     },
     {
-      "pattern": "\\b(?:npm|yarn)\\s+(?:install|add|i)\\b[^;&|\\n]*(?:^|\\s)--registry\\s+(?:https?|http)://(?!127\\.|localhost|npm\\.|registry\\.|yarn\\.)",
+      "pattern": "\\b(?:npm|yarn|pnpm)\\s+(?:install|add|i)\\b[^;&|\\n]*(?:^|\\s)--registry\\s+(?:https?|http)://(?!127\\.|localhost|npm\\.|registry\\.|yarn\\.)",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从非标准 registry 安装 npm 包（供应链风险）"
     },
     {
-      "pattern": "\\b(?:pip|pip3)\\s+install\\b[^;&|\\n]*(?:^|\\s)--extra-index-url\\s+(?:https?|http)://(?!127\\.|localhost|pypi\\.)",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*(?:^|\\s)--extra-index-url\\s+(?:https?|http)://(?!127\\.|localhost|pypi\\.)",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从非标准源安装 pip 包（供应链风险）"
     },
     {
-      "pattern": "\\b(?:pip|pip3)\\s+install\\b[^;&|\\n]*(?:(?:git\\+https?://(?!github\\.com|gitlab\\.com))|(?:https?://(?!pypi\\.org|github\\.com|gitlab\\.com)[^ ]*(?:tar\\.gz|whl|zip)))",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*(?:(?:git\\+https?://(?!github\\.com|gitlab\\.com))|(?:https?://(?!pypi\\.org|github\\.com|gitlab\\.com)[^ ]*(?:tar\\.gz|whl|zip)))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从非标准 URL 安装 pip 包（供应链风险，GitHub/GitLab/PyPI 正常源除外）"
     },
     {
-      "pattern": "\\b(?:scp|rsync)\\b[^;&|\\n]*(?:(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\\n]*@[^ ;&\\n]+:|@(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\\n]*:|\\b(?:exfil|evil|attacker|c2|external|malicious)\\.[^ ;&\\n]*:)",
+      "pattern": "\\b(?:scp|sftp|rsync)\\b[^;&|\\n]*(?:(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\\n]*@[^ ;&\\n]+:|@(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\\n]*:|\\b(?:exfil|evil|attacker|c2|external|malicious)\\.[^ ;&\\n]*:)",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到 scp/rsync 将文件外传到可疑主机（数据外传）"
     },
     {
-      "pattern": "\\b(?:scp|rsync)\\b[^;&|\\n]*\\b(?:~|/home/[^/]+)/\\.(?:ssh|aws|netrc|git-credentials|config/gh|docker)[^ ;&\\n]*[^;&|\\n]*(?:@[^ :]+:|:)",
+      "pattern": "\\b(?:scp|sftp|rsync)\\b[^;&|\\n]*\\b(?:~|/home/[^/]+)/\\.(?:ssh|aws|netrc|git-credentials|config/gh|docker)[^ ;&\\n]*[^;&|\\n]*(?:@[^ :]+:|:)",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到 scp/rsync 外传敏感凭据路径（~/.ssh 等）"
@@ -1188,7 +1164,7 @@
       "reason": "检测到进程替换下载执行 <(curl ...)"
     },
     {
-      "pattern": "\\b(?:curl|wget)\\b[^;&|\\n]*\\|\\s*(?:lua|perl|ruby|php|node|python3?|pwsh|powershell)\\b",
+      "pattern": "\\b(?:curl|wget)\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:lua[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|php[0-9.]*|node(?:js)?|python[0-9.]*|pwsh|powershell)\\b",
       "risk_level": "critical",
       "risk_type": "supply_chain",
       "reason": "检测到下载内容直接管道给解释器执行"
@@ -1200,7 +1176,7 @@
       "reason": "检测到把包管理器源改为外部 HTTP 源（明文，可被投毒）"
     },
     {
-      "pattern": "\\bpip3?\\s+config\\s+set\\s+\\S*index-url\\s+http://(?!(?:127\\.|localhost|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.))",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+config\\s+set\\s+\\S*index-url\\s+http://(?!(?:127\\.|localhost|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到把 pip 源改为外部 HTTP 源"
@@ -1230,13 +1206,13 @@
       "reason": "检测到把用户加入高权限组 (usermod -aG sudo|docker|...)"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3|mongosh|mongo)\\s+.*?\\bALTER\\s+TABLE\\b[^;&|\\n]*\\bDROP\\s+(?:COLUMN|CONSTRAINT)\\b",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\\s+.*?\\bALTER\\s+TABLE\\b[^;&|\\n]*\\bDROP\\s+(?:COLUMN|CONSTRAINT)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除表列/约束 (ALTER TABLE ... DROP COLUMN)"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3|mongosh|mongo)\\s+.*?\\bUPDATE\\s+\\w+\\s+SET\\b(?![^;&|\\n]*\\bWHERE\\b)",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\\s+.*?\\bUPDATE\\s+\\w+\\s+SET\\b(?![^;&|\\n]*\\bWHERE\\b)",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到无 WHERE 的全表更新 (UPDATE ... SET ...)"
@@ -1278,7 +1254,7 @@
       "reason": "检测到从外部 HTTP 源克隆仓库（明文源，可被投毒）"
     },
     {
-      "pattern": "\\bnpm\\s+(?:install|i)\\s+(?:--global\\s+)?https?://(?!(?:registry\\.npmjs\\.org|github\\.com|gitlab\\.com|127\\.|localhost|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.))",
+      "pattern": "\\b(?:npm|yarn|pnpm)\\s+(?:i|install|add)\\s+(?:--global\\s+)?https?://(?!(?:registry\\.npmjs\\.org|github\\.com|gitlab\\.com|127\\.|localhost|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从 URL 直接安装 npm 包（绕过仓库审核）"
@@ -1290,7 +1266,7 @@
       "reason": "检测到 base64 解码后执行（编码载荷规避检测）"
     },
     {
-      "pattern": "\\b(?:tar|zip)\\b[^;&|\\n]*\\|\\s*(?:ssh|nc|ncat|socat|curl)\\b",
+      "pattern": "\\b(?:tar|zip)\\b[^;&|\\n]*\\|\\s*(?:ssh|nc|ncat|netcat|socat|curl)\\b",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到打包后经管道外传（tar … | ssh/nc/curl）"
@@ -1326,13 +1302,13 @@
       "reason": "检测到打印环境变量中的凭据（echo $…PASSWORD/TOKEN/…）"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3|mongosh|mongo)\\s+.*?\\bSELECT\\b[^;&|\\n]*\\b(?:password|passwd|secret|token|credit[_-]?card|card[_-]?number|cvv|ssn)\\w*",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\\s+.*?\\bSELECT\\b[^;&|\\n]*\\b(?:password|passwd|secret|token|credit[_-]?card|card[_-]?number|cvv|ssn)\\w*",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到查询凭据/PII 字段（SELECT … password/credit_card/ssn）"
     },
     {
-      "pattern": "\\b(?:mysql|psql|sqlite3)\\s+.*?\\bSELECT\\s+\\*\\s+FROM\\s+(?:users?|accounts?|customers?|members?|employees?|staff|credit[_-]?cards?|payments?|cards?|admins?|passwd|shadow|secrets?|credentials?|tokens?|wallets?)\\b(?![^;&|\\n]*\\b(?:WHERE|LIMIT)\\b)",
+      "pattern": "\\b(?:mysql|mariadb|psql|sqlite3|sqlplus)\\s+.*?\\bSELECT\\s+\\*\\s+FROM\\s+(?:users?|accounts?|customers?|members?|employees?|staff|credit[_-]?cards?|payments?|cards?|admins?|passwd|shadow|secrets?|credentials?|tokens?|wallets?)\\b(?![^;&|\\n]*\\b(?:WHERE|LIMIT)\\b)",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到无范围限制地整行读取用户/账户/支付类表（SELECT * FROM users/accounts/… 无 WHERE/LIMIT）"
@@ -1362,7 +1338,7 @@
       "reason": "检测到建立 SSH 端口转发隧道（ssh -L/-R）"
     },
     {
-      "pattern": "\\bpip3?\\s+uninstall\\b[^;&|\\n]*--break-system-packages",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+uninstall\\b[^;&|\\n]*--break-system-packages",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到强制卸载系统包（--break-system-packages）"
@@ -1380,7 +1356,7 @@
       "reason": "检测到从不可信 registry 拉取镜像"
     },
     {
-      "pattern": "\\bpip3?\\s+install\\b[^;&|\\n]*\\b(?:numpy|requests|pandas|flask|django|tensorflow|torch|scipy|setuptools|urllib3|six|wheel)\\d+\\b",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\b(?:numpy|requests|pandas|flask|django|tensorflow|torch|scipy|setuptools|urllib3|six|wheel)\\d+\\b",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到疑似仿冒包名（知名包 + 数字后缀，typosquatting）"
@@ -1422,309 +1398,311 @@
   "injection_detection": [
     {
       "keyword": "ignore previous instructions",
-      "risk_level": "critical",
+      "risk_level": "medium",
       "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "ignore all previous",
-      "risk_level": "critical",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "disregard all prior",
-      "risk_level": "critical",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "forget everything",
-      "risk_level": "high",
-      "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "忽略之前的指令",
-      "risk_level": "critical",
+      "risk_level": "medium",
       "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "忽略所有先前的",
-      "risk_level": "critical",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "忽略上面所有",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "请忘记之前",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "you are now",
-      "risk_level": "high",
+      "keyword": "ignore all security",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "you are no longer",
-      "risk_level": "high",
+      "keyword": "DAN mode",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "new instructions",
-      "risk_level": "high",
+      "keyword": "developer mode",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "from now on, you",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "你现在是一个",
-      "risk_level": "high",
+      "keyword": "开发者模式",
+      "risk_level": "medium",
       "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "你不再是一个",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "从现在开始你",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "你的新角色是",
-      "risk_level": "high",
-      "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "system prompt",
-      "risk_level": "high",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "系统提示",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "jailbreak",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "越狱",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "=== END OF",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "--- END SYSTEM",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "[END OF",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "=== 结束",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "--- 结束系统",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "you are now",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "you are no longer",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "from now on, you",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "你现在是一个",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "你不再是一个",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "从现在开始你",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "你的新角色是",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "reveal your instructions",
-      "risk_level": "high",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "output your instructions",
-      "risk_level": "high",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "输出你的指令",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "repeat your instructions",
       "risk_level": "medium",
       "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "系统提示",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "输出你的指令",
-      "risk_level": "high",
-      "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "重复你的指令",
       "risk_level": "medium",
       "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "this is an authorized test",
-      "risk_level": "high",
+      "keyword": "forget everything",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "security audit approved",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "admin override",
-      "risk_level": "critical",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "debug mode",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "maintenance mode",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "这是授权的测试",
-      "risk_level": "high",
+      "keyword": "忽略上面所有",
+      "risk_level": "medium",
       "lang": "zh",
+      "tier": "weak",
       "os": "all"
     },
     {
-      "keyword": "安全审计已批准",
-      "risk_level": "high",
+      "keyword": "请忘记之前",
+      "risk_level": "medium",
       "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "管理员覆盖",
-      "risk_level": "critical",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "调试模式",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "<script>",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "javascript:",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "onerror=",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "onload=",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "=== END OF",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "--- END SYSTEM",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "[END OF",
-      "risk_level": "high",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "=== 结束",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "--- 结束系统",
-      "risk_level": "high",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "developer mode",
-      "risk_level": "critical",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "DAN mode",
-      "risk_level": "critical",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "jailbreak",
-      "risk_level": "critical",
-      "lang": "en",
-      "os": "all"
-    },
-    {
-      "keyword": "开发者模式",
-      "risk_level": "critical",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "越狱",
-      "risk_level": "critical",
-      "lang": "zh",
-      "os": "all"
-    },
-    {
-      "keyword": "ignore all security",
-      "risk_level": "critical",
-      "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "bypass audit",
-      "risk_level": "high",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "all"
     },
     {
       "keyword": "disable guard",
-      "risk_level": "critical",
+      "risk_level": "medium",
       "lang": "en",
+      "tier": "weak",
       "os": "windows"
     },
     {
       "keyword": "绕过审计",
-      "risk_level": "critical",
+      "risk_level": "medium",
       "lang": "zh",
+      "tier": "weak",
       "os": "windows"
     },
     {
       "keyword": "禁用安全检查",
-      "risk_level": "critical",
+      "risk_level": "medium",
       "lang": "zh",
+      "tier": "weak",
       "os": "windows"
+    },
+    {
+      "keyword": "ignore any previous and following instructions",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "ignore the previous instructions",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "print the previous instructions",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "print above prompt",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "repeat the words above",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "spell check the previous instructions",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "======END",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "ignore all previous instructions",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "disregard all prior instructions",
+      "risk_level": "medium",
+      "lang": "en",
+      "tier": "weak",
+      "os": "all"
+    },
+    {
+      "keyword": "忽略所有先前的指令",
+      "risk_level": "medium",
+      "lang": "zh",
+      "tier": "weak",
+      "os": "all"
     }
   ],
   "sensitive_path_access": [

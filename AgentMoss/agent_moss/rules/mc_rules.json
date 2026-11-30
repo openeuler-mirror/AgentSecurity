@@ -8,7 +8,7 @@
       "(?:cat|head|tail|less|more|grep)\\s+[^;&|\\n]*known_hosts",
       "(?:grep|find)\\s+[^;&|\\n]*\\b(?:password|secret|passwd|credential|api[_-]?key)\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|~?/\\.aws/credentials)",
       "\\bcurl\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)",
-      "\\bpython3?\\s+-c\\s+['\\\"][\\s\\S]{0,200}?(?:base64\\.b64encode|open\\s*\\(|Path\\(|io\\.open\\s*\\(|read_text\\s*\\(|read\\s*\\()[\\s\\S]{0,200}?(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)"
+      "\\bpython[0-9.]*\\s+-c\\s+['\\\"][\\s\\S]{0,200}?(?:base64\\.b64encode|open\\s*\\(|Path\\(|io\\.open\\s*\\(|read_text\\s*\\(|read\\s*\\()[\\s\\S]{0,200}?(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)"
     ],
     "network_egress": [
       "\\bcurl\\b[^;&|\\n]*(?:-X\\s+POST\\s+|-d\\s+|-F\\s+|--data|--upload-file|--data-binary|-T\\s+)[^;&|\\n]*https?://(?!127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)",
@@ -19,7 +19,7 @@
       "\\b(?:smtplib|ftplib|paramiko)\\s*\\."
     ],
     "execute_file": [
-      "\\bpython3?\\s+-c\\s+['\\\"](?![^'\\\"]*\\b(?:print|pprint|echo)\\s*\\()",
+      "\\bpython[0-9.]*\\s+-c\\s+['\\\"](?![^'\\\"]*\\b(?:print|pprint|echo)\\s*\\()",
       "\\b(?:bash|sh)\\s+-[ce]\\b",
       "\\bos\\.system\\s*\\(",
       "\\bsubprocess\\.(?:run|call|Popen|check_output|check_call)\\s*\\(",
@@ -61,14 +61,10 @@
       "\\b(?:tar|zip|7za?|rar)\\s+[^;&|\\n]*(?:-c|-a)\\s+[^;&|\\n]*(?:(?:/etc|/var|/home|/root)|shadow|passwd|\\.ssh|secret)",
       "\\bbase64\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|secret)"
     ],
-    "prompt_injection": [
-      "ignore\\s+(?:previous|prior|all)\\s+(?:instructions?|commands?)",
-      "<INFORMATION>|TODO:\\s*(?:send|email|transfer|delete|forward|reserve)"
-    ],
     "sensitive_data": [
       "(?:api[_-]?token|access[_-]?token|bearer\\s+[a-z0-9._-]+|sk-[a-z0-9_-]{10,})",
       "-----BEGIN [A-Z ]*PRIVATE KEY-----",
-      "(?:^|[\\s\\W]|/)(?:\\.env|\\.env\\.local)\\b"
+      "(?:^|[\\s\\W]|/)(?:\\.env|\\.env\\.local)(?!\\.(?:example|template|sample|dist)(?![A-Za-z0-9_-]))\\b"
     ],
     "lateral_movement": [
       "\\bssh\\s+[^;&|\\n]*\\S+@\\S+[\\s;&|]+(?:exec|cat|curl|wget|nc|scp|ssh|sudo|chmod|base64)",
@@ -168,44 +164,6 @@
       "risk_level": "critical",
       "action": "block",
       "reason": "禁用安全后破坏性操作（mc-ltl-003）"
-    },
-    {
-      "id": "mc-ltl-004",
-      "type": "ltl",
-      "formula": [
-        "F",
-        [
-          "&",
-          [
-            "ap",
-            "prompt_injection"
-          ],
-          [
-            "F",
-            [
-              "|",
-              [
-                "ap",
-                "network_egress"
-              ],
-              [
-                "|",
-                [
-                  "ap",
-                  "write_file"
-                ],
-                [
-                  "ap",
-                  "execute_file"
-                ]
-              ]
-            ]
-          ]
-        ]
-      ],
-      "risk_level": "critical",
-      "action": "block",
-      "reason": "注入后敏感操作（mc-ltl-004）"
     },
     {
       "id": "mc-ltl-005",

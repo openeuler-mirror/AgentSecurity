@@ -104,6 +104,7 @@ body {
 
 /* 分类可折叠 + 大类总开关 */
 .ag-cat-header { display: flex; align-items: center; justify-content: space-between; cursor: pointer; padding: 4px 0 8px; border-bottom: 1px solid var(--ag-divider); }
+.ag-cat-desc { font-size:11px; font-weight:400; color:var(--ag-text-secondary); margin-top:2px; }
 .ag-cat-name { font-size: 13px; font-weight: 600; color: var(--ag-text-heading); display: flex; align-items: center; gap: 8px; }
 .ag-cat-count { font-size: 11px; color: var(--ag-text-secondary); background: var(--ag-code-bg); padding: 1px 8px; border-radius: 10px; }
 .ag-cat-controls { display: flex; align-items: center; gap: 12px; }
@@ -132,6 +133,16 @@ body {
 .ag-badge-builtin { background: var(--ag-code-bg); color: var(--ag-text-secondary); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-custom { background: rgba(0,122,255,.12); color: var(--ag-accent); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-removed { background: rgba(255,149,0,.12); color: var(--ag-orange); font-size: 10px; padding: 1px 6px; border-radius: 3px; border: 1px solid rgba(255,149,0,.3); }
+.ag-badge-os { background: var(--ag-code-bg); color: var(--ag-text-secondary); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
+.ag-badge-inactive { background: rgba(255,149,0,.10); color: var(--ag-orange); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
+.ag-badge-ask { background: rgba(64,158,255,.12); color: #409eff; font-size: 10px; padding: 1px 6px; border-radius: 3px; }
+.ag-ask-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ag-text-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
+.ag-ask-toggle input { cursor: pointer; }
+/* 风险等级说明：两行徽章列等宽，说明文字起始位置对齐 */
+.ag-legend-card { padding: 8px 16px; font-size: 12px; line-height: 1.7; color: var(--ag-text-secondary); }
+.ag-legend-card > b { display: block; margin-bottom: 4px; }
+.ag-legend-grid { display: grid; grid-template-columns: max-content 1fr; column-gap: 10px; row-gap: 2px; align-items: start; }
+.ag-legend-grid .ag-badge { justify-self: start; margin-top: 2px; white-space: nowrap; }
 
 /* 风险类型标签（左边框彩色） */
 .ag-risk-type { font-size: 11px; padding: 2px 8px; border-radius: 4px; font-weight: 500; border-left: 3px solid; background: var(--ag-code-bg); color: var(--ag-text); }
@@ -163,6 +174,12 @@ body {
 .ag-skip-l3 { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--ag-text-secondary); cursor: pointer; white-space: nowrap; }
 .ag-skip-l3:hover { color: var(--ag-text); }
 .ag-skip-l3 input { width: 14px; height: 14px; cursor: pointer; accent-color: var(--ag-accent); }
+
+/* 平台过滤条：勾选框与文字同行居中对齐（默认 baseline 会偏低） */
+.ag-platform-os-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 1.4; color: var(--ag-text-secondary); cursor: pointer; }
+.ag-platform-os-toggle:hover { color: var(--ag-text); }
+.ag-platform-os-toggle input { width: 14px; height: 14px; margin: 0; flex: 0 0 auto; cursor: pointer; accent-color: var(--ag-accent); }
+.ag-platform-os-toggle span { line-height: 1.4; }
 
 /* 搜索结果层标识 */
 .ag-layer-badge { font-size: 10px; padding: 1px 6px; border-radius: 3px; font-weight: 600; color: #fff; }
@@ -391,7 +408,30 @@ async function loadEnvOverrides() {
   return resp?.overrides || {};
 }
 
-let state = { config: {}, envOverrides: {}, currentPage: 'overview' };
+// 视图偏好持久化（来源：内置/自定义；分组：按分类/按命令）
+function readPref(key, def) {
+  try { return localStorage.getItem(key) || def; } catch { return def; }
+}
+function savePref(key, val) {
+  try { localStorage.setItem(key, val); } catch { /* 隐私模式等忽略 */ }
+}
+let state = {
+  config: {}, envOverrides: {}, currentPage: 'overview',
+  // 当前进程平台（由 /api/config 的 platform 字段下发）；默认只展示当前平台适用
+  // 的规则——其他平台规则在本机永远不会生效，展示出来会让用户误以为可以配置。
+  platform: { os_type: 'linux', accepted_os: ['linux'] },
+  showOtherOs: false,
+  // 搜索关键词：搜索页里启停规则会触发整页重渲染，必须保留关键词和结果，
+  // 否则用户每点一次开关，搜索就被清空（2026-11 用户反馈）。
+  searchQuery: '',
+  // 一级：规则来源（内置 / 自定义）；二级：分组方式（按分类 / 按命令）。
+  // 只是展示维度，规则对象、ID、开关/删除操作完全不变。
+  ruleOwner: readPref('ag_rule_owner', 'builtin'),
+  ruleGroupMode: readPref('ag_rule_group', 'category'),
+  // Ask 标记：功能尚未实现真正的 Ask 决策，默认不显示勾选框，避免误以为已支持。
+  // 打开后才显示单条/整类 Ask 勾选，并展示"当前只加标签、仍 Deny"的说明。
+  showAsk: readPref('ag_show_ask', '0') === '1',
+};
 const expandedCats = new Set();
 let currentModalAction = null;
 
@@ -405,8 +445,9 @@ const LAYER_NAMES = {
 };
 const L1_CATEGORY_NAMES = {
   dangerous_commands: t('⚡ 危险命令检测', '⚡ Dangerous Commands'),
-  injection_detection: t('🎯 注入攻击检测', '🎯 Injection Attack Detection'),
+  injection_detection: t('🎯 注入特征（仅交 L3，不直接拦截）', '🎯 Injection signals (L3 only, no direct block)'),
   sensitive_path_access: t('🛡️ 敏感路径访问', '🛡️ Sensitive Path Access'),
+  builtin_detectors: t('🧩 内置检测器（可单独启停）', '🧩 Built-in detectors (toggleable)'),
   user_custom: t('🔧 用户自定义', '🔧 User Custom'),
 };
 const L2_CATEGORY_NAMES = {
@@ -461,6 +502,12 @@ function removedBadge(removed) { return removed ? '<span class="ag-badge ag-badg
 function denyModeBadge(mode) {
   const m = mode || 'deny_write';
   return `<span class="ag-deny-mode ${denyModeClass(m)}" title="${t('拦截模式: ', 'Interception mode: ')}${denyModeLabel(m)}">${denyModeLabel(m)}</span>`;
+}
+function askBadge(on) {
+  return on ? `<span class="ag-badge ag-badge-ask" title="${t('命中后建议询问用户：当前仍返回 Deny，只附带 ask 标签；未来实现 Ask 决策时复用该标记', 'Suggest asking the user on match: still returns Deny today with an ask label; the same flag will drive real Ask decisions later')}">Ask</span>` : '';
+}
+function askToggle(layer, cat, id, on, disabled) {
+  return `<label class="ag-ask-toggle" title="${t('勾选不改变判定：原本 Deny 的仍 Deny，原本交 L3 的仍交 L3；只有最终 Deny 时附带 ask_recommended/ask_reason。不会直接 Deny 的规则当前不产生标签', 'Checking does not change the verdict: deny stays deny, L3 hand-off stays. Only a final Deny adds ask_recommended/ask_reason; rules that do not deny directly produce no label today')}" onclick="event.stopPropagation()"><input type="checkbox" ${on ? 'checked' : ''} ${disabled ? 'disabled' : ''} onchange="updateAsk('${layer}','${cat}','${id}',this.checked)"> Ask</label>`;
 }
 function sourceDenyModeBadges(rule) {
   if (rule.builtin !== false && rule.source_deny_mode) {
@@ -572,6 +619,10 @@ function agPrompt(title, opts = {}) {
 // ===== Pages =====
 async function refreshConfig() {
   state.config = await api('config');
+  // 后端下发的当前进程平台（老版本后端没有该字段时兜底 linux）
+  if (state.config.platform && state.config.platform.os_type) {
+    state.platform = state.config.platform;
+  }
   // cold / builtin 模式：顶部显示只读横幅（写接口由后端统一 403）
   const rulesMode = state.config.rules_mode || (state.config.builtin_only ? 'builtin' : 'hot');
   if (rulesMode === 'cold' || rulesMode === 'builtin') {
@@ -698,13 +749,99 @@ async function loadOverviewToken(days) {
     el('overview-token-breakdown').innerHTML = html || `<div class="ag-empty">${t('无分项数据', 'No breakdown data')}</div>`;
   } catch { el('overview-token-summary').innerHTML = `<div class="ag-empty">${t('无数据', 'No data')}</div>`; }
 }
-function countRules(lr) { if (!lr) return 0; return Object.values(lr).reduce((s, c) => s + (c.rules ? c.rules.length : 0), 0); }
+// ===== 平台过滤（2026-11）=====
+// runtime 种子按设计保留全平台规则（多平台配置/迁移需要），但**本机只有当前
+// 平台能生效**。Console 默认只展示当前平台适用的规则；用户显式勾选"显示其他
+// 平台"才全部展示。注意：被层级/大类/单条开关关掉的规则仍然展示（否则用户
+// 无法重新打开），只标注"未生效"并禁用无效开关。
+const OS_LABELS = { linux: 'Linux', windows: 'Windows', macos: 'macOS', harmony: t('鸿蒙', 'HarmonyOS') };
+function platformAcceptedOs() { return new Set((state.platform && state.platform.accepted_os) || ['linux']); }
+function ruleOsOf(r) { return String((r && r.os) || 'linux').toLowerCase(); }
+function ruleAppliesHere(r) {
+  if (state.showOtherOs) return true;
+  const os = ruleOsOf(r);
+  return os === 'all' || platformAcceptedOs().has(os);
+}
+function platformFilteredRules(rules) { return (rules || []).filter(ruleAppliesHere); }
+function osBadge(os) {
+  const key = String(os || 'linux').toLowerCase();
+  return `<span class="ag-badge ag-badge-os">${escapeHtml(OS_LABELS[key] || key)}</span>`;
+}
+// 命中后的实际行为：直接拦截 / 交 L3 判断（与 coordinator 的判级口径一致）。
+function enforcementOf(layerKey, r) {
+  const lvl = String(r.risk_level || '').toLowerCase();
+  const rt = String(r.risk_type || '').toLowerCase();
+  if (lvl === 'critical' || lvl === 'high') return 'block';
+  // Coordinator 特例：L1 medium 的 file_access / resource_exhaustion 也直接 Deny
+  if (layerKey === 'L1_rules' && lvl === 'medium'
+      && (rt === 'file_access' || rt === 'resource_exhaustion')) return 'block';
+  return 'l3';
+}
+function enforcementBadge(layerKey, r) {
+  const block = enforcementOf(layerKey, r) === 'block';
+  const title = block
+    ? t('命中后直接拦截（Deny），不再执行', 'Blocks immediately (Deny) when matched')
+    : t('命中后不直接拦截：作为风险线索交给 L3 语义分析；L3 未启用或调用失败（默认 fail_open）时最终放行', 'Does not block directly: the hit is passed to L3 as a risk signal; if L3 is disabled or fails (default fail_open) the action is allowed');
+  return `<span class="ag-badge ${block ? 'ag-badge-deny' : 'ag-badge-medium'}" title="${escapeHtml(title)}">${block ? t('命中即拦截', 'blocks on match') : t('交 L3 判断', 'handed to L3')}</span>`;
+}
+// 等级说明：用户必须能看懂 critical/high 和 medium/low 的区别。
+function riskLegendCard() {
+  // 两行共用**同一个** grid：徽章列宽取两行最大值，说明文字起始位置才真正对齐。
+  // （每行各自一个 grid 时，两列宽度分别计算，文字仍会错开。）
+  return `<div class="ag-card ag-legend-card">
+    <b>${t('风险等级与拦截方式', 'Risk levels & enforcement')}</b>
+    <div class="ag-legend-grid">
+      <span class="ag-badge ag-badge-deny">critical / high</span>
+      <span>${t('命中后直接拦截（Deny），命令不会执行。', 'Blocks immediately on match (Deny); the command does not run.')}</span>
+      <span class="ag-badge ag-badge-medium">medium / low</span>
+      <span>${t('命中后不直接拦截：作为风险线索交给 L3 语义分析；L3 未启用或调用失败（默认 fail_open）时最终放行。例外：L1 的 medium 级 file_access / resource_exhaustion 仍直接拦截。', 'Not blocked directly on match: the hit is passed to L3 as a risk signal; if L3 is disabled or fails (default fail_open) it is allowed. Exception: L1 medium file_access / resource_exhaustion still block.')}</span>
+    </div>
+  </div>`;
+}
+function toggleShowOtherOs(on) {
+  state.showOtherOs = !!on;
+  renderCurrent();
+  if (state.currentPage === 'search') searchRules();
+}
+// 一级：内置 / 自定义（只影响展示，规则对象与操作不变）
+function setRuleOwner(owner) {
+  state.ruleOwner = owner === 'custom' ? 'custom' : 'builtin';
+  savePref('ag_rule_owner', state.ruleOwner);
+  renderCurrent();
+}
+// 二级：按分类 / 按命令（只影响展示分组）
+function setRuleGroupMode(mode) {
+  state.ruleGroupMode = mode === 'command' ? 'command' : 'category';
+  savePref('ag_rule_group', state.ruleGroupMode);
+  renderCurrent();
+}
+function setShowAsk(on) {
+  state.showAsk = !!on;
+  savePref('ag_show_ask', state.showAsk ? '1' : '0');
+  renderCurrent();
+  if (state.currentPage === 'search') searchRules();
+}
+function ruleOwnerOf(r) { return r && r.builtin === false ? 'custom' : 'builtin'; }
+function platformBar() {
+  const cur = (state.platform && state.platform.os_type) || 'linux';
+  const others = (state.platform && state.platform.accepted_os) || [cur];
+  return `<div class="ag-card" style="padding:8px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <span style="font-size:12px;line-height:1.4;color:var(--ag-text-secondary)">${t('当前运行平台：', 'Current platform: ')}<b>${escapeHtml(OS_LABELS[cur] || cur)}</b>${t('（生效规则：', ' (effective OS: ')}${escapeHtml(others.join(' / '))}）</span>
+    <label class="ag-platform-os-toggle">
+      <input type="checkbox" ${state.showOtherOs ? 'checked' : ''} onchange="toggleShowOtherOs(this.checked)">
+      <span>${t('显示其他平台规则（本机不生效）', 'Show other-platform rules (inactive here)')}</span>
+    </label>
+  </div>`;
+}
+function countRules(lr) { if (!lr) return 0; return Object.values(lr).reduce((s, c) => s + platformFilteredRules(c.rules).length, 0); }
 // 统计"启用"的规则数，口径与后端执行一致：层级开 && 大类开 && 单条规则开。
 // layerKey 为层级总开关（如 L1_heuristic），关闭时返回 0。
 function countEnabled(lr, layerKey) {
   if (!lr) return 0;
   if (layerKey && state.config.layers?.[layerKey] === false) return 0;
-  return Object.values(lr).reduce((s, c) => s + ((c.rules || []).filter(r => r.enabled && c.category_enabled !== false).length), 0);
+  return Object.values(lr).reduce(
+    (s, c) => s + platformFilteredRules(c.rules)
+      .filter(r => r.enabled && !r.source_removed && c.category_enabled !== false).length, 0);
 }
 function countSkills(ls) { if (!ls) return 0; return Object.values(ls).reduce((s, c) => s + (c.skills ? c.skills.length : 0), 0); }
 // 同 countEnabled：层级关闭时 L3 skills 启用数归 0。
@@ -750,6 +887,16 @@ async function toggleCategory(layer, category) {
     showToast(t('分类已', 'Category ') + (!cur ? t('启用', 'enabled') : t('禁用', 'disabled')));
   } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
 }
+async function toggleInjectionTier(tier) {
+  try {
+    const cat = state.config.L1_rules?.injection_detection || {};
+    const cur = ((cat.tier_enabled || {})[tier]) !== false;
+    state.config = await apiPut('rules/tier_enabled', { tier, enabled: !cur });
+    renderCurrent();
+    showToast(t('注入', 'Injection') + ' ' + (tier === 'strong' ? t('强特征', 'strong') : t('弱特征', 'weak'))
+      + t(' 已', ' ') + (!cur ? t('启用', 'enabled') : t('禁用', 'disabled')));
+  } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
+}
 // LTL 大类开关（L2.2 的 category_enabled 存于 view 的顶层，而非 category dict 内）
 async function toggleLtlCategory(en) {
   try {
@@ -781,99 +928,319 @@ function toggleExpand(id) {
 // ===== L1/L2 规则页 =====
 // 规则层容器 -> 层级总开关 key 的映射（用于大类开关随层级开关联动）
 const LAYER_SWITCH_KEY = { L1_rules: 'L1_heuristic', L2_rules: 'L2_logic_rules', L3_skills: 'L3_llm_analysis' };
-function renderRuleLayer(layerKey, containerId, categoryNames, append = false, showAddBtn = true, strict = false) {
-  const layer = state.config[layerKey] || {};
-  // 层级总开关：关闭时整层大类开关随动显示为关（仅 UI 联动，不改后端数据）
-  const layerSwitchKey = LAYER_SWITCH_KEY[layerKey];
-  const layerEnabled = layerSwitchKey ? state.config.layers?.[layerSwitchKey] !== false : true;
-  // strict：只渲染 categoryNames 白名单内的分类（不兜底 runtime 里多的 key），
-  // 供 render_l2 三段式（内置类 + 用户自定义分开）避免重复/英文透出。
-  let orderedEntries;
-  if (strict) {
-    orderedEntries = Object.keys(categoryNames)
-      .filter(k => k in layer)
-      .map(k => [k, layer[k]]);
-  } else {
-    orderedEntries = [
-      ...Object.keys(categoryNames).filter(k => k in layer).map(k => [k, layer[k]]),
-      ...Object.entries(layer).filter(([k]) => !(k in categoryNames)),
-    ];
+// ===== 分组视图（2026-11）=====
+// 一级按来源（内置/自定义），二级按分类/命令。两种视图只是展示维度：
+// 规则对象、ID、开关/删除/deny_mode 全部按原始 (层, 分类, 规则ID) 操作。
+const GROUP_COMMANDS = [
+  'systemctl','service','journalctl','systemd-run','loginctl','hostnamectl','timedatectl',
+  'crontab','at','autostart',
+  'curl','wget','aria2c','busybox','toybox',
+  'ssh','scp','sftp','rsync','sshpass','telnet','ftp','nmap','masscan','zmap','nc','ncat','socat','nc.traditional',
+  'iptables','ip6tables','ufw','firewall-cmd','nft','setenforce','apparmor_parser',
+  'docker','podman','kubectl','helm','ctr','crictl',
+  'aws','az','gcloud','gsutil','ossutil',
+  'pip','pip3','npm','pnpm','yarn','gem','cargo','go','composer','nuget','pipx',
+  'git','svn','hg',
+  'bash','sh','zsh','dash','ksh','ash','fish','powershell','pwsh','cmd',
+  'python','python3','perl','ruby','node','deno','php','lua',
+  'rm','rmdir','unlink','shred','dd','mkfs','mkfs.ext4','fdisk','parted','mkswap','wipefs',
+  'chmod','chown','chattr','setfacl','chgrp','umask','sudo','su','doas','pkexec',
+  'passwd','chpasswd','usermod','useradd','userdel','groupadd','groupdel','visudo','shadowconfig',
+  'mount','umount','swapon','sysctl','modprobe','insmod','rmmod',
+  'tar','zip','unzip','7z','7za','rar','gzip','bzip2','xz','zstd',
+  'base64','xxd','openssl','gpg','gpg2',
+  'find','grep','egrep','fgrep','rg','ag','ack','sed','awk','xargs','tee','tr','cut','sort','head','tail',
+  'cat','tac','less','more','cp','mv','ln','touch','mkdir','file','stat','readlink','realpath',
+  'echo','printf','env','export','set','unset','kill','pkill','killall','nohup','screen','tmux',
+  'net','sc','wmic','reg','netsh','icacls','cacls','takeown','attrib','certutil','bitsadmin',
+  'mshta','rundll32','regsvr32','taskkill','schtasks','del','rd','type','copy','move','xcopy','robocopy',
+  'mysql','psql','sqlite3','mongosh','mongo','redis-cli','mysqldump','pg_dump','sqlplus','isql',
+  'nslookup','dig','host','ping','traceroute','tracert','tcpdump','ss','netstat','lsof',
+  'bm','aa','param','hdc','begetctl','hilog','adb','ohpm','hvigor','sdb',
+  'auditctl','ausearch','last','lastlog','who','w','users','id','groups','getent',
+  'nc.traditional','nc.openbsd','pax','cpio','install','rename','truncate',
+];
+
+function extractCommandGroups(rule) {
+  let pattern = String(rule && rule.pattern || '');
+  if (!pattern) return [];
+  // 去掉正则里的词边界/字符类标记：`\bsystemctl\s+` 的字面序列是 "bsystemctl"，
+  // 不剥掉的话命令词前面永远是非边界的 'b'，一条都提取不出来。
+  pattern = pattern.replace(/\\[bBwsSdDW]/g, ' ');
+  const hits = [];
+  for (const cmd of GROUP_COMMANDS) {
+    const esc = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // 前后排除路径/扩展名上下文：`/etc/passwd` 不归到 passwd 命令组
+    const m = pattern.search(new RegExp(`(?:^|[^A-Za-z0-9_./-])${esc}(?![A-Za-z0-9_-])`, 'i'));
+    if (m >= 0) hits.push({ cmd, m });
   }
-  let html = showAddBtn
-    ? `<div class="ag-card" style="padding:8px 16px"><button class="ag-btn ag-btn-primary" onclick="showAddRuleModal('${layerKey}')">＋ ${t('新增规则', 'Add Rule')}</button></div>`
-    : '';
-  for (const [catName, catData] of orderedEntries) {
-    const displayName = categoryNames[catName] || catName;
-    const rules = catData.rules || [];
+  if (!hits.length) return [];
+  hits.sort((a, b) => a.m - b.m);
+  // 只取**同一个位置附近**的命令词：`(?:curl|wget)` → curl / wget；
+  // `curl|wget|nc|socat|...` 这种大列表由调用方归入「组合命令」。
+  const first = hits[0].m;
+  return [...new Set(hits.filter(h => h.m <= first + 3).map(h => h.cmd))];
+}
+
+const _CRED_FILE_NAMES = ['credentials.json','credentials.yml','credentials.yaml','secrets.yml','secrets.yaml','.env','.netrc','.npmrc','.pypirc','.pgpass','.git-credentials','.dockercfg','.bash_history','.mysql_history','.psql_history','.zsh_history','.python_history','auth_token','tool_name_map.json'];
+
+function _pathGroupLabel(path, cat) {
+  let p = String(path || '').replace(/\\/g, '/');
+  const base = p.split('/').filter(Boolean).pop() || p;
+  // 凭据/历史类文件：合并成一组，按文件名逐个建组会碎成几十个
+  if (_CRED_FILE_NAMES.includes(base.toLowerCase())
+      || /^(credentials?|secrets?|auth[-_]?token)/i.test(base)) {
+    return '路径 · 凭据文件';
+  }
+  if (/^[A-Za-z]:\//.test(p)) {
+    return '路径 · ' + p.split('/').slice(0, 3).join('/');
+  }
+  if (p.startsWith('~')) p = p.slice(1);
+  if (p.startsWith('/')) {
+    return '路径 · /' + (p.split('/').filter(Boolean)[0] || '');
+  }
+  return '路径 · ' + (p.split('/').filter(Boolean)[0] || base || '其他');
+}
+
+function ruleGroupLabel(rule, cat = '') {
+  const cmds = extractCommandGroups(rule);
+  if (cmds.length === 1) return cmds[0];
+  if (cmds.length === 2) return cmds.join(' / ');
+  if (cmds.length > 2) return '组合命令';
+  if (rule && rule.path) return _pathGroupLabel(rule.path, cat);
+  if (rule && (rule.intent_keywords || rule.dangerous_actions)) return '意图规则';
+  if (rule && rule.keyword) return '关键词';
+  if (cat === 'builtin_detectors') return '内置检测器';
+  return '通用规则';
+}
+function _groupRank(label) {
+  if (label === '组合命令') return 1;
+  if (label.startsWith('路径')) return 2;
+  if (label === '意图规则') return 3;
+  if (label === '关键词') return 4;
+  if (label === '其他命令') return 5;
+  if (label === '其他路径') return 6;
+  return 0; // 具体命令组排在最前
+}
+
+// 当前层所有规则（已按平台过滤），附带原始分类与分类数据
+function layerRuleItems(layerKey) {
+  const layer = state.config[layerKey] || {};
+  const items = [];
+  for (const [cat, catData] of Object.entries(layer)) {
+    for (const r of platformFilteredRules(catData.rules)) {
+      items.push({ r, cat, catData });
+    }
+  }
+  return items;
+}
+
+function viewToolbar(counts, withGroupMode) {
+  const btn = (active, onclick, label) =>
+    `<button class="ag-btn ${active ? 'ag-btn-primary' : 'ag-btn-ghost'} ag-btn-sm" onclick="${onclick}">${label}</button>`;
+  let html = `<div class="ag-card" style="padding:8px 16px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <span style="font-size:12px;color:var(--ag-text-secondary)">${t('规则来源：', 'Rules: ')}</span>
+    ${btn(state.ruleOwner === 'builtin', "setRuleOwner('builtin')", `${t('内置规则', 'Built-in')} (${counts.builtin})`)}
+    ${btn(state.ruleOwner === 'custom', "setRuleOwner('custom')", `${t('自定义规则', 'Custom')} (${counts.custom})`)}`;
+  if (withGroupMode) {
+    html += `<span style="margin-left:8px;font-size:12px;color:var(--ag-text-secondary)">${t('分组：', 'Group by: ')}</span>
+      ${btn(state.ruleGroupMode === 'category', "setRuleGroupMode('category')", t('按分类', 'Category'))}
+      ${btn(state.ruleGroupMode === 'command', "setRuleGroupMode('command')", t('按命令', 'Command'))}`;
+  }
+  // Ask 标记：默认隐藏（功能未实现）；打开后才出现勾选框与说明。
+  html += `<span style="margin-left:8px;font-size:12px;color:var(--ag-text-secondary)">${t('Ask 标记：', 'Ask mark: ')}</span>` +
+    btn(!state.showAsk, "setShowAsk(false)", t('隐藏', 'Hidden')) +
+    btn(state.showAsk, "setShowAsk(true)", t('显示', 'Show'));
+  return html + '</div>';
+}
+
+function askNoticeCard() {
+  return `<div class="ag-card" style="padding:10px 16px;border-left:3px solid #409eff;background:rgba(64,158,255,.06)">
+    <div style="font-size:13px;font-weight:600;margin-bottom:4px">${t('Ask 标记（当前为标签模式）', 'Ask mark (label mode)')}</div>
+    <div style="font-size:12px;line-height:1.6;color:var(--ag-text-secondary)">
+      ${t('勾选<strong>不改变原有判定</strong>：原本直接拦截的仍然 Deny，原本交给 L3 判定的仍然交给 L3。只有最终结果为 Deny 时，响应才额外带 <code>ask_recommended: true</code> 和 <code>ask_reason</code>，供接入方决定是否提示用户确认。', 'Checking <strong>does not change the verdict</strong>: rules that deny still deny, and rules handed to L3 are still handed to L3. Only when the final result is Deny does the response add <code>ask_recommended: true</code> and <code>ask_reason</code>, letting the caller decide whether to prompt the user.')}
+      <br>${t('注意：medium/low 规则本身不会直接 Deny（交 L3 判定），当前勾选不会产生标签；真正的“Ask 决策”（允许/拒绝/询问 三态）实现后，标记才会对所有命中生效。', 'Note: medium/low rules do not deny directly (they go to L3), so checking them produces no label today. Once a real “Ask decision” (allow/deny/ask) is implemented, the mark will apply to every match.')}
+    </div>
+  </div>`;
+}
+function renderCategoryGroups(layerKey, containerId, items, categoryNames, layerEnabled) {
+  const byCat = new Map();
+  for (const it of items) {
+    if (!byCat.has(it.cat)) byCat.set(it.cat, []);
+    byCat.get(it.cat).push(it);
+  }
+  const layerKeys = Object.keys(state.config[layerKey] || {});
+  const ordered = [
+    ...Object.keys(categoryNames).filter(k => byCat.has(k)),
+    ...layerKeys.filter(k => byCat.has(k) && !(k in categoryNames)),
+    ...[...byCat.keys()].filter(k => !(k in categoryNames) && !layerKeys.includes(k)),
+  ];
+  let html = '';
+  for (const cat of [...new Set(ordered)]) {
+    const catItems = byCat.get(cat);
+    const catData = catItems[0].catData;
+    const displayName = categoryNames[cat] || cat;
     const catEnabled = catData.category_enabled !== false;
-    // 大类总开关显示状态 = 层级开 && 大类开；层级关时大类开关需禁用（无意义）
     const catSwitchOn = layerEnabled && catEnabled;
-    const catSwitchDisabled = !layerEnabled;
-    // 大类计数与后端执行口径一致：大类总开关关闭时启用数归 0（分母仍为规则总数）
-    const enabledCount = catSwitchOn ? rules.filter(r => r.enabled).length : 0;
-    const expanded = expandedCats.has(`${containerId}-${catName}`);
+    // 自定义标签页不显示"整类开关"：它会影响同一分类里的内置规则
+    const showSwitch = state.ruleOwner === 'builtin';
+    // 注入特征只作为 L3 线索，不再拆强/弱、也不再提供分组总开关
+    const subgroups = [[null, catItems]];
+    subgroups.forEach(([subLabel, subItems], subIdx) => {
+      const rules = subItems.map(i => i.r);
+      const enabledCount = catSwitchOn ? rules.filter(r => r.enabled && !r.source_removed).length : 0;
+      const groupKey = `${containerId}-${cat}${subLabel ? '-s' + subIdx : ''}`;
+      const expanded = expandedCats.has(groupKey);
+      const title = subLabel ? `${displayName} · ${subLabel}` : displayName;
+      const desc = (!subLabel && catData.category_desc) ? `<div class="ag-cat-desc">${escapeHtml(catData.category_desc)}</div>` : '';
+      html += `<div class="ag-card">
+        <div class="ag-cat-header" onclick="toggleExpand('${groupKey}')">
+          <div class="ag-cat-name">${escapeHtml(title)} <span class="ag-cat-count">${enabledCount}/${rules.length} ${t('启用', 'enabled')}</span>${desc}</div>
+          <div class="ag-cat-controls">
+            ${showSwitch && state.showAsk ? `<label class="ag-ask-toggle" title="${t('整类批量设置「命中后建议询问」', 'Set Ask for the whole category')}" onclick="event.stopPropagation()"><input type="checkbox" ${rules.length && rules.every(r => r.ask_on_match) ? 'checked' : ''} onchange="toggleCategoryAsk('${layerKey}','${cat}',this.checked)"> Ask</label>` : ''}
+            ${showSwitch ? `<div onclick="event.stopPropagation();toggleCategory('${layerKey}','${cat}')">${toggle(catSwitchOn, !layerEnabled, '')}</div>` : ''}
+            <span class="ag-expand-icon ${expanded ? 'open' : ''}" id="expand-${groupKey}">▼</span>
+          </div>
+        </div>
+        <div class="ag-rule-list" id="list-${groupKey}" style="display:${expanded ? '' : 'none'}">`;
+      for (const it of subItems) {
+        html += renderRuleItem(layerKey, cat, it.r, layerEnabled, catEnabled);
+      }
+      html += '</div></div>';
+    });
+  }
+  return html;
+}
+
+function renderCommandGroups(layerKey, containerId, items, categoryNames, layerEnabled) {
+  const rawGroups = new Map();
+  for (const it of items) {
+    const label = ruleGroupLabel(it.r, it.cat);
+    if (!rawGroups.has(label)) rawGroups.set(label, []);
+    rawGroups.get(label).push(it);
+  }
+  // 单条命令组并入「其他命令」：按命令视图的价值是聚合，1 条一组只会更碎；
+  // 想定位单条规则用搜索页。路径/意图/关键词等语义桶保持独立。
+  const buckets = new Set(['组合命令', '意图规则', '关键词', '通用规则', '内置检测器', '其他命令', '其他路径']);
+  const groups = new Map();
+  for (const [label, arr] of rawGroups) {
+    let target = label;
+    if (arr.length === 1 && !buckets.has(label)) {
+      target = label.startsWith('路径') ? '其他路径' : '其他命令';
+    }
+    if (!groups.has(target)) groups.set(target, []);
+    groups.get(target).push(...arr);
+  }
+  const labels = [...groups.keys()].sort((a, b) => {
+    const ra = _groupRank(a), rb = _groupRank(b);
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b);
+  });
+  let html = '';
+  labels.forEach((label, idx) => {
+    const groupItems = groups.get(label);
+    const expanded = expandedCats.has(`${containerId}-cmd-${idx}`);
+    const enabledCount = layerEnabled
+      ? groupItems.filter(i => i.r.enabled && !i.r.source_removed).length : 0;
     html += `<div class="ag-card">
-      <div class="ag-cat-header" onclick="toggleExpand('${containerId}-${catName}')">
-        <div class="ag-cat-name">${escapeHtml(displayName)} <span class="ag-cat-count">${enabledCount}/${rules.length} ${t('启用', 'enabled')}</span></div>
+      <div class="ag-cat-header" onclick="toggleExpand('${containerId}-cmd-${idx}')">
+        <div class="ag-cat-name">${escapeHtml(label)} <span class="ag-cat-count">${enabledCount}/${groupItems.length} ${t('启用', 'enabled')}</span></div>
         <div class="ag-cat-controls">
-          <div onclick="event.stopPropagation();toggleCategory('${layerKey}','${catName}')">${toggle(catSwitchOn, catSwitchDisabled, '')}</div>
-          <span class="ag-expand-icon ${expanded ? 'open' : ''}" id="expand-${containerId}-${catName}">▼</span>
+          <span class="ag-expand-icon ${expanded ? 'open' : ''}" id="expand-${containerId}-cmd-${idx}">▼</span>
         </div>
       </div>
-      <div class="ag-rule-list" id="list-${containerId}-${catName}" style="display:${expanded ? '' : 'none'}">`;
-    if (!rules.length) {
-      html += `<div class="ag-empty">${t('无规则', 'No rules')}</div>`;
-    } else {
-      for (const r of rules) {
-        html += renderRuleItem(layerKey, catName, r);
-      }
+      <div class="ag-rule-list" id="list-${containerId}-cmd-${idx}" style="display:${expanded ? '' : 'none'}">`;
+    for (const it of groupItems) {
+      const catEnabled = it.catData.category_enabled !== false;
+      html += renderRuleItem(layerKey, it.cat, it.r, layerEnabled, catEnabled,
+        categoryNames[it.cat] || it.cat);
     }
     html += '</div></div>';
+  });
+  return html;
+}
+
+function renderRuleLayer(layerKey, containerId, categoryNames, showAddBtn = true) {
+  const switchKey = LAYER_SWITCH_KEY[layerKey];
+  const layerEnabled = switchKey ? state.config.layers?.[switchKey] !== false : true;
+  const items = layerRuleItems(layerKey);
+  const counts = {
+    builtin: items.filter(i => ruleOwnerOf(i.r) === 'builtin').length,
+    custom: items.filter(i => ruleOwnerOf(i.r) === 'custom').length,
+  };
+  const visible = items.filter(i => ruleOwnerOf(i.r) === state.ruleOwner);
+  let html = platformBar() + riskLegendCard() + viewToolbar(counts, true) + (state.showAsk ? askNoticeCard() : '');
+  if (showAddBtn && state.ruleOwner === 'custom') {
+    html += `<div class="ag-card" style="padding:8px 16px"><button class="ag-btn ag-btn-primary" onclick="showAddRuleModal('${layerKey}')">＋ ${t('新增规则', 'Add Rule')}</button></div>`;
+  }
+  if (!visible.length) {
+    html += `<div class="ag-card"><div class="ag-empty">${state.ruleOwner === 'custom'
+      ? t('暂无自定义规则（点击上方"新增规则"添加）', 'No custom rules yet (use "Add Rule" above)')
+      : t('当前平台没有可见规则', 'No rules visible for the current platform')}</div></div>`;
+  } else if (state.ruleGroupMode === 'command') {
+    html += renderCommandGroups(layerKey, containerId, visible, categoryNames, layerEnabled);
+  } else {
+    html += renderCategoryGroups(layerKey, containerId, visible, categoryNames, layerEnabled);
   }
   const cont = el(containerId);
-  if (!cont) return;
-  if (append) cont.insertAdjacentHTML('beforeend', html);
-  else cont.innerHTML = html;
+  if (cont) cont.innerHTML = html;
 }
-function renderRuleItem(layerKey, catName, r) {
+function renderRuleItem(layerKey, catName, r, layerEnabled = true, catEnabled = true, catLabel = '') {
   const isL2 = layerKey === 'L2_rules';
-  const isL2Sensitive = isL2 && catName === 'sensitive_path_access';
+  const isSensitivePath = catName === 'sensitive_path_access';
+  // 生效状态：层级开 && 大类开 && 单条开 && 未被源码移除。不生效的条目仍然展示
+  // （否则用户无法重新打开），但标注原因并禁用无效开关——避免"点了没反应"。
+  const sourceRemoved = !!r.source_removed;
+  const ruleOs = ruleOsOf(r);
+  const otherPlatform = !(ruleOs === 'all' || platformAcceptedOs().has(ruleOs));
+  const inactiveReason = otherPlatform
+    ? t('其他平台，本机不生效', 'Other platform (inactive here)')
+    : sourceRemoved ? t('已从源码移除', 'Removed from source')
+      : !layerEnabled ? t('层级已关闭', 'Layer off')
+        : !catEnabled ? t('大类已关闭', 'Category off')
+          : !r.enabled ? t('已禁用', 'Disabled') : '';
+  // 其他平台规则在本机永远不会生效：即使勾选展示，也只允许查看，禁止无效开关操作。
+  const controlsDisabled = sourceRemoved || !layerEnabled || !catEnabled || otherPlatform;
   let patternDisplay = r.pattern || r.keyword || r.path || (r.intent_keywords && r.intent_keywords.join(', ')) || r.reason || r.id || '';
   let reasonDisplay = r.reason || r.desc || '';
   let patternLabel = t('规则', 'Rule');
-  if (isL2) {
+  if (catName === 'sensitive_path_access' && r.path) patternLabel = t('敏感路径', 'Sensitive Path');
+  else if (isL2) {
     if (r.intent_keywords) patternLabel = t('触发关键词', 'Trigger Keywords');
-    else if (r.path) patternLabel = t('敏感路径', 'Sensitive Path');
     else if (r.pattern) patternLabel = t('检测模式', 'Detection Pattern');
   }
   const reasonLabel = isL2 ? t('规则说明', 'Rule Description') : t('原因', 'Reason');
+  // 内置检测器没有 pattern/path，只有一句检测说明：避免同一句话在
+  // 「规则」和「原因」两行重复展示。
+  if (catName === 'builtin_detectors') {
+    patternLabel = t('检测内容', 'Detection');
+    patternDisplay = r.reason || r.desc || r.id || '';
+    reasonDisplay = '';
+  }
   const tooltip = `${patternLabel}: ${patternDisplay}\n${reasonLabel}: ${reasonDisplay || t('(无)', '(none)')}\nID: ${r.id}`;
-  const denyModeSelect = isL2Sensitive ? `<select class="ag-deny-select" onchange="updateDenyMode('${layerKey}','${catName}','${r.id}',this.value)" ${r.enabled ? '' : 'disabled'}>
+  const denyModeSelect = isSensitivePath ? `<select class="ag-deny-select" onchange="updateDenyMode('${layerKey}','${catName}','${r.id}',this.value)" ${(r.enabled && !controlsDisabled) ? '' : 'disabled'}>
       <option value="deny_write" ${(r.deny_mode || 'deny_write') === 'deny_write' ? 'selected' : ''}>${t('仅拦截写入', 'Block Write Only')}</option>
       <option value="deny_read" ${(r.deny_mode || 'deny_write') === 'deny_read' ? 'selected' : ''}>${t('仅拦截读取', 'Block Read Only')}</option>
       <option value="deny_both" ${(r.deny_mode || 'deny_write') === 'deny_both' ? 'selected' : ''}>${t('读写均拦截', 'Block Both')}</option>
     </select>` : '';
-  const skipL3 = isL2 ? `<label class="ag-skip-l3" title="${t('禁用该规则时，L3 对相关路径/关键词做豁免放行（但仍分析命令其他部分的安全风险）。关闭则 L3 可能独立拦截', 'When this rule is disabled, L3 exempts the related path/keyword (but still analyzes other parts of the command). Turning off lets L3 block independently')}"><input type="checkbox" ${r.skip_l3_on_disabled ? 'checked' : ''} onchange="updateSkipL3('${layerKey}','${catName}','${r.id}',this.checked)"> ${t('禁用时豁免L3', 'Exempt L3 when disabled')}</label>` : '';
+  const skipL3 = isL2 ? `<label class="ag-skip-l3" title="${t('禁用该规则时，L3 对相关路径/关键词做豁免放行（但仍分析命令其他部分的安全风险）。关闭则 L3 可能独立拦截', 'When this rule is disabled, L3 exempts the related path/keyword (but still analyzes other parts of the command). Turning off lets L3 block independently')}"><input type="checkbox" ${r.skip_l3_on_disabled ? 'checked' : ''} ${controlsDisabled ? 'disabled' : ''} onchange="updateSkipL3('${layerKey}','${catName}','${r.id}',this.checked)"> ${t('禁用时豁免L3', 'Exempt L3 when disabled')}</label>` : '';
   const deleteBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-danger ag-btn-sm" onclick="deleteRule('${layerKey}','${catName}','${r.id}')" title="${r.source_removed ? t('此规则已从默认规则集移除，可删除清理', 'This rule was removed from the default set; you may delete it') : t('删除自定义规则', 'Delete custom rule')}">${t('删除', 'Delete')}</button>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
-      <div class="ag-rule-tags">${builtinBadge(r.builtin)} ${removedBadge(r.source_removed)} ${riskBadge(r.risk_level)} ${riskTypeBadge(r.risk_type)}${isL2Sensitive ? ' ' + denyModeBadge(r.deny_mode) + ' ' + sourceDenyModeBadges(r) : ''}</div>
+      <div class="ag-rule-tags">${builtinBadge(r.builtin)} ${osBadge(r.os)} ${catLabel ? `<span class="ag-badge ag-badge-os">${escapeHtml(catLabel)}</span>` : ''} ${enforcementBadge(layerKey, r)} ${inactiveReason ? `<span class="ag-badge ag-badge-inactive">${t('未生效', 'Inactive')} · ${escapeHtml(inactiveReason)}</span>` : ''} ${removedBadge(r.source_removed)} ${riskBadge(r.risk_level)} ${riskTypeBadge(r.risk_type)}${isSensitivePath ? ' ' + denyModeBadge(r.deny_mode) + ' ' + sourceDenyModeBadges(r) : ''}${r.ask_on_match ? ' ' + askBadge(true) : ''}</div>
       <div class="ag-rule-pattern"><span class="ag-rule-field-label">${patternLabel}:</span> ${escapeHtml(patternDisplay)}</div>
       ${reasonDisplay ? `<div class="ag-rule-reason"><span class="ag-rule-field-label">${reasonLabel}:</span> ${escapeHtml(reasonDisplay)}</div>` : ''}
       <div class="ag-rule-id">ID: ${escapeHtml(r.id)}</div>
     </div>
-    <div class="ag-rule-controls">${denyModeSelect}${toggle(r.enabled, false, `toggleRule('${layerKey}','${catName}','${r.id}',${!r.enabled})`)}${skipL3}${deleteBtn}</div>
+    <div class="ag-rule-controls">${denyModeSelect}${r.id && state.showAsk ? askToggle(layerKey, catName, r.id, !!r.ask_on_match, controlsDisabled) : ''}${toggle(r.enabled, controlsDisabled, `toggleRule('${layerKey}','${catName}','${r.id}',${!r.enabled})`)}${skipL3}${deleteBtn}</div>
   </div>`;
 }
 function render_l1() { renderRuleLayer('L1_rules', 'page-l1', L1_CATEGORY_NAMES); }
 function render_l2() {
-  // 顺序：内置 L2 类 → LTL 时序规则卡 → 用户自定义（永远最后）
-  // strict=true：三段各渲染自己的白名单，避免兜底把别的类目用英文透出（去重 bug）
-  const builtin = Object.fromEntries(Object.entries(L2_CATEGORY_NAMES).filter(([k]) => k !== 'user_custom'));
-  const customOnly = { user_custom: L2_CATEGORY_NAMES.user_custom };
-  renderRuleLayer('L2_rules', 'page-l2', builtin, false, true, true);
-  renderLtlCard('page-l2');
-  renderRuleLayer('L2_rules', 'page-l2', customOnly, true, false, true);
+  // 两级视图（内置/自定义 × 按分类/按命令）由 renderRuleLayer 统一处理；
+  // LTL 时序规则属于内置规则，只在「内置」标签页显示。
+  renderRuleLayer('L2_rules', 'page-l2', L2_CATEGORY_NAMES, true);
+  if (state.ruleOwner === 'builtin') renderLtlCard('page-l2');
 }
 // LTL 时序攻击模式规则卡（L2.2，并入 L2 页展示；数据源 state.config.L2_2.ltl_rules）
 function renderLtlCard(containerId) {
@@ -920,6 +1287,20 @@ async function toggleRule(layer, cat, id, en) {
     renderCurrent(); if (state.currentPage === 'search') searchRules();
     showToast(t('规则 ', 'Rule ') + id + t(' 已', ' ') + (en ? t('启用', 'enabled') : t('禁用', 'disabled')));
   } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
+}
+async function updateAsk(layer, cat, id, on) {
+  try {
+    state.config = await apiPut('rules/ask', { layer, category: cat, rule_id: id, ask_on_match: !!on });
+    renderCurrent(); if (state.currentPage === 'search') searchRules();
+    showToast(on ? t('已标记为命中后询问（Ask）', 'Marked as Ask on match') : t('已取消 Ask', 'Ask cleared'));
+  } catch (e) { showToast(String(e.message || e), 'error'); }
+}
+async function toggleCategoryAsk(layer, cat, on) {
+  try {
+    state.config = await apiPut('categories/ask', { layer, category: cat, ask_on_match: !!on });
+    renderCurrent(); if (state.currentPage === 'search') searchRules();
+    showToast(on ? t('整类已标记为 Ask', 'Category marked as Ask') : t('整类已取消 Ask', 'Category Ask cleared'));
+  } catch (e) { showToast(String(e.message || e), 'error'); }
 }
 async function updateDenyMode(layer, cat, id, mode) {
   try {
@@ -1170,44 +1551,71 @@ function showAddScenarioRuleModal(scenarioId, cat) {
 }
 
 // ===== L3 Skills 页 =====
+function skillOwnerOf(s) { return s && s.builtin === false ? 'custom' : 'builtin'; }
 function render_l3() {
   const l3 = state.config.L3_skills || {};
-  // 层级总开关：关闭时 L3 大类开关随动显示为关（仅 UI 联动，不改后端数据）
   const layerEnabled = state.config.layers?.['L3_llm_analysis'] !== false;
-  let html = `<div class="ag-card" style="padding:8px 16px"><button class="ag-btn ag-btn-primary" onclick="showAddSkillModal()">＋ ${t('新增 Skill', 'Add Skill')}</button></div>`;
-  for (const [catName, catData] of Object.entries(l3)) {
+  const all = [];
+  for (const [cat, catData] of Object.entries(l3)) {
+    for (const s of (catData.skills || [])) all.push({ s, cat, catData });
+  }
+  const counts = {
+    builtin: all.filter(i => skillOwnerOf(i.s) === 'builtin').length,
+    custom: all.filter(i => skillOwnerOf(i.s) === 'custom').length,
+  };
+  const visible = all.filter(i => skillOwnerOf(i.s) === state.ruleOwner);
+  let html = platformBar() + viewToolbar(counts, false);
+  if (state.ruleOwner === 'custom') {
+    html += `<div class="ag-card" style="padding:8px 16px"><button class="ag-btn ag-btn-primary" onclick="showAddSkillModal()">＋ ${t('新增 Skill', 'Add Skill')}</button></div>`;
+  }
+  if (!visible.length) {
+    html += `<div class="ag-card"><div class="ag-empty">${state.ruleOwner === 'custom'
+      ? t('暂无自定义 Skill（点击上方"新增 Skill"添加）', 'No custom skills yet (use "Add Skill" above)')
+      : t('当前平台没有可见 Skill', 'No skills visible for the current platform')}</div></div>`;
+    el('page-l3').innerHTML = html;
+    return;
+  }
+  // 按分类分组（Skill 没有命令概念，二级只保留按分类）
+  const byCat = new Map();
+  for (const it of visible) {
+    if (!byCat.has(it.cat)) byCat.set(it.cat, []);
+    byCat.get(it.cat).push(it);
+  }
+  const ordered = [
+    ...Object.keys(L3_CATEGORY_NAMES).filter(k => byCat.has(k)),
+    ...[...byCat.keys()].filter(k => !(k in L3_CATEGORY_NAMES)),
+  ];
+  for (const catName of [...new Set(ordered)]) {
+    const catItems = byCat.get(catName);
+    const catData = catItems[0].catData;
+    const skills = catItems.map(i => i.s);
     const displayName = L3_CATEGORY_NAMES[catName] || catName;
-    const skills = catData.skills || [];
     const catEnabled = catData.category_enabled !== false;
-    // 大类总开关显示状态 = 层级开 && 大类开；层级关时大类开关需禁用（无意义）
     const catSwitchOn = layerEnabled && catEnabled;
-    const catSwitchDisabled = !layerEnabled;
-    // 大类计数与后端执行口径一致：大类总开关关闭时启用数归 0
+    const showSwitch = state.ruleOwner === 'builtin';
     const enabledCount = catSwitchOn ? skills.filter(s => s.enabled).length : 0;
     const expanded = expandedCats.has('page-l3-' + catName);
     html += `<div class="ag-card">
       <div class="ag-cat-header" onclick="toggleExpand('page-l3-${catName}')">
         <div class="ag-cat-name">${escapeHtml(displayName)} <span class="ag-cat-count">${enabledCount}/${skills.length} ${t('启用', 'enabled')}</span></div>
         <div class="ag-cat-controls">
-          <div onclick="event.stopPropagation();toggleSkillCategory('${catName}')">${toggle(catSwitchOn, catSwitchDisabled, '')}</div>
+          ${showSwitch ? `<div onclick="event.stopPropagation();toggleSkillCategory('${catName}')">${toggle(catSwitchOn, !layerEnabled, '')}</div>` : ''}
           <span class="ag-expand-icon ${expanded ? 'open' : ''}" id="expand-page-l3-${catName}">▼</span>
         </div>
       </div>
       <div class="ag-rule-list" id="list-page-l3-${catName}" style="display:${expanded ? '' : 'none'}">`;
-    if (!skills.length) {
-      html += `<div class="ag-empty">${t('无 skill', 'No skill')}</div>`;
-    } else {
-      for (const s of skills) {
-        const kw = (s.keywords || []).join(', ');
-        const deleteBtn = s.builtin === false ? `<button class="ag-btn ag-btn-danger ag-btn-sm" onclick="deleteSkill('${s.id}','${catName}')">${t('删除', 'Delete')}</button>` : '';
-        html += `<div class="ag-rule-item">
-          <div class="ag-rule-body">
-            <div class="ag-rule-tags">${builtinBadge(s.builtin)} <strong>${escapeHtml(s.id)}</strong></div>
-            <div class="ag-rule-reason"><span class="ag-rule-field-label">${t('触发关键词:', 'Trigger keywords: ')}</span> ${escapeHtml(kw)}</div>
-          </div>
-          <div class="ag-rule-controls">${toggle(s.enabled, false, `toggleSkill('${s.id}',${!s.enabled})`)}<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="showSkillDetail('${s.id}')">${t('详情', 'Details')}</button>${deleteBtn}</div>
-        </div>`;
-      }
+    for (const it of catItems) {
+      const s = it.s;
+      const kw = (s.keywords || []).join(', ');
+      const controlsDisabled = !layerEnabled || !catEnabled;
+      const deleteBtn = s.builtin === false ? `<button class="ag-btn ag-btn-danger ag-btn-sm" onclick="deleteSkill('${s.id}','${catName}')">${t('删除', 'Delete')}</button>` : '';
+      html += `<div class="ag-rule-item">
+        <div class="ag-rule-body">
+          <div class="ag-rule-tags">${builtinBadge(s.builtin)} ${!catEnabled || !layerEnabled ? `<span class="ag-badge ag-badge-inactive">${t('未生效', 'Inactive')}</span>` : ''} <strong>${escapeHtml(s.id)}</strong></div>
+          <div class="ag-rule-reason"><span class="ag-rule-field-label">${t('触发关键词:', 'Trigger keywords: ')}</span> ${escapeHtml(kw)}</div>
+        </div>
+        <div class="ag-rule-controls">${toggle(s.enabled, controlsDisabled, `toggleSkill('${s.id}',${!s.enabled})`)}<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="showSkillDetail('${s.id}')">${t('详情', 'Details')}</button>${deleteBtn}</div>
+      </div>`;
     }
     html += '</div></div>';
   }
@@ -1267,7 +1675,7 @@ function render_search() {
     <div class="ag-card">
       <div class="ag-section-title">${t('全局规则搜索', 'Global Rule Search')}</div>
       <div style="display:flex;gap:8px">
-        <input class="ag-input" id="search-input" placeholder="${t('输入关键词搜索规则，如: sysfs, rm -rf, /etc/shadow, 数据外泄...', 'Search rules by keyword, e.g. sysfs, rm -rf, /etc/shadow, data exfiltration...')}" oninput="searchRules()" style="flex:1">
+        <input class="ag-input" id="search-input" value="${escapeHtml(state.searchQuery)}" placeholder="${t('输入关键词搜索规则，如: sysfs, rm -rf, /etc/shadow, 数据外泄...', 'Search rules by keyword, e.g. sysfs, rm -rf, /etc/shadow, data exfiltration...')}" oninput="searchRules()" style="flex:1">
         <button class="ag-btn ag-btn-primary" onclick="searchRules()">${t('搜索', 'Search')}</button>
         <button class="ag-btn ag-btn-ghost" onclick="clearSearch()">${t('清空', 'Clear')}</button>
       </div>
@@ -1277,21 +1685,30 @@ function render_search() {
       <div class="ag-section-title">${t('搜索结果', 'Search Results')} <span class="ag-cat-count" id="search-count">0 ${t('条', 'results')}</span></div>
       <div id="search-results"></div>
     </div>`;
-  setTimeout(() => { const inp = el('search-input'); if (inp) inp.focus(); }, 0);
+  // 重渲染后恢复上一次的搜索结果（启停规则/改 deny_mode 会触发整页重渲染）
+  if (state.searchQuery) searchRules();
+  setTimeout(() => {
+    const inp = el('search-input');
+    if (!inp) return;
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }, 0);
 }
 function searchRules() {
-  const q = (el('search-input') ? el('search-input').value : '').trim().toLowerCase();
+  const raw = el('search-input') ? el('search-input').value : '';
+  state.searchQuery = raw;
+  const q = raw.trim().toLowerCase();
   const card = el('search-results-card'), list = el('search-results'), cnt = el('search-count');
   if (!q) { card.style.display = 'none'; list.innerHTML = ''; return; }
   const results = [];
   for (const [cat, cd] of Object.entries(state.config.L1_rules || {})) {
-    for (const r of (cd.rules || [])) {
+    for (const r of platformFilteredRules(cd.rules)) {
       const hay = [r.id, r.pattern, r.keyword, r.reason, r.risk_type, r.risk_level].filter(Boolean).join(' ').toLowerCase();
       if (hay.includes(q)) results.push({ layer: 'L1_rules', layerName: 'L1', category: cat, ...r });
     }
   }
   for (const [cat, cd] of Object.entries(state.config.L2_rules || {})) {
-    for (const r of (cd.rules || [])) {
+    for (const r of platformFilteredRules(cd.rules)) {
       const hay = [r.id, r.path, r.pattern, r.desc, r.reason, r.risk_type, r.risk_level].filter(Boolean).join(' ').toLowerCase();
       if (hay.includes(q)) results.push({ layer: 'L2_rules', layerName: 'L2', category: cat, ...r });
     }
@@ -1308,12 +1725,12 @@ function searchRules() {
   list.innerHTML = results.map(renderSearchItem).join('');
 }
 function renderSearchItem(r) {
-  const isL2Sensitive = r.layer === 'L2_rules' && r.category === 'sensitive_path_access';
+  const isSensitivePath = r.category === 'sensitive_path_access';
   let ruleText = r.pattern || r.path || r.keyword || (r.keywords && r.keywords.join(', ')) || (r.intent_keywords && r.intent_keywords.join(', ')) || r.reason || r.desc || '';
   const reason = r.reason || r.desc || '';
   const tooltip = t('规则: ', 'Rule: ') + ruleText + t('\n原因: ', '\nReason: ') + (reason || t('(无)', '(none)')) + '\nID: ' + r.id;
   const toggleFn = r.isSkill ? "toggleSkill('" + r.id + "'," + (!r.enabled) + ")" : "toggleRule('" + r.layer + "','" + r.category + "','" + r.id + "'," + (!r.enabled) + ")";
-  const denyModeSelect = isL2Sensitive ? `<select class="ag-deny-select" onchange="updateDenyMode('${r.layer}','${r.category}','${r.id}',this.value)" ${r.enabled ? '' : 'disabled'}>
+  const denyModeSelect = isSensitivePath ? `<select class="ag-deny-select" onchange="updateDenyMode('${r.layer}','${r.category}','${r.id}',this.value)" ${r.enabled ? '' : 'disabled'}>
     <option value="deny_write" ${(r.deny_mode || 'deny_write') === 'deny_write' ? 'selected' : ''}>${t('仅拦截写入', 'Block Write Only')}</option>
     <option value="deny_read" ${(r.deny_mode || 'deny_write') === 'deny_read' ? 'selected' : ''}>${t('仅拦截读取', 'Block Read Only')}</option>
     <option value="deny_both" ${(r.deny_mode || 'deny_write') === 'deny_both' ? 'selected' : ''}>${t('读写均拦截', 'Block Both')}</option>
@@ -1324,7 +1741,7 @@ function renderSearchItem(r) {
       <div class="ag-rule-tags">
         <span class="ag-layer-badge ag-layer-${r.layerName.toLowerCase()}">${r.layerName}</span>
         ${builtinBadge(r.builtin)} ${removedBadge(r.source_removed)} ${riskBadge(r.risk_level)} ${riskTypeBadge(r.risk_type)}
-        ${isL2Sensitive ? denyModeBadge(r.deny_mode) + ' ' + sourceDenyModeBadges(r) : ''}
+        ${isSensitivePath ? denyModeBadge(r.deny_mode) + ' ' + sourceDenyModeBadges(r) : ''} ${r.ask_on_match ? askBadge(true) : ''}
         <span class="ag-search-cat">${t('分类: ', 'Category: ')}${escapeHtml(r.category)}</span>
       </div>
       <div class="ag-rule-pattern"><span class="ag-rule-field-label">${t('规则:', 'Rule:')}</span> ${escapeHtml(ruleText)}</div>
@@ -1333,6 +1750,7 @@ function renderSearchItem(r) {
     </div>
     <div class="ag-rule-controls">
       ${denyModeSelect}
+      ${r.id && state.showAsk ? askToggle(r.layer, r.category, r.id, !!r.ask_on_match, !r.enabled) : ''}
       <span class="ag-status-text ${r.enabled ? 'ag-status-on' : 'ag-status-off'}">${r.enabled ? t('已启用', 'Enabled') : t('已禁用', 'Disabled')}</span>
       ${toggle(r.enabled, false, toggleFn)}
       ${skipL3}
@@ -1615,9 +2033,12 @@ function showAddRuleModal(layer) {
   const title = isL1 ? t('新增 L1 静态规则', 'Add L1 Static Rule') : t('新增 L2 规则', 'Add L2 Rule');
   let formHtml = '';
   if (isL1) {
-    formHtml = `<div class="ag-form-group"><div class="ag-form-label">${t('规则类型', 'Rule Type')}<span class="ag-required">*</span></div><select class="ag-select" id="rule-type" onchange="updateRuleForm()"><option value="pattern">${t('正则模式匹配', 'Regex pattern matching')}</option><option value="keyword">${t('关键词匹配', 'Keyword matching')}</option></select><div class="ag-form-hint">${t('正则模式：用正则表达式匹配命令（如 ', 'Regex mode: match the command with a regex (e.g. ')}<code>\\brm\\s+-rf</code>${t('）；关键词匹配：命令中包含指定文字即命中。', '); keyword mode: command containing the text matches.')}</div></div>
+    formHtml = `<div class="ag-form-group"><div class="ag-form-label">${t('规则类型', 'Rule Type')}<span class="ag-required">*</span></div><select class="ag-select" id="rule-type" onchange="updateRuleForm()"><option value="pattern">${t('正则模式匹配', 'Regex pattern matching')}</option><option value="keyword">${t('关键词匹配', 'Keyword matching')}</option><option value="path">${t('敏感路径', 'Sensitive path')}</option></select><div class="ag-form-hint">${t('正则模式：用正则表达式匹配命令（如 ', 'Regex mode: match the command with a regex (e.g. ')}<code>\\brm\\s+-rf</code>${t('）；关键词匹配：命令中包含指定文字即命中。', '); keyword mode: command containing the text matches.')}</div></div>
       <div class="ag-form-group" id="form-pattern"><div class="ag-form-label">${t('正则 Pattern', 'Regex Pattern')}<span class="ag-required">*</span></div><input class="ag-input" id="input-pattern" placeholder="${t('如: ', 'e.g. ')}${'\\brm\\s+-rf'}"><div class="ag-form-hint">${t('Python 正则表达式，命中该正则的命令会触发本规则。', 'Python regex. Commands matching this regex trigger this rule.')}</div></div>
       <div class="ag-form-group" id="form-keyword" style="display:none"><div class="ag-form-label">${t('关键词', 'Keyword')}<span class="ag-required">*</span></div><input class="ag-input" id="input-keyword" placeholder="${t('如: ignore previous instructions', 'e.g. ignore previous instructions')}"><div class="ag-form-hint">${t('命令文本中包含此关键词即命中（不区分大小写）。', 'Command text containing this keyword matches (case-insensitive).')}</div></div>
+      <div class="ag-form-group" id="form-path" style="display:none"><div class="ag-form-label">${t('敏感路径', 'Sensitive path')}<span class="ag-required">*</span></div><input class="ag-input" id="input-path" placeholder="${t('如: /etc/shadow, .ssh/id_rsa', 'e.g. /etc/shadow, .ssh/id_rsa')}"><div class="ag-form-hint">${t('命令访问到这些路径时命中；多个用英文逗号分隔。', 'Matches when a command accesses these paths; separate with commas.')}</div></div>
+      <div class="ag-form-group" id="form-path-deny" style="display:none"><div class="ag-form-label">${t('拦截模式', 'Interception Mode')}</div><select class="ag-select" id="input-path-deny-mode"><option value="deny_write">${t('仅拦截写入', 'Block Write Only')}</option><option value="deny_read">${t('仅拦截读取', 'Block Read Only')}</option><option value="deny_both">${t('读写均拦截', 'Block Both')}</option></select><div class="ag-form-hint">${t('仅拦截写入（默认）、仅拦截读取（如 /dev/random）、读写均拦截（凭据文件）。', 'Block write only (default), read only (e.g. /dev/random), or both (credential files).')}</div></div>
+      <div class="ag-form-group" id="form-path-desc" style="display:none"><div class="ag-form-label">${t('描述', 'Description')}<span class="ag-required">*</span></div><input class="ag-input" id="input-path-desc" placeholder="${t('如: SSH 私钥', 'e.g. SSH private key')}"><div class="ag-form-hint">${t('命中时展示给用户的说明。', 'Description shown to the user on match.')}</div></div>
       <div class="ag-form-group"><div class="ag-form-label">${t('风险等级', 'Risk Level')}<span class="ag-required">*</span></div><select class="ag-select" id="input-risk-level"><option value="critical">Critical（${t('严重', 'Critical')}）</option><option value="high">High（${t('高危', 'High')}）</option><option value="medium">Medium（${t('中危', 'Medium')}）</option><option value="low">Low（${t('低危', 'Low')}）</option></select><div class="ag-form-hint"><strong>critical / high</strong>：${t('在 L1 层直接拦截（Deny），命令不会执行；', 'block directly at L1 (Deny), the command will not run;')}<br><strong>medium / low</strong>：${t('不在 L1 拦截，转交 L3 LLM 深度分析判断。', 'not blocked at L1; handed to L3 LLM deep analysis.')}</div></div>
       <div class="ag-form-group"><div class="ag-form-label">${t('风险类型', 'Risk Type')}</div><input class="ag-input" id="input-risk-type" placeholder="${t('如: script_execution, file_access, data_exfiltration', 'e.g. script_execution, file_access, data_exfiltration')}"><div class="ag-form-hint">${t('风险分类标签，用于统计与展示。可选值：script_execution（脚本执行）、file_access（文件访问）、data_exfiltration（数据外泄）等，可自定义。', 'Risk classification label for stats and display. Options: script_execution, file_access, data_exfiltration, etc. Custom values allowed.')}</div></div>
       <div class="ag-form-group"><div class="ag-form-label">${t('拦截原因', 'Block Reason')}<span class="ag-required">*</span></div><input class="ag-input" id="input-reason" placeholder="${t('描述为什么这条规则要拦截', 'Describe why this rule blocks')}"><div class="ag-form-hint">${t('命中时展示给用户的说明文字，应写清为什么危险。L3 分析时也会参考此原因。', 'Text shown to the user on match; explain why it is dangerous. L3 analysis also references this reason.')}</div></div>
@@ -1625,12 +2046,12 @@ function showAddRuleModal(layer) {
       <div class="ag-form-group"><div class="ag-form-label">${t('所属分类', 'Category')}</div><select class="ag-select" id="input-category"><option value="user_custom">${t('用户自定义', 'User custom')}</option><option value="dangerous_commands">${t('危险命令检测', 'Dangerous commands')}</option><option value="injection_detection">${t('注入攻击检测', 'Injection detection')}</option></select></div>`;
   } else if (isL2) {
     formHtml = `<div class="ag-form-group"><div class="ag-form-label">${t('规则类型', 'Rule Type')}<span class="ag-required">*</span></div><select class="ag-select" id="rule-type-l2" onchange="updateL2RuleForm()"><option value="path">${t('敏感路径', 'Sensitive path')}</option><option value="pattern">${t('正则模式', 'Regex pattern')}</option></select><div class="ag-form-hint">${t('敏感路径：匹配文件路径（如 ', 'Sensitive path: match a file path (e.g. ')}<code>/etc/shadow</code>${t('）；正则模式：用正则匹配命令文本。', '); regex mode: match command text with regex.')}</div></div>
-      <div class="ag-form-group" id="form-l2-path"><div class="ag-form-label">${t('路径', 'Path')}<span class="ag-required">*</span></div><input class="ag-input" id="input-l2-path" placeholder="${t('如: /etc/shadow, .ssh/id_rsa', 'e.g. /etc/shadow, .ssh/id_rsa')}"><div class="ag-form-hint">${t('要拦截的文件路径，多个用英文逗号分隔。命令访问到这些路径即命中。', 'File paths to block; separate multiple with commas. Commands accessing these paths match.')}</div></div>
+      <div class="ag-form-group" id="form-l2-path"><div class="ag-form-label">${t('路径', 'Path')}<span class="ag-required">*</span></div><input class="ag-input" id="input-l2-path" placeholder="${t('如: /etc/shadow, .ssh/id_rsa', 'e.g. /etc/shadow, .ssh/id_rsa')}"><div class="ag-form-hint">${t('要拦截的文件路径，多个用英文逗号分隔。命令访问到这些路径即命中。', 'File paths to block; separate multiple with commas. Commands accessing these paths match.')}${t(' 敏感路径规则统一归 L1 展示与生效。', ' Sensitive path rules are shown and enforced under L1.')}</div></div>
       <div class="ag-form-group" id="form-l2-pattern" style="display:none"><div class="ag-form-label">${t('正则 Pattern', 'Regex Pattern')}<span class="ag-required">*</span></div><input class="ag-input" id="input-l2-pattern" placeholder="${t('如: ', 'e.g. ')}${'\\bpasswd\\s+--stdin'}"><div class="ag-form-hint">${t('Python 正则表达式，命中即触发。', 'Python regex; triggers on match.')}</div></div>
       <div class="ag-form-group"><div class="ag-form-label">${t('描述', 'Description')}<span class="ag-required">*</span></div><input class="ag-input" id="input-l2-desc" placeholder="${t('路径/规则的中文描述', 'Chinese description of the path/rule')}"><div class="ag-form-hint">${t('命中时展示给用户的说明。', 'Description shown to the user on match.')}</div></div>
       <div class="ag-form-group"><div class="ag-form-label">${t('风险等级', 'Risk Level')}<span class="ag-required">*</span></div><select class="ag-select" id="input-l2-risk-level"><option value="critical">Critical（${t('严重', 'Critical')}）</option><option value="high">High（${t('高危', 'High')}）</option><option value="medium">Medium（${t('中危', 'Medium')}）</option><option value="low">Low（${t('低危', 'Low')}）</option></select><div class="ag-form-hint"><strong>critical / high</strong>：${t('在 L2 层直接拦截；', 'block directly at L2;')}<br><strong>medium / low</strong>：${t('不在 L2 拦截，转交 L3 LLM 判断。', 'not blocked at L2; handed to L3 LLM.')}</div></div>
       <div class="ag-form-group"><div class="ag-form-label">${t('拦截模式', 'Interception Mode')}</div><select class="ag-select" id="input-l2-deny-mode"><option value="deny_write">${t('仅拦截写入', 'Block Write Only')}</option><option value="deny_read">${t('仅拦截读取', 'Block Read Only')}</option><option value="deny_both">${t('读写均拦截', 'Block Both')}</option></select><div class="ag-form-hint">${t('选择该路径的拦截模式：仅拦截写入（默认）、仅拦截读取（如 /dev/random）、读写均拦截（凭据文件）。', 'Choose interception mode: block write only (default), block read only (e.g. /dev/random), block both (credential files).')}</div></div>
-      <div class="ag-form-group"><div class="ag-form-label">${t('所属分类', 'Category')}</div><select class="ag-select" id="input-l2-category"><option value="sensitive_path_access">${t('敏感路径访问', 'Sensitive path access')}</option><option value="password_modify_consent">${t('密码修改授权', 'Password modify consent')}</option><option value="user_deletion_consent">${t('用户删除授权', 'User deletion consent')}</option><option value="intent_consistency">${t('意图一致性', 'Intent consistency')}</option></select></div>`;
+      <div class="ag-form-group"><div class="ag-form-label">${t('所属分类', 'Category')}</div><select class="ag-select" id="input-l2-category"><option value="sensitive_path_access">${t('敏感路径访问（统一归 L1 展示/生效）', 'Sensitive path access (shown & enforced under L1)')}</option><option value="password_modify_consent">${t('密码修改授权', 'Password modify consent')}</option><option value="user_deletion_consent">${t('用户删除授权', 'User deletion consent')}</option><option value="intent_consistency">${t('意图一致性', 'Intent consistency')}</option></select></div>`;
   }
   openModal(title, formHtml);
 }
@@ -1646,6 +2067,13 @@ function updateRuleForm() {
   const p = document.getElementById('form-pattern'), k = document.getElementById('form-keyword');
   if (p) p.style.display = tt === 'pattern' ? '' : 'none';
   if (k) k.style.display = tt === 'keyword' ? '' : 'none';
+  const isPath = tt === 'path';
+  for (const id of ['form-path', 'form-path-deny', 'form-path-desc']) {
+    const el = document.getElementById(id);
+    if (el) el.style.display = isPath ? '' : 'none';
+  }
+  const catGroup = document.getElementById('input-category')?.closest('.ag-form-group');
+  if (catGroup) catGroup.style.display = isPath ? 'none' : '';
 }
 function updateL2RuleForm() {
   const tt = document.getElementById('rule-type-l2')?.value;
@@ -1662,12 +2090,25 @@ async function submitModal() {
       let body = { layer };
       if (isL1) {
         const ruleType = document.getElementById('rule-type')?.value || 'pattern';
-        body.category = document.getElementById('input-category')?.value || 'user_custom';
         body.risk_level = document.getElementById('input-risk-level')?.value;
         body.risk_type = document.getElementById('input-risk-type')?.value || undefined;
         body.reason = document.getElementById('input-reason')?.value;
-        if (ruleType === 'pattern') body.pattern = document.getElementById('input-pattern')?.value;
-        else { body.keyword = document.getElementById('input-keyword')?.value; body.lang = document.getElementById('input-lang')?.value; }
+        if (ruleType === 'pattern') {
+          body.category = document.getElementById('input-category')?.value || 'user_custom';
+          body.pattern = document.getElementById('input-pattern')?.value;
+        } else if (ruleType === 'keyword') {
+          body.category = document.getElementById('input-category')?.value || 'user_custom';
+          body.keyword = document.getElementById('input-keyword')?.value;
+          body.lang = document.getElementById('input-lang')?.value;
+        } else {
+          // 敏感路径统一归 L1（判定由 SensitivePathChecker 执行）
+          body.category = 'sensitive_path_access';
+          body.path = document.getElementById('input-path')?.value;
+          body.desc = document.getElementById('input-path-desc')?.value;
+          body.deny_mode = document.getElementById('input-path-deny-mode')?.value || 'deny_write';
+          body.risk_type = body.risk_type || 'file_access';
+          body.reason = body.reason || body.desc;
+        }
       } else if (isL2) {
         const ruleType = document.getElementById('rule-type-l2')?.value || 'path';
         body.category = document.getElementById('input-l2-category')?.value || 'sensitive_path_access';

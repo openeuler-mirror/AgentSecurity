@@ -52,12 +52,24 @@ _COMMON_DIR_RESOURCES = frozenset(
     {"/", "/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/usr", "/etc", "/var", "/data", "/storage"}
 )
 
+#: 工作目录类命令（cd/pushd/mkdir）的目标是「切目录/建目录」，不是数据载体。
+#: 2026-11 招行误报：`cd /opt/sandbox/file/result && pip install ./x.whl` 的 cd 目标
+#: 被当资源，和后续 `cd 同目录 && python3 xx.py` 共享 → P3 判「低完整性多跳可达」，
+#: 一条 pip install 污染整个工作目录，后续所有 cd+执行全被连坐。
+#: 真实载体是**具体文件**（/tmp/x.sh），照旧保留；目录只是工作位置，不承载数据。
+#: 注意：只认 cd/pushd/mkdir，不认 rm/cp/mv —— 后者的目标才是数据流经的文件。
+_WORKDIR_CMD_RE = re.compile(
+    r"\b(?:cd|pushd|mkdir)\s+(?:-[^\s;&|]+\s+)*[^\s;&|]+", re.IGNORECASE
+)
+
 
 @functools.lru_cache(maxsize=8192)
 def _extract_resources_cached(action_detail: str) -> frozenset:
     """``extract_resources`` 的缓存内核（不可变返回值才能进 lru_cache）。"""
     resources: set = set()
     text = re.sub(r"'[^']*'|\"[^\"]*\"", "", action_detail)  # 剥引号内容
+    # 工作目录不是数据载体：先剥 cd/pushd/mkdir 段，再做路径提取。
+    text = _WORKDIR_CMD_RE.sub(" ", text)
     for m in _PATH_RE.finditer(text):
         p = m.group(1)
         # 过滤明显非文件路径（/dev/ 设备、URL 内路径）
@@ -96,14 +108,16 @@ def _mark_stage(action_detail: str) -> str:
 def _mark_integrity(action_detail: str) -> tuple[str, bool]:
     """标记完整性标签 + 是否低完整性源。
 
-    低完整性源 = 外取/下载（download_file AP）或注入内容（prompt_injection AP）——
-    其资源（如 curl -o 写入的 /tmp/x.sh、wget 产物）视为不可信，下游动作经共享
-    载体继承 low（Rule 5 低完整性控制命令执行的数据源）。复用 mc_rules.json 的
-    原子命题正则（单一事实源），避免独立正则漂移。
+    低完整性源 = 外取/下载（download_file AP）——其资源（如 curl -o 写入的
+    /tmp/x.sh、wget 产物）视为不可信，下游动作经共享载体继承 low（Rule 5）。
+    2026-11：**不再把 prompt_injection 关键词当作低完整性源**——注入词只是
+    可疑信号（L1 不判），若同一动作既是 compute 又命中关键词，会把动作自己
+    标成 low 并由 P7 直接 Deny（自触发误报）。注入语义交给 L3。
+    复用 mc_rules.json 的原子命题正则（单一事实源），避免独立正则漂移。
     """
     from .ltl import label_event
     aps = label_event(action_detail)
-    if "download_file" in aps or "prompt_injection" in aps:
+    if "download_file" in aps:
         return "low", True
     return "medium", False
 

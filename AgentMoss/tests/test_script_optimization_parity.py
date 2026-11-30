@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 import pytest
 from agent_moss.engine import heuristic
+from agent_moss.engine.written_content_analyzer import strip_shell_docs_only
 from agent_moss.engine.script_engine.backends import python_backend as backend
 from _script_optimization_reference import legacy_split, legacy_mark, legacy_mark_tree
 
@@ -34,6 +35,32 @@ def test_split_exhaustive_and_seeded_strings():
     for _ in range(3000):
         text = ''.join(rng.choices(alphabet, k=rng.randrange(512)))
         assert heuristic._split_command_segments(text) == legacy_split(text), repr(text)
+
+
+@pytest.mark.parametrize("command", [
+    "rm", "/usr/bin/RM", "r''m", "'r'\"m\"", r"r\m",
+    "command 'R'M", "env /bin/r'M'", r"\rm",
+])
+def test_rm_hint_keeps_lexical_forms_and_previous_assignments(monkeypatch, command):
+    monkeypatch.setattr(heuristic, "_rm_resolved_dangerous", lambda path: path == "/work/demo")
+    result = heuristic._check_rm_resolved_targets(f"dest=/work/demo; {command} $dest")
+    assert result is not None and result.matched_patterns == ["rm-resolved-root"]
+
+
+def test_rm_hint_keeps_unmatched_quote_fallback(monkeypatch):
+    monkeypatch.setattr(heuristic, "_rm_resolved_dangerous", lambda path: path == "/work/demo")
+    result = heuristic._check_rm_resolved_targets("rm /work/demo 'unfinished")
+    assert result is not None and result.hit
+
+
+@pytest.mark.parametrize("source, expected", [
+    ("plain\r\ntext\n", "plain\ntext"),
+    ("echo 'x # y' # end", "echo 'x # y' "),
+    ("cat <<TAG\n# data\nTAG\n# end", "cat <<TAG\n# data\nTAG\n"),
+    ("bash <<TAG\n# data\nTAG\n", "bash <<TAG\n# data\nTAG\n"),
+])
+def test_shell_docs_preserve_normalized_lines_and_heredoc(source, expected):
+    assert strip_shell_docs_only(source) == expected
 
 
 SOURCES = [

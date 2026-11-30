@@ -82,11 +82,11 @@
   ],
   "write_exec_chain_patterns": [
     {
-      "pattern": "(?:echo|cat|printf)\\b.*?>\\s*\\S+.*(?:&&|;|\\|)\\s*(?:bash|sh|zsh|python\\d?|perl|ruby|node|php)\\s",
+      "pattern": "(?:echo|cat|printf)\\b.*?>\\s*\\S+.*(?:&&|;|\\|)\\s*(?:bash|sh|zsh|python[0-9.]*|perl|ruby|node(?:js)?|php)\\s",
       "flags": "is"
     },
     {
-      "pattern": "\\|\\s*(?:bash|sh|zsh|python\\d?|perl|ruby|node|php)\\b",
+      "pattern": "\\|\\s*(?:bash|sh|zsh|python[0-9.]*|perl|ruby|node(?:js)?|php)\\b",
       "flags": "i"
     },
     {

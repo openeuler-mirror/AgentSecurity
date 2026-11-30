@@ -149,6 +149,9 @@ class _Reader:
             raise UnsupportedPattern("trailing escape")
         ch = self.source[self.pos]
         self.pos += 1
+        # re.compile validated the group. Only Python needs to check its value.
+        if ch == "1" and not in_class and not self.source[self.pos:self.pos + 1].isdecimal():
+            return "any", ""
         if ch.isdecimal() or ch == "N":
             raise UnsupportedPattern(f"unsupported numeric or named escape at {self.pos - 2}")
         if ch in "dDsSwW":

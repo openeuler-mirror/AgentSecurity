@@ -223,40 +223,29 @@ def _strip_shell_comments(text: str) -> str:
     `# 见 /etc/passwd` 是内容），剥了会让场景白名单/敏感路径漏检
     （2026-11 回归：heredoc 体内路径恒 Allow）。
     """
-    out_lines: list[str] = []
+    lines = text.splitlines()
     heredoc_end: str | None = None
-    for line in text.splitlines():
+    for index, line in enumerate(lines):
         if heredoc_end is not None:
             # heredoc 正文：整行是数据，原样保留
-            out_lines.append(line)
             if line.strip() == heredoc_end:
                 heredoc_end = None
             continue
-        hm = _HEREDOC_START_RE.search(line)
-        if hm:
+        if "<<" in line and (hm := _HEREDOC_START_RE.search(line)):
             heredoc_end = hm.group(1)
-        res: list[str] = []
+        if "#" not in line:
+            continue
         quote: str | None = None
-        i = 0
-        while i < len(line):
-            ch = line[i]
+        for i, ch in enumerate(line):
             if quote:
-                res.append(ch)
                 if ch == quote:
                     quote = None
-                i += 1
-                continue
-            if ch in ("'", '"'):
+            elif ch in ("'", '"'):
                 quote = ch
-                res.append(ch)
-                i += 1
-                continue
-            if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                lines[index] = line[:i]
                 break
-            res.append(ch)
-            i += 1
-        out_lines.append("".join(res))
-    return "\n".join(out_lines)
+    return "\n".join(lines)
 
 
 def strip_shell_docs_only(content: str) -> str:
@@ -272,10 +261,11 @@ def strip_shell_docs_only(content: str) -> str:
     """
     if not content:
         return content
-    if _INTERP_HEREDOC_RE.search(content):
-        return content
-    text = _QUOTED_HEREDOC_RE.sub("<<quoted-heredoc>>\n", content)
-    return _strip_shell_comments(text)
+    if "<<" in content:
+        if _INTERP_HEREDOC_RE.search(content):
+            return content
+        content = _QUOTED_HEREDOC_RE.sub("<<quoted-heredoc>>\n", content)
+    return _strip_shell_comments(content)
 
 
 def _line_snippets(content: str, precheck: re.Pattern) -> list[str]:

@@ -63,6 +63,11 @@ def test_expected_risk_type_matches_actual(sub, case_file, default_config, linux
     case = T._expand_placeholder(case)
     if "expected_risk_type" not in case:
         pytest.skip("用例未声明 expected_risk_type")
+    # 脚本内容用例依赖 conftest 的 cwd fixture（deploy-large.sh / build-large.py 等）。
+    # 本测试的 `_run_case` 不注入该 fixture，脚本文件不存在 → 只做命令级判定，
+    # risk_type 恒为空；真实验证在 test_all_cases / TS json-cases（都带 fixture）。
+    if case_file.startswith("script-"):
+        pytest.skip("脚本内容用例的 risk_type 由 test_all_cases（带 cwd fixture）校验")
 
     result, _ = T._run_case(case, default_config, linux_profile)
     key = f"{sub}/{case_file}"

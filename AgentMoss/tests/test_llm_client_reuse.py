@@ -71,8 +71,12 @@ def test_sequential_calls_do_not_reuse_async_client_across_event_loops(monkeypat
     reset_client_cache_for_tests()
     try:
         # 连续三次，确保不是“第一次成功、第二次失败、第三次又成功”的假象。
+        # 超时给宽：本用例断言的是「客户端跨事件循环复用」——真出问题时是
+        # 0 秒内抛 APIConnectionError / Event loop is closed，不靠超时暴露；
+        # 而首次调用要初始化 AsyncOpenAI/httpx，慢机器实测可达 4~5 秒，
+        # timeout=2.0 会把环境慢误判成失败（2026-11 WSL 实测）。
         for i in range(3):
-            result = call_llm(f"local test {i}", timeout=2.0, config=config)
+            result = call_llm(f"local test {i}", timeout=30.0, config=config)
             assert result.content == "ok"
         assert _ChatHandler.requests == 3
     finally:

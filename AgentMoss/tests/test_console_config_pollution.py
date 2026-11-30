@@ -157,3 +157,55 @@ def test_config_response_still_carries_view_fields(console_client):
     assert isinstance(body["L2_2"].get("ltl_rules"), list), "响应里的 L2_2 应是 list 视图"
     assert "builtin_only" in body and "rules_mode" in body
     assert body["rules_mode"] == "hot"
+
+
+def test_config_exposes_current_platform_for_view_filter(console_client):
+    """前端按当前平台过滤规则：/api/config 必须下发 platform，且规则自带 os。
+
+    背景（2026-11）：runtime 种子按设计保留全平台规则，前端此前全量展示，
+    用户会把"本机永远不生效的其他平台规则"当成可配置项去开关（无效操作）。
+    """
+    client, _ = console_client
+    body = client.get("/console/api/config").json()
+    platform = body.get("platform")
+    assert platform, "缺少 platform：前端无法区分当前平台"
+    assert platform["os_type"] in ("linux", "windows", "macos", "harmony")
+    assert "linux" in platform["accepted_os"]
+    # 每条内置规则都要带 os，前端才能过滤；种子仍包含其他平台（多平台配置需要）
+    l1_rules = [
+        r for cat in body["L1_rules"].values() for r in cat.get("rules", [])
+    ]
+    assert l1_rules and all(r.get("os") for r in l1_rules)
+    assert any(str(r["os"]).lower() == "windows" for r in l1_rules), (
+        "种子应保留其他平台规则（由视图过滤，而不是从配置里删除）"
+    )
+    # 页面确实带平台过滤 UI（默认只显示当前平台，可切换其他平台）
+    page = client.get("/console/").text
+    assert "显示其他平台规则" in page
+    # 内置检测器现在是普通可配置规则分类（用户可单独启停），不再写死只读卡片
+    assert "内置检测器" in page
+    assert "builtin_detectors" in page
+    # 风险等级必须在页面上讲清楚（用户反馈：不知道 critical 和 medium 的区别）
+    assert "风险等级与拦截方式" in page
+    assert "交 L3 判断" in page
+    # 两级视图：来源（内置/自定义）+ 分组（按分类/按命令）
+    assert "setRuleOwner(" in page and "setRuleGroupMode(" in page
+    assert "按命令" in page and "按分类" in page
+
+
+def test_injection_tier_toggle_endpoint(console_client):
+    """强/弱特征分组总开关：PUT 后落库，非法 tier 400。"""
+    client, runtime = console_client
+    r = client.put("/console/api/rules/tier_enabled",
+                   json={"tier": "weak", "enabled": False})
+    assert r.status_code == 200
+    cfg = r.json()
+    assert cfg["L1_rules"]["injection_detection"]["tier_enabled"]["weak"] is False
+    on_disk = json.loads(runtime.read_text(encoding="utf-8"))
+    assert on_disk["L1_rules"]["injection_detection"]["tier_enabled"]["weak"] is False
+
+    bad = client.put("/console/api/rules/tier_enabled",
+                     json={"tier": "nope", "enabled": True})
+    assert bad.status_code == 400
+    page = client.get("/console/").text
+    assert "toggleInjectionTier" in page

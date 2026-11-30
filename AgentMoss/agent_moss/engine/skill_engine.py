@@ -33,6 +33,10 @@ DEFAULT_SKILLS_DIR = default_skills_dir()
 #: 为什么需要：SkillEngine 是每次 analyze 新建的，若每次都重新 glob/read 包内 .md，
 #: 同用户改 venv 里的 skill 文件仍会热生效；冻结后本次运行只认首次读到的内容。
 _FROZEN_SKILLS_CACHE: dict[str, dict[str, str]] = {}
+#: 热加载模式下的 skills 缓存：(目录 → (文件指纹, {skill: 内容}))。
+#: 每请求重建 SkillEngine 时会重复 glob + read_text 全部 skill（实测 ~1ms/请求）；
+#: 文件 mtime/size 未变时直接复用，改了文件下一次请求自动重建。
+_HOT_SKILLS_CACHE: dict[str, tuple[tuple, dict[str, str]]] = {}
 
 # ==================== Skill 分类映射 ====================
 # action_type / action_detail 中的关键词 → 匹配的 skill 文件名
@@ -123,9 +127,25 @@ class SkillEngine:
             return
         if not self._skills_dir.exists():
             return
-        for md_file in sorted(self._skills_dir.glob("*.md")):
-            skill_name = md_file.stem
-            self._skills_cache[skill_name] = md_file.read_text(encoding="utf-8")
+        files = sorted(self._skills_dir.glob("*.md"))
+        sig_parts = []
+        for f in files:
+            try:
+                st = f.stat()
+                sig_parts.append((f.name, st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig_parts.append((f.name, -1, -1))
+        sig = tuple(sig_parts)
+        key = str(self._skills_dir)
+        cached = _HOT_SKILLS_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            self._skills_cache = dict(cached[1])
+            return
+        content: dict[str, str] = {}
+        for md_file in files:
+            content[md_file.stem] = md_file.read_text(encoding="utf-8")
+        _HOT_SKILLS_CACHE[key] = (sig, content)
+        self._skills_cache = dict(content)
 
     def match_skills(
         self,
