@@ -65,7 +65,7 @@ def runtime_custom_skill_keywords() -> dict[str, list[str]]:
     为什么需要：Console「新增 Skill」把 .md 写到 ``<data_root>/agent_moss_skills/``、
     关键词记进 runtime 的 ``L3_skills.<分类>.skills``，但 ``SKILL_KEYWORD_MAP`` 是
     **模块级常量**（只读包内 l3_rules.json）——于是自定义 skill 既进不了关键词表、
-    .md 也不在加载目录，**写完永远不参与判定且无任何提示**（2026-09 招行客户
+    .md 也不在加载目录，**写完永远不参与判定且无任何提示**（2026-09 客户
     "当前的规则我没办法追加"的另一半）。此处按调用实时合并，控制台新增即生效。
     """
     try:

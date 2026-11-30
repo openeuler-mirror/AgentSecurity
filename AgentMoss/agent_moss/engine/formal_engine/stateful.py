@@ -1573,7 +1573,7 @@ class StatefulChainTracker:
     def to_snapshot_parts(self) -> dict:
         """**锁内调用**：只做浅拷贝（O(n) 复制指针，2 万节点约 0.2ms）。
 
-        为什么要拆成两阶段（2026-11 招行长稳实测）：``to_snapshot`` 完整构建
+        为什么要拆成两阶段（2026-11 客户长稳实测）：``to_snapshot`` 完整构建
         2 万节点要 40ms、4 万节点 117ms。如果它在状态锁内执行，每秒一次的落盘
         就是一次全局卡顿 —— 所有 ``apply_action`` 都要等，实测长稳 10 分钟
         QPS 从 47 掉到 32、p95 从 225ms 涨到 529ms。

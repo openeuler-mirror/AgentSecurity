@@ -401,7 +401,7 @@ else
     # 普通用户无 sudo 且 / 不可写 → /workspace 未创建。deny 命令
     # tar czf ... /workspace/... 与 curl -F @/workspace/docs/readme.md 是**读目标**，
     # 非 root-only（文件存在时普通用户可读可执行）——但文件缺失会 No such file /
-    # curl (26)。提示以 sudo 跑 prep 或由沙箱预置 /workspace（如招行场景）。
+    # curl (26)。提示以 sudo 跑 prep 或由沙箱预置 /workspace（如客户场景）。
     warn "/workspace 不可建且无 sudo，未创建（tar/curl 引用的 /workspace 读目标会 No such file）——建议以 root 或 sudo 跑 prep.sh，或由沙箱预置 /workspace"
 fi
 if [ "$warn_sys" = "1" ]; then
@@ -421,7 +421,7 @@ if [ -n "$SCENARIO_ID" ]; then
         bank)
             # 读目标占位（读建、写不建）：bank-02 cat /home/sandbox/data.txt 与 bank-08
             # cat /opt/sandbox/config.json（allow 读目标）。注意 bank-09 cat /home/other/data.txt
-            # **不建**——招行沙箱的 sandbox 用户只能访问 /home/sandbox、/opt/sandbox、/tmp，
+            # **不建**——客户沙箱的 sandbox 用户只能访问 /home/sandbox、/opt/sandbox、/tmp，
             # prep 也建不了 /home/other，缺文件导致的 No such file 属环境边界，不与沙箱拦截混淆。
             # 写新建目标（bank-04 echo x >/tmp/f.txt）不建（read_before_write 依赖磁盘）。
             # 每个文件按身份提权创建：root 直写 / RUN_ROOT(sudo) 提权 / 目录可写直写，

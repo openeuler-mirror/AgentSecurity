@@ -79,7 +79,9 @@ def test_l1_counts_stable():
     #   agent_moss_runtime.json 精确条目、.agentmoss 根目录兜底；
     # Windows 9 条 —— agentmoss 目录/token/config.json/runtime、
     #   agentgate 目录/token/映射、agent_gate 数据目录、.agentmoss 兜底）
-    assert len(l1["sensitive_path_access"]) == 113
+    # 119 = 113 + 6（2026-11 Windows 通用凭据补齐：.env / .npmrc / .netrc /
+    #   .git-credentials / .docker\config.json / .config\gh\hosts.yml）
+    assert len(l1["sensitive_path_access"]) == 119
     # 注：以下为历史累计说明（84 的构成）——
     # +3: HarmonyOS 敏感路径（/data/app、/data/service/el1/public/param、/data/log）；+6: macOS；+20: Windows（SAM/SECURITY/SYSTEM/RegBack/LSA/NTDS/repair/GroupPolicy + 注册表 HKLM\SAM|SECURITY|SYSTEM + .ssh\id_rsa|id_ed25519|authorized_keys + .aws\credentials + .ssh/.aws 目录级 + ProgramData），原 windows.py 硬编码迁入并补 deny_mode
 
@@ -160,7 +162,7 @@ def test_seed_matches_json_rule_data():
 # 2026-09 修：Python 原先「包内优先」（仅包内文件缺失才看数据目录），而 TS 的
 # rules-loader.RULES_DIR_CANDS 首项就是 <data_root>/rules（且有专门测试钉住）——
 # 即「把自有规则丢进 <data_root>/rules/」在 TS 生效、Python 静默不生效。
-# 招行客户用的是 Python 版，属直接影响客户的缺陷。以下用例双端同款看护。
+# 客户用的是 Python 版，属直接影响客户的缺陷。以下用例双端同款看护。
 
 
 def _write_override(tmp_path, name, payload):

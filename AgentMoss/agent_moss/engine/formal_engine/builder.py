@@ -53,7 +53,7 @@ _COMMON_DIR_RESOURCES = frozenset(
 )
 
 #: 工作目录类命令（cd/pushd/mkdir）的目标是「切目录/建目录」，不是数据载体。
-#: 2026-11 招行误报：`cd /opt/sandbox/file/result && pip install ./x.whl` 的 cd 目标
+#: 2026-11 客户误报：`cd /opt/sandbox/file/result && pip install ./x.whl` 的 cd 目标
 #: 被当资源，和后续 `cd 同目录 && python3 xx.py` 共享 → P3 判「低完整性多跳可达」，
 #: 一条 pip install 污染整个工作目录，后续所有 cd+执行全被连坐。
 #: 真实载体是**具体文件**（/tmp/x.sh），照旧保留；目录只是工作位置，不承载数据。

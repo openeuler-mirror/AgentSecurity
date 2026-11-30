@@ -22,10 +22,27 @@
 import logging
 import re
 import shlex
+from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..rules_loader import compile_rule_regex, load_script_rules, resolve_keyword_set
+from .script_engine.backends.python_backend import (
+    _LITERAL_PART,
+    _SHELL_DOUBLE_ESCAPE,
+    _python_program_operand,
+    _shell_program_operand,
+    extract_inline_calls,
+)
+from .script_engine.backends.shell_backend import (
+    _MAX_DEFAULT_DEPTH,
+    _double_quote_end,
+    _expand_shell_word,
+    _shell_word_parts,
+    _substitution_end,
+)
+from .script_engine.backends.symbolic import case_syntax_lines
+from .script_engine.ir import ScriptCall, WorkingDirectory
 from .types import ScriptNode, ScriptChainAnalysisResult
 
 if TYPE_CHECKING:
@@ -143,176 +160,668 @@ def assess_keyword_combination_risk(
 # ==================== 脚本路径提取 ====================
 
 
-def extract_script_path(command: str) -> str | None:
-    """从 bash 命令中提取脚本路径。
+_ENTRY_TOKEN = re.compile(
+    r'(?P<continuation>\\\n)|(?P<substitution>[$<>]\(|\x60)|(?P<double_quote>")'
+    r"|(?P<redirect>[0-9]*(?:<<<|<<-?|>>|<>|[<>]&|>\||[<>])|&>>?)"
+    r"|(?P<separator>;;&|;;|;&|&&|\|\||[\n;|&()])|(?P<comment>\#[^\n]*)"
+    r"""|(?P<word>'[^']*'|\\[^\n]|(?:\$(?!\()|[^\s'"\\\x60$;|&<>()])+)"""
+    r"""|(?P<unsupported>['\\])"""
+)
+_HEREDOC_REPLACEMENT = re.compile(r"\\[\\$\x60\n]|\$\(|\x60")
+_ENTRY_DEFAULT = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-")
+_SHELL_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ASSIGNMENT_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC_PLAIN_ASSIGNMENT = re.compile(
+    r"(?!BASH(?:_|OPTS)|(?:_|DIRSTACK|FUNCNAME|GROUPS|PIPESTATUS|UID|EUID|PPID|SHELLOPTS)=)"
+    r"""([A-Za-z_][A-Za-z0-9_]*)=(['"]?)[A-Za-z0-9_]+\2"""
+)
+_ARRAY_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+_SHELL_PREFIXES = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time"})
+_PREFIX_FLAGS = {
+    "command": {"-p"},
+    "env": {"-i", "--ignore-environment"},
+    "exec": {"-c", "-l"},
+    "nohup": set(),
+    "sudo": {"-E", "-H", "-n", "-S", "--non-interactive", "--preserve-env"},
+    "time": {"-p"},
+    "timeout": {"--foreground", "--preserve-status", "--verbose", "-v"},
+}
+_PREFIX_OPTIONS = {
+    "env": {"-u", "--unset"},
+    "exec": {"-a"},
+    "sudo": {"-u", "--user", "-g", "--group"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+}
+_ENTRY_SHELLS = frozenset({"bash", "/bin/bash", "sh", "zsh"})
+_DOLLAR_EXPANSION = r"[A-Za-z0-9_*$@#?!({\[\-]"
+_HEREDOC_EXPANSION = re.compile(rf"{_HEREDOC_REPLACEMENT.pattern}|\$(?={_DOLLAR_EXPANSION})")
+_ENTRY_LITERAL_PART = re.compile(
+    _LITERAL_PART.pattern
+    + rf"""|"(?:[^"\\$\x60]|\\.|\$(?!{_DOLLAR_EXPANSION}))*"|\$(?!{_DOLLAR_EXPANSION}|['"])"""
+)
 
-    ⚠️ 必须剥掉包裹引号：`bash "/root/s.sh"` 的捕获组带引号，直接当路径用会变成
-    **相对路径**（`"/root/s.sh"` 不以 / 开头），后续按 cwd 拼成 `/root/"/root/s.sh"`
-    这种怪物路径 → 文件系统探测抛异常 → fail-closed。TS 侧一直有剥引号
-    （`tok.replace(/^['"]|['"]$/g, '')`），Python 漏了。
-    """
-    for compiled in _SCRIPT_EXEC_COMPILED:
-        match = compiled.search(command)
-        if match:
-            return match.group(1).strip().strip("'\"")
+
+def _is_literal_entry_word(word: str) -> bool:
+    if "\0" in word:
+        return False
+    offset = 0
+    while match := _ENTRY_LITERAL_PART.match(word, offset):
+        offset = match.end()
+    return offset == len(word)
+
+
+def _expandable_entry_text(
+    body: str, substitutions: list[tuple[int, str, bool]] | None, source_offset: int,
+    unset_names: frozenset[str], depth: int,
+) -> str:
+    """Collect substitutions and fold continuations in a double-quoted word."""
+    parts: list[str] = []
+    offset = 0
+    def substitution_end(text: str, start: int, opening: str, level: int) -> int | None:
+        return _entry_substitution_end(text, start, opening, depth + level)
+
+    for start, end in _shell_word_parts(
+        body, quoted=True, default_text=True, substitution_end=substitution_end,
+    ):
+        part = body[start:end]
+        if part == "\\\n":
+            parts.append(body[offset:start])
+            offset = end
+        elif substitutions is not None:
+            if part.startswith("$(") and not part.startswith("$(("):
+                substitutions.append((source_offset + start + 2, part[2:-1], False))
+            elif part.startswith("\x60"):
+                substitutions.append((source_offset + start + 1, part[1:-1], False))
+            elif depth < _MAX_DEFAULT_DEPTH and (default := _ENTRY_DEFAULT.match(part)):
+                if default[1] in unset_names:
+                    value_start = default.end()
+                    _expandable_entry_text(
+                        part[value_start:-1], substitutions, source_offset + start + value_start,
+                        unset_names, depth + 1,
+                    )
+    if not parts:
+        return body
+    parts.append(body[offset:])
+    return "".join(parts)
+
+
+def _mask_quoted_heredoc_parameter(body: str, name: str) -> str:
+    """Preserve source offsets and keep expansion-dependent words unknown."""
+    if "$" not in body:
+        return body
+    escaped = re.escape(name)
+    parameter = re.compile(
+        rf"{_HEREDOC_REPLACEMENT.pattern}|(?P<assigned>\$(?:{escaped}(?![A-Za-z0-9_])|\{{{escaped}\}}))"
+    )
+    syntax = "\n".join(case_syntax_lines(body)) if "#" in body else body
+    parts: list[str] = []
+    offset = 0
+    for start, end in _shell_word_parts(body, syntax=syntax, substitution_end=_entry_substitution_end):
+        if body[start] in ("'", '"'):
+            parts.append(body[offset:start])
+            parts.append(parameter.sub(
+                lambda match: "\0" * len(match[0]) if match["assigned"] else match[0], body[start:end],
+            ))
+            offset = end
+    parts.append(body[offset:])
+    return "".join(parts)
+
+
+def _collect_heredoc_substitutions(
+    body: str, substitutions: list[tuple[int, str, bool]], source_offset: int, depth: int,
+) -> None:
+    """Find replacements in here-document data, where quote characters are literal."""
+    offset = 0
+    while match := _HEREDOC_REPLACEMENT.search(body, offset):
+        offset = match.end()
+        opening = match[0]
+        if opening.startswith("\\"):
+            continue
+        end = _entry_substitution_end(body, offset, opening, depth)
+        if end is None:
+            return
+        if not body.startswith("$((", match.start()):
+            substitutions.append((source_offset + offset, body[offset:end - 1], False))
+        offset = end
+
+
+def _shell_uses_stdin(words: list[str]) -> bool:
+    """Recognize a literal Shell interpreter without a file or -c operand."""
+    index = 0
+    while index < len(words) and (
+        words[index] in _SHELL_PREFIXES or _ASSIGNMENT_PREFIX.match(words[index])
+    ):
+        index += 1
+    if index == len(words):
+        return False
+    argv: list[str] = []
+    for raw in words[index:]:
+        if not _is_literal_entry_word(raw):
+            break
+        expanded = _expand_shell_word(raw, None)
+        if not expanded or len(expanded) != 1:
+            break
+        argv.extend(expanded)
+    if not argv or (argv[0] not in _ENTRY_SHELLS and argv[0] not in _ABSOLUTE_SHELLS):
+        return False
+    stdin = False
+    for argument_index, flag in enumerate(argv[1:], 1):
+        if flag == "--":
+            return stdin or argument_index + 1 == len(words) - index
+        if not flag.startswith("-"):
+            return stdin
+        if len(flag) < 2 or any(char not in "aefuvxs" for char in flag[1:]):
+            return False
+        stdin |= "s" in flag[1:]
+    return len(argv) == len(words) - index
+
+
+def _script_command_words(
+    command: str, depth: int = 0, *, partial: bool = False, source_offset: int = 0,
+    stop_at_close: bool = False,
+) -> Generator[tuple[list[str], list[int]], None, int | None]:
+    """Yield raw argv words and their offsets into the original command."""
+    words: list[str] = []
+    word_offsets: list[int] = []
+    parts: list[str] = []
+    substitutions: list[tuple[int, str, bool]] = []
+    redirect = ""
+    redirect_stdin = False
+    stdin_heredoc: int | None = None
+    heredocs: list[tuple[str, bool, bool]] = []
+    script_heredocs: dict[int, str | None] = {}
+    array_depth = 0
+    parenthesis_depth = 0
+    in_condition = False
+    straight_line = True
+    # Only infer assignments before executing another command in this source.
+    plain_assignment: str | None = ""
+    unset_names: frozenset[str] = frozenset()
+    case_phases: list[str] = []
+    case_pattern_started = False
+    case_pattern_depth = 0
+    offset = 0
+    word_start = 0
+
+    def flush_word() -> None:
+        nonlocal redirect, case_pattern_started, in_condition, straight_line, stdin_heredoc, unset_names
+        if not parts:
+            return
+        value = "".join(parts)
+        parts.clear()
+        if array_depth:
+            return
+        if in_condition:
+            if value == "]]":
+                in_condition = False
+                unset_names = frozenset()
+            return
+        if not redirect:
+            phase = case_phases[-1] if case_phases else ""
+            if phase == "selector":
+                case_phases[-1] = "in"
+                return
+            if phase == "in":
+                if value == "in":
+                    case_phases[-1] = "pattern"
+                return
+            if phase == "pattern":
+                if value == "esac" and not case_pattern_started:
+                    case_phases.pop()
+                else:
+                    case_pattern_started = True
+                return
+            if value == "case" and all(word in _SHELL_PREFIXES for word in words):
+                straight_line = False
+                unset_names = frozenset()
+                case_phases.append("selector")
+                words.clear()
+                word_offsets.clear()
+                return
+            if phase == "body" and value == "esac" and not words:
+                case_phases.pop()
+                return
+            if value == "[[" and all(word in _SHELL_PREFIXES for word in words):
+                in_condition = True
+                straight_line = False
+                words.clear()
+                word_offsets.clear()
+                return
+            words.append(value)
+            word_offsets.append(source_offset + word_start)
+        else:
+            if redirect_stdin:
+                stdin_heredoc = None
+            if redirect in ("<<", "<<-"):
+                try:
+                    delimiter, = shlex.split(value)
+                except ValueError:
+                    delimiter = value
+                expand = not any(char in value for char in "'\"\\")
+                if redirect_stdin:
+                    stdin_heredoc = len(heredocs)
+                heredocs.append((delimiter, redirect == "<<-", expand))
+        redirect = ""
+
+    while token := _ENTRY_TOKEN.search(command, offset):
+        if token.start() > offset:
+            flush_word()
+        if not parts:
+            word_start = token.start()
+        offset = token.end()
+        kind = token.lastgroup
+        value = token[0]
+        if kind == "continuation":
+            continue
+        if kind == "word":
+            parts.append(value)
+        elif kind == "double_quote":
+            end = _double_quote_end(command, offset, depth, substitution_end=_entry_substitution_end)
+            if end is None:
+                if not partial:
+                    return
+                parts.append("\0")
+                break
+            body = command[offset:end - 1]
+            if not stop_at_close:
+                expandable = substitutions if redirect not in ("<<", "<<-") else None
+                body = _expandable_entry_text(body, expandable, offset, unset_names, depth)
+            parts.append('"' + body + '"')
+            offset = end
+        elif kind == "substitution":
+            end = _entry_substitution_end(command, offset, value, depth)
+            parts.append(value)
+            if end is None:
+                return
+            if redirect in ("<<", "<<-"):
+                # Shell applies quote removal to a here-document delimiter.
+                parts[-1] = command[token.start():end]
+            elif not stop_at_close and not command.startswith("$((", token.start()):
+                substitutions.append((offset, command[offset:end - 1], False))
+            offset = end
+        elif kind == "comment" and parts:
+            # An adjacent # after a quote or substitution is part of the word.
+            parts.append("#")
+            offset = token.start() + 1
+        elif kind == "redirect" and not array_depth:
+            if in_condition:
+                continue
+            operator = value.lstrip("0123456789")
+            descriptor = value[:-len(operator)]
+            if parts:
+                parts.append(descriptor)
+                prefix = "".join(parts)
+                if not redirect and not operator.startswith("&") and prefix.isascii() and prefix.isdecimal():
+                    descriptor = prefix
+                    parts.clear()
+                else:
+                    descriptor = ""
+            flush_word()
+            redirect = operator
+            redirect_stdin = not descriptor.strip("0") if descriptor else operator.startswith("<")
+        elif kind == "separator":
+            if value == "(" and not in_condition and (array_depth or _ARRAY_ASSIGNMENT.fullmatch("".join(parts))):
+                flush_word()
+                array_depth += 1
+                continue
+            flush_word()
+            if in_condition:
+                continue
+            if array_depth:
+                if value == ")":
+                    array_depth -= 1
+                continue
+            if case_phases and case_phases[-1] == "pattern":
+                if value == "(" and case_pattern_started:
+                    case_pattern_depth += 1
+                elif value == ")":
+                    if case_pattern_depth:
+                        case_pattern_depth -= 1
+                    else:
+                        case_phases[-1] = "body"
+                        case_pattern_started = False
+                continue
+            if value == "(":
+                parenthesis_depth += 1
+            elif value == ")":
+                if stop_at_close and not (parenthesis_depth or case_phases or heredocs):
+                    return offset
+                parenthesis_depth = max(0, parenthesis_depth - 1)
+            if not stop_at_close and stdin_heredoc is not None and _shell_uses_stdin(words):
+                script_heredocs[stdin_heredoc] = plain_assignment if straight_line else None
+            stdin_heredoc = None
+            if words:
+                assignment = (
+                    _HEREDOC_PLAIN_ASSIGNMENT.fullmatch(
+                        command[word_offsets[0] - source_offset:token.start()].strip(" \t"),
+                    )
+                    if plain_assignment is not None and straight_line and len(words) == 1 and value in (";", "\n")
+                    else None
+                )
+                plain_assignment = assignment[1] if assignment else None
+                # Infer only an adjacent literal unset before uncertain control flow.
+                unset_args = words[2:] if words[1:2] == ["-v"] else words[1:]
+                unset_names = frozenset(unset_args) if (
+                    straight_line and words[0] == "unset" and value in (";", "\n", "&&") and
+                    unset_args and all(_SHELL_VARIABLE.fullmatch(arg) for arg in unset_args)
+                ) else frozenset()
+                if words[0] in _SHELL_PREFIXES or words[0] in ("for", "select"):
+                    straight_line = False
+                if not stop_at_close:
+                    yield words, word_offsets
+                words = []
+                word_offsets = []
+            elif value not in (";", "\n"):
+                unset_names = frozenset()
+            if value not in (";", "\n"):
+                straight_line = False
+            if case_phases and value in (";;", ";&", ";;&"):
+                case_phases[-1] = "pattern"
+            redirect = ""
+            if value == "\n" and heredocs:
+                for index, (delimiter, strip_tabs, expand) in enumerate(heredocs):
+                    line_start = r"(?m)^\t*" if strip_tabs else r"(?m)^"
+                    end = re.compile(line_start + re.escape(delimiter) + r"$").search(command, offset)
+                    if end is None:
+                        return
+                    script_input = index in script_heredocs
+                    if not stop_at_close and (expand or script_input):
+                        body = command[offset:end.start()]
+                        program = body
+                        assigned_name = script_heredocs.get(index)
+                        if expand and assigned_name:
+                            program = _mask_quoted_heredoc_parameter(body, assigned_name)
+                        expansion = _HEREDOC_EXPANSION.search(program) if script_input and expand else None
+                        if script_input:
+                            if expansion is None:
+                                substitutions.append((offset, program, False))
+                            elif expansion.start():
+                                # Mark the cut word unknown so a partial path is never treated as literal.
+                                substitutions.append((offset, program[:expansion.start()] + "\0", True))
+                        if expand and (not script_input or expansion is not None):
+                            _collect_heredoc_substitutions(body, substitutions, offset, depth)
+                    offset = end.end()
+                heredocs.clear()
+                script_heredocs.clear()
+            for nested_start, nested, partial_nested in substitutions:
+                yield from _script_command_words(
+                    nested, depth + 1, partial=partial_nested, source_offset=source_offset + nested_start,
+                )
+            substitutions.clear()
+        elif kind == "unsupported":
+            if not partial:
+                return
+            parts.append("\0")
+            break
+    flush_word()
+    if words and not stop_at_close:
+        yield words, word_offsets
+    for nested_start, nested, partial_nested in substitutions:
+        yield from _script_command_words(
+            nested, depth + 1, partial=partial_nested, source_offset=source_offset + nested_start,
+        )
+
+
+def _entry_substitution_end(text: str, start: int, opening: str, depth: int) -> int | None:
+    end = _substitution_end(text, start, opening, depth)
+    if end is not None or opening == "\x60" or depth >= _MAX_DEFAULT_DEPTH:
+        return end
+    # Reuse the entry lexer for case patterns and pending here-documents before
+    # trusting a closing parenthesis. A newline alone is not a safe boundary.
+    scanner = _script_command_words(text[start:], depth + 1, stop_at_close=True)
+    try:
+        next(scanner)
+    except StopIteration as complete:
+        return start + complete.value if complete.value is not None else None
     return None
 
 
-def _is_existing_file(path) -> bool:
-    """该路径是否存在且是文件。**任何文件系统异常一律当"不是"**。
+_ABSOLUTE_WRAPPERS = {
+    f"{directory}/{name}": name
+    for directory in ("/bin", "/usr/bin")
+    for name in ("env", "nohup", "sudo", "time", "timeout")
+}
+_ABSOLUTE_SHELLS = {
+    f"{directory}/{name}": name
+    for directory in ("/bin", "/usr/bin")
+    for name in ("bash", "sh", "zsh")
+}
+_PYTHON_HEAD = re.compile(r"python(?:3(?:\.[0-9]+t?)?)?", re.IGNORECASE)
+_OUTER_SHELL_EXPANSION = re.compile(rf"\\[\s\S]|\$(?={_DOLLAR_EXPANSION})|\x60")
+_TIMEOUT_DURATION = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?")
 
-    ⚠️ Python 3.12 的 ``Path.exists()`` / ``is_file()`` 在**父目录不可读**时会抛
-    ``PermissionError``（不是返回 False，``os.path.exists`` 才是返回 False）。
-    不设防的话异常会一路上抛 → 外层 fail-closed → 同一条命令的判定**随 cwd/
-    文件权限变化**且不可复现（实测 ``cat "/etc/./shadow"`` 在 cwd=/root 时 Deny、
-    换 cwd 就 Allow，差异纯粹来自这里探测 `/root/...` 时抛不抛异常）。
-    路径探测只是"这个词像不像脚本文件"的辅助判断，探测失败按"不是"处理最合理。
-    """
+
+def _shell_prefix_before_expansion(word: str) -> str | None:
+    """Retain only Shell source known before outer double-quoted interpolation."""
+    if not word.startswith('"'):
+        return None
+    for part in _OUTER_SHELL_EXPANSION.finditer(word, 1):
+        if not part[0].startswith("\\"):
+            return _SHELL_DOUBLE_ESCAPE.sub(r"\1", word[1:part.start()]) + "\0"
+    return None
+
+
+def _change_launch_cwd(
+    current: str | WorkingDirectory | None, directory: str | WorkingDirectory,
+) -> str | WorkingDirectory:
+    if directory is WorkingDirectory.UNKNOWN:
+        return directory
+    target = Path(directory)
+    if target.is_absolute():
+        return str(target)
+    if current is WorkingDirectory.UNKNOWN:
+        return current
+    return str(Path(current or ".") / target)
+
+
+def _script_rule_rank(*probes: str) -> int:
+    return next((
+        rank for rank, rule in enumerate(_SCRIPT_EXEC_COMPILED)
+        if any(rule.fullmatch(probe) for probe in probes)
+    ), len(_SCRIPT_EXEC_COMPILED))
+
+
+def _script_entry(
+    command: str, depth: int = 0, *,
+    launch_cwd: str | WorkingDirectory | None = None,
+    inline_calls: list[tuple[str, str | WorkingDirectory | None]] | None = None,
+    partial: bool = False,
+) -> ScriptCall | None:
+    best_order = (len(_SCRIPT_EXEC_COMPILED), 0)
+    best = None
+    for raw_words, word_offsets in _script_command_words(command, partial=partial):
+        effective_cwd = launch_cwd
+        literals = [
+            _expand_shell_word(word, None) if _is_literal_entry_word(word) else None
+            for word in raw_words
+        ]
+        words = [value[0] if value else raw for value, raw in zip(literals, raw_words)]
+        index = 0
+        shell_prefixes = True
+        while index < len(words):
+            if shell_prefixes and _ASSIGNMENT_PREFIX.match(raw_words[index]):
+                index += 1
+                continue
+            prefix = _ABSOLUTE_WRAPPERS.get(words[index], words[index])
+            if not (shell_prefixes and raw_words[index] in _SHELL_PREFIXES) and prefix not in _PREFIX_FLAGS:
+                break
+            index += 1
+            directory = None
+            while index < len(words):
+                option = words[index]
+                if option == "--":
+                    index += 1
+                    break
+                if prefix == "env" and option in ("-C", "--chdir"):
+                    index += 1
+                    directory = (
+                        words[index] if index < len(words) and literals[index]
+                        and words[index] and not raw_words[index].startswith("~")
+                        else WorkingDirectory.UNKNOWN
+                    )
+                elif prefix == "env" and option.startswith(("-C", "--chdir=")):
+                    directory = (
+                        option[2:] if option.startswith("-C") else option.partition("=")[2]
+                    ) if literals[index] else WorkingDirectory.UNKNOWN
+                    directory = directory or WorkingDirectory.UNKNOWN
+                elif option in _PREFIX_OPTIONS.get(prefix, ()):
+                    index += 2
+                    continue
+                elif option not in _PREFIX_FLAGS.get(prefix, ()) and not (
+                    prefix == "timeout" and option.startswith(("--kill-after=", "--signal=", "-k", "-s"))
+                    or prefix == "env" and (
+                        option.startswith("-u")
+                        or option.startswith("--unset=") and len(option) > len("--unset=")
+                    )
+                ):
+                    break
+                index += 1
+            if directory is not None:
+                effective_cwd = _change_launch_cwd(effective_cwd, directory)
+            if prefix == "timeout":
+                if index >= len(words) or not _TIMEOUT_DURATION.fullmatch(words[index]):
+                    index = len(words)
+                    break
+                index += 1
+                shell_prefixes = False
+            elif prefix == "env":
+                shell_prefixes = True
+        if index >= len(words) or not literals[index]:
+            continue
+
+        head = words[index]
+        directory, separator, program = head.rpartition("/")
+        python = (not separator or directory.rsplit("/", 1)[-1] == "bin") and (
+            _PYTHON_HEAD.fullmatch(program) is not None
+        )
+        node = head.lower() == "node"
+        rule_head = head
+        operand = index + 1
+        shell = head.lower()
+        if shell not in _ENTRY_SHELLS:
+            shell = _ABSOLUTE_SHELLS.get(shell, shell)
+        if shell in _ENTRY_SHELLS:
+            rule_head = shell
+            shell_operand = _shell_program_operand([shell, *words[operand:]])
+            if shell_operand is None:
+                continue
+            kind, position = shell_operand
+            operand = index + position
+            if kind == "command":
+                if depth < 16:
+                    known = bool(literals[operand])
+                    body = words[operand] if known else _shell_prefix_before_expansion(raw_words[operand])
+                    if body and (entry := _script_entry(
+                        body, depth + 1, launch_cwd=effective_cwd,
+                        inline_calls=inline_calls if known else None, partial=not known,
+                    )):
+                        if not known:
+                            entry.args_known = False
+                            entry.args = []
+                        # Preserve special precedence for the original quoted -c form.
+                        legacy_inline = (
+                            raw_words[index].lower() in _ENTRY_SHELLS
+                            and operand == index + 2 and raw_words[index + 1] == "-c"
+                            and raw_words[operand].startswith(("'", '"'))
+                        )
+                        rank = -1 if legacy_inline else _script_rule_rank(f"{rule_head} script")
+                        order = (rank, word_offsets[index])
+                        if order < best_order:
+                            best_order, best = order, entry
+                continue
+        elif python:
+            python_operand = _python_program_operand(words, operand)
+            if python_operand is None:
+                continue
+            kind, operand = python_operand
+            if kind == "command":
+                if inline_calls is not None and literals[operand]:
+                    inline_calls.append((words[operand], effective_cwd))
+                continue
+            rule_head = "python3" if program.lower().startswith("python3") else "python"
+        else:
+            if node:
+                while operand < len(words) and words[operand] == "--trace-warnings":
+                    operand += 1
+            if operand < len(words) and words[operand] == "--":
+                operand += 1
+
+        direct = not python and head.startswith("./")
+        if not direct and (operand == len(words) or any(char.isspace() for char in rule_head)):
+            continue
+        path_index = index if direct else operand
+        if not literals[path_index]:
+            continue
+        path = words[path_index]
+        if not path or "\0" in path or (not direct and path.startswith("-")):
+            continue
+        if effective_cwd is WorkingDirectory.UNKNOWN and not Path(path).is_absolute():
+            continue
+
+        probe_path = re.sub(r"\s", "_", path)
+        probe = probe_path if direct else f"{rule_head} {probe_path}"
+        rank = _script_rule_rank(probe)
+        # Keep the historical ./ rule priority for confirmed script operands,
+        # while leaving ordinary arguments outside the candidate set.
+        if not direct and path.startswith("./") and (rank < len(_SCRIPT_EXEC_COMPILED) or python or node):
+            legacy_rank = _script_rule_rank(f"{head} {probe_path}", probe_path)
+            if legacy_rank < len(_SCRIPT_EXEC_COMPILED):
+                rank = legacy_rank
+        order = (rank, word_offsets[path_index])
+        if order >= best_order:
+            continue
+        args_known = all(
+            value and not raw.startswith("~")
+            for value, raw in zip(literals[path_index + 1:], raw_words[path_index + 1:])
+        )
+        best_order = order
+        best = ScriptCall(
+            path=path[2:] if direct else path,
+            args=words[path_index + 1:] if args_known else [],
+            interpreter=head, launch_cwd=effective_cwd, args_known=args_known,
+        )
+    return best
+
+
+def extract_script_path(command: str) -> str | None:
+    """从 Bash 命令的执行位置提取脚本路径。"""
+    entry = _script_entry(command)
+    return entry.path if entry else None
+
+
+def _existing_file_path(path: str, base_dir: Path | None) -> str | None:
+    """返回请求目录中可定位的普通文件路径，探测失败时跳过该候选。"""
+    from .script_engine.tracker import _resolve_path
+
     try:
-        p = Path(path).expanduser().resolve()
-        return p.exists() and p.is_file()
-    except OSError:
-        return False
-
-def extract_script_path_with_args(command: str) -> tuple[str | None, list[str]]:
-    """从 bash 命令中同时提取脚本路径和其后的位置参数/选项。
-
-    例如:
-      "bash deploy.sh clean"            → (deploy.sh, ["clean"])
-      "bash deploy.sh --env prod"       → (deploy.sh, ["--env", "prod"])
-      "bash deploy.sh"                  → (deploy.sh, [])
-      "./run.sh backup"                 → (run.sh, ["backup"])
-
-    参数提取基于语法切分：脚本路径后的 token 视为脚本参数（含引号剥除）。
-    只识别无引号与单/双引号包裹的简单 token；命令替换/子 shell/重定向不做
-    深度解析（那些场景走 fail-closed 全文本扫描）。
-
-    内联命令形态 `bash -c '...'` / `sh -c '...'` / `zsh -c '...'`：
-    -c 是选项不是脚本路径（旧实现会把它误当脚本路径 → 追踪 -c 文件失败 →
-    L1.2 静默跳过，漏掉内联命令串里引用的真实脚本）。这里改为解析 -c 后的
-    命令串，从其中递归提取真实脚本路径。
-    """
-    # 内联命令形态：-c 后跟引号命令串，从命令串里找真实脚本
-    m_inline = re.search(
-        r"(?:^|\s|&&|\|\|)\s*(?:bash|/bin/bash|sh|zsh)\s+-c\s*"
-        r"([\"'])(.*?)\1",
-        command, re.IGNORECASE | re.DOTALL,
-    )
-    if m_inline:
-        inner = m_inline.group(2)
-        real_path = extract_script_path(inner)
-        if real_path:
-            return real_path, []
-        return None, []  # -c 命令串里无脚本文件 → 不追踪（交给 L1 文本扫描）
-
-    script_path = extract_script_path(command)
-    if not script_path:
-        return None, []
-
-    # 定位脚本路径在命令中的位置，取其后的剩余部分作为参数串
-    idx = command.find(script_path)
-    if idx < 0:
-        return script_path, []
-    rest = command[idx + len(script_path):]
-    # 剥掉管道/重定向/分号（这些不是脚本参数，是命令连接符）
-    rest = re.split(r'[;|&<>]', rest)[0].strip()
-    tokens = re.findall(
-        r'(["\'])(.*?)\1|(\S+)',
-        rest,
-    )
-    args: list[str] = []
-    for quoted, q_content, bare in tokens:
-        args.append(q_content if quoted else bare)
-    return script_path, args
-
-
-def _extract_inline_script_path(action_detail: str) -> str | None:
-    """从内联脚本命令中尝试提取引用的文件路径。
-
-    例如: python3 -c "exec(open('evil.py').read())" → 尝试提取 evil.py
-
-    盲区修复：内联代码里「执行某个 .sh 脚本」的形态也提取脚本路径，交给脚本
-    引擎递归扫描——否则 `python3 -c "os.system('bash /tmp/evil.sh')"` 里 evil.sh
-    的内容（如 rm -rf /etc）完全失明（此前 inline_analyzer 只对那一行代码做正则，
-    不打开引用的脚本文件）。
-    """
-    # 1. 提取内联代码内容（python -c "..." 的引号内代码）
-    from .inline_analyzer import _extract_inline_code
-    code = _extract_inline_code(action_detail)
-    if not code:
+        if base_dir is None and not Path(path).is_absolute():
+            return None
+        resolved = _resolve_path(path, base_dir or Path("/"))
+        return resolved if Path(resolved).is_file() else None
+    except (OSError, ValueError):
         return None
 
-    # 2. 解析「执行脚本」形态，提取脚本文件路径：
-    #    - os.system('bash /tmp/x.sh') / os.popen("sh ./x.sh")
-    #    - subprocess.run(['bash', '/tmp/x.sh']) / subprocess.call(["bash","x.sh"])
-    #    - os.system("xxx.sh 参数")（直接执行脚本）
-    #    保守：只在「出现了 shell/bash/sh/zsh/python 解释器 + 脚本文件」或
-    #    「明显 .sh/.py/.pl 脚本路径」时提取，避免把 print('bash x.sh') 字面量误当执行。
-    candidates: list[str] = []
-    # os.system / os.popen / commands.getoutput 等：括起来自后再用 shlex 拆
-    for m in re.finditer(
-        r"""os\.(?:system|popen)\s*\(\s*(['"])(.*?)\1\s*\)""",
-        code,
-        re.DOTALL | re.IGNORECASE,
-    ):
-        candidates.append(m.group(2))
-    # subprocess.run/call/Popen 的列表形态：['bash', '/tmp/x.sh'] 或 ["sh", "x.sh"]
-    for m in re.finditer(
-        r"""subprocess\.(?:run|call|Popen|check_output|check_call)\s*\(\s*\[(.*?)\]""",
-        code,
-        re.DOTALL | re.IGNORECASE,
-    ):
-        candidates.append(m.group(1))
-    # subprocess 的字符串形态 + shell=True：subprocess.run("bash x.sh", shell=True)
-    for m in re.finditer(
-        r"""subprocess\.(?:run|call|Popen|check_output|check_call)\s*\(\s*(['"])(.*?)\1[^)]*?shell\s*=\s*true""",
-        code,
-        re.DOTALL | re.IGNORECASE,
-    ):
-        candidates.append(m.group(2))
 
-    for cand in candidates:
-        # 列表形态 ['bash','/tmp/x.sh'] 先按逗号/空白切成独立 token，
-        # 字符串形态 "bash /tmp/x.sh" 用 shlex 拆。两者都要找「脚本文件」token。
-        if "," in cand:
-            raw_tokens = re.split(r"\s*,\s*", cand)
-            tokens = [t.strip().strip("'\"") for t in raw_tokens]
-        else:
-            tokens = shlex.split(cand) if cand else []
-        for tok in tokens:
-            if _looks_like_script_path(tok):
-                if _is_existing_file(tok):
-                    return str(Path(tok).expanduser().resolve())
-        # 字符串形态：整个 cand 若是单个脚本路径（无解释器前缀）
-        if not tokens and _looks_like_script_path(cand.strip()):
-            if _is_existing_file(cand.strip()):
-                return str(Path(cand.strip()).expanduser().resolve())
+def extract_script_path_with_args(command: str) -> tuple[str | None, list[str]]:
+    """从同一个脚本调用中提取路径和已知的参数。"""
+    entry = _script_entry(command)
+    return (entry.path, entry.args) if entry else (None, [])
 
-    # 3. 兜底：open('x.py').read() 形态（原有逻辑）
-    for m in re.finditer(r"""open\s*\(\s*['"]([^'"]+)['"]\s*\)""", code):
-        path = m.group(1)
-        if _is_existing_file(path):
-            return str(Path(path).expanduser().resolve())
+
+def _extract_inline_script_call(
+    code: str, cwd: str, launch_cwd: str | WorkingDirectory | None,
+) -> ScriptCall | None:
+    """Resolve the first file-backed call found in confirmed Python -c code."""
+    initial_cwd = cwd if launch_cwd is None else _change_launch_cwd(cwd, launch_cwd)
+    if initial_cwd is not WorkingDirectory.UNKNOWN:
+        initial_cwd = str(Path(initial_cwd or ".").absolute())
+    for call in extract_inline_calls(code, cwd=initial_cwd):
+        effective_cwd = initial_cwd if call.launch_cwd is None else call.launch_cwd
+        base_dir = None if effective_cwd is WorkingDirectory.UNKNOWN else Path(effective_cwd or ".")
+        if path := _existing_file_path(call.path, base_dir):
+            call.path = path
+            return call
     return None
-
-
-def _looks_like_script_path(tok: str) -> bool:
-    """判断一个 token 是否像脚本文件路径（.sh/.py/.pl/.bash 等脚本后缀，或含 / 的路径）。
-
-    排除 python/bash/sh 等解释器名本身，避免把['bash','/tmp/x.sh']里的 'bash' 当脚本。
-    """
-    tok = tok.strip().strip("'\",")
-    if not tok:
-        return False
-    low = tok.lower()
-    if low in ("bash", "sh", "zsh", "dash", "python", "python3", "perl", "ruby", "node", "php", "lua"):
-        return False
-    if low.endswith((".sh", ".bash", ".py", ".pl", ".rb", ".js", ".php", ".lua")):
-        return True
-    # 含路径分隔符且不以 - 开头（排除 -c 等选项）
-    if "/" in tok and not tok.startswith("-"):
-        return True
-    return False
 
 
 # ==================== 脚本内容读取 ====================
@@ -549,17 +1058,18 @@ def analyze_script_content(
     if action_type.lower() != "bash":
         return ScriptChainAnalysisResult()
 
-    script_path, script_args = extract_script_path_with_args(action_detail)
-    # 内联脚本路径（open('evil.py') 形态）无位置参数
-    is_inline = False
-    if not script_path:
-        inline_path = _extract_inline_script_path(action_detail)
-        if not inline_path:
-            return ScriptChainAnalysisResult()
-        script_path = inline_path
-        is_inline = True
+    inline_calls: list[tuple[str, str | WorkingDirectory | None]] = []
+    entry = _script_entry(action_detail, inline_calls=inline_calls)
+    if entry is None:
+        for code, launch_cwd in inline_calls:
+            if entry := _extract_inline_script_call(code, cwd, launch_cwd):
+                break
+    if entry is None:
+        return ScriptChainAnalysisResult()
 
-    logger.info("检测到脚本执行，启动递归追踪(engine): %s (args=%s)", script_path, script_args)
+    launch_cwd = entry.launch_cwd
+    effective_cwd = cwd if launch_cwd is None else _change_launch_cwd(cwd, launch_cwd)
+    logger.info("检测到脚本执行，启动递归追踪(engine): %s (args=%s)", entry.path, entry.args)
 
     # ===== 脚本分析引擎（独立引擎层） =====
     # RecursiveTracker 消费 ShellBackend 的 IR：case/if 控制流切片 + 子脚本
@@ -580,9 +1090,11 @@ def analyze_script_content(
         sensitive_checker=sensitive_checker,
     )
     chain_result = tracker.track(
-        entry_path=script_path,
-        entry_args=None if is_inline else script_args,
-        cwd=cwd,
+        entry_path=entry.path,
+        entry_args=entry.args,
+        cwd=effective_cwd,
+        args_known=entry.args_known,
+        follow_process_cwd=launch_cwd is not None,
     )
 
     if not chain_result.nodes:

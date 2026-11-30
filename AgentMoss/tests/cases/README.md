@@ -39,7 +39,7 @@
 
 ### 场景定制规则用例（`scenario/<id>/` 子目录）
 
-**为什么单独建目录**：场景规则是**客户沙箱部署级约束**（如招行 bank：允许读写 `/home/sandbox`、
+**为什么单独建目录**：场景规则是**客户沙箱部署级约束**（如客户 bank：允许读写 `/home/sandbox`、
 `/opt/sandbox`、`/tmp`，其他根目录禁止读写；禁 ssh 命令），只对特定 `scenario_id` 生效，
 通用模式覆盖不到，故独立成 `scenario/<id>/` 子目录（子目录名即 scenario_id，如
 `scenario/bank/*.json` → `scenario_id="bank"`）。

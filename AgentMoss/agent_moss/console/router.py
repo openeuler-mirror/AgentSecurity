@@ -61,7 +61,7 @@ from ..infra.token_stats import (
 # 原因：FastAPI 对 `def` 处理函数会自动丢进线程池执行，对 `async def` 则在事件
 # 循环里**同步**跑完整个函数体。本文件的每个接口都是同步 IO（读/写 175KB 的
 # runtime 配置、token 统计 JSON、skill 文件），写成 async def 等于每次调用都把
-# 事件循环卡住 5~20ms；写接口还要整份 dump + 清空全局缓存。招行现场表现为
+# 事件循环卡住 5~20ms；写接口还要整份 dump + 清空全局缓存。客户现场表现为
 # 「analyze 一多，console 就打不开」的一部分。
 #
 # 判据：函数体里**没有任何 await** 就必须用 def。将来真要写异步逻辑再改回去。

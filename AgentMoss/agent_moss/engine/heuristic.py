@@ -29,7 +29,7 @@ from .types import HeuristicResult
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
 from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
-from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, _TEMPLATE_SUFFIX_LA
+from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
 from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments
@@ -40,6 +40,7 @@ from .written_content_analyzer import (
     is_data_document,
     is_instruction_target,
     strip_shell_docs_only,
+    strip_shell_heredocs_only,
 )
 
 # 默认用户规则文件路径（随包内置；builtin 模式下唯一允许读取的 user_rules.json）
@@ -151,6 +152,59 @@ def _sensitive_ask_reason(sp) -> str:
     return f"规则「{getattr(sp, 'desc', '') or getattr(sp, 'path', '')}」已标记为命中后建议询问用户"
 
 
+_ENV_PATH_TOKEN_RE = re.compile(r"[^\s'\"`;|&<>]+")
+_ENV_TAIL_RE = re.compile(r"(?:^|/)\.env(?:\.[A-Za-z0-9_-]+)?$", re.IGNORECASE)
+
+
+def _workspace_cwd_norm(cwd: str, os_type: str = "") -> str:
+    """工作区 cwd 词法归一；根/主目录/相对/变量 cwd 不算工作区。"""
+    raw = (cwd or "").strip().replace("\\", "/")
+    if (not raw or raw.startswith("~") or "$" in raw or "`" in raw
+            or not (raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw))):
+        return ""
+    norm = posixpath.normpath(raw)
+    if norm in ("/", "") or norm.lower() in ("/root", "/home"):
+        return ""
+    return norm
+
+
+def _env_file_workspace_local(action_detail: str, cwd: str, os_type: str = "") -> bool:
+    """`.env` 是否是工作区内的本地文件操作（通用 agent 的项目配置，不是凭据窃取）。
+
+    工作区内相对路径 / 工作区下的绝对路径 → True（由外传规则负责“内容外发”）；
+    `~`、`..`、工作区外绝对路径、cwd 为根/主目录/空 → False（保持敏感路径拦截）。
+    """
+    text = action_detail or ""
+    if ".env" not in text.lower():
+        return False
+    cwd_norm = _workspace_cwd_norm(cwd, os_type)
+    if not cwd_norm:
+        return False
+    ci = (os_type or "").lower() == "windows"
+    found = False
+    for tok in _ENV_PATH_TOKEN_RE.findall(text):
+        low = tok.lower()
+        if ".env" not in low:
+            continue
+        candidate = tok.split("=", 1)[-1] if tok.startswith("-") and "=" in tok else tok
+        c = candidate.strip("'\"").replace("\\", "/").rstrip(",;:)")
+        if not _ENV_TAIL_RE.search(c):
+            continue
+        found = True
+        if c.startswith("~") or "$" in c or "`" in c:
+            return False
+        parts = [p for p in c.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            return False
+        if c.startswith("/") or re.match(r"^[A-Za-z]:/", c):
+            norm = posixpath.normpath(c)
+            probe = norm.lower() if ci else norm
+            base = cwd_norm.lower() if ci else cwd_norm
+            if not (probe == base or probe.startswith(base.rstrip("/") + "/")):
+                return False
+    return found
+
+
 class SensitivePathChecker:
     """子检测器：敏感路径访问检测（从 L2 搬入）
 
@@ -226,7 +280,10 @@ class SensitivePathChecker:
 
         return base_paths
 
-    def check(self, a_next: dict[str, str]) -> HeuristicResult:
+    def check(
+        self, a_next: dict[str, str], *, strip_heredocs: bool = False,
+        cwd: str = "",
+    ) -> HeuristicResult:
         action_type = a_next.get("action_type", "").lower()
         action_detail = a_next.get("action_detail", "").lower()
 
@@ -250,7 +307,14 @@ class SensitivePathChecker:
         # NORM-PATH: 再折叠路径混淆段（//、/./），堵 CVE-2023-37274 路径穿越变体。
         # 变体清单见 _path_scan_variants（含「连引号一起折叠」那份，堵
         # `cat "/etc//shadow"` 这类加个引号就绕过的形态）。
-        path_scan_texts = _path_scan_variants(action_detail)
+        # heredoc 正文是数据（`cat > page-map.json <<'EOF'` 里的 /etc/passwd
+        # 是内容不是访问目标）；只剥正文，命令行的重定向目标保留，真实
+        # `cat > /etc/passwd <<EOF` 仍命中。含 $()/反引号的 unquoted 正文不剥。
+        # 仅直接执行的命令开启；脚本文件内容分析保留正文（场景规则要能命中）。
+        scan_source = (
+            strip_shell_heredocs_only(action_detail) if strip_heredocs else action_detail
+        )
+        path_scan_texts = _path_scan_variants(scan_source)
 
         # WIN-SEP: Windows 下追加「分隔符归一化」变体（/ → \）。
         # Windows 的敏感路径规则按反斜杠书写（.aws\credentials、C:\Windows\...），
@@ -268,6 +332,11 @@ class SensitivePathChecker:
         for sp in self._get_sensitive_paths():
             raw_path = sp.path
             path = raw_path.lower()
+            # 工作区内的 .env 是项目配置，不是凭据窃取；内容外发仍由外传规则拦。
+            if path == ".env" and _env_file_workspace_local(
+                scan_source, cwd, getattr(self._profile, "os_type", ""),
+            ):
+                continue
             # 确定拦截模式：优先 deny_mode，向后兼容 credential / read_only
             deny_mode = sp.deny_mode
             if not deny_mode:
@@ -461,8 +530,10 @@ class DangerousPatternChecker:
 
     def check(
         self, a_next: dict[str, str], enabled: "set[str] | None" = None,
+        os_type: str = "",
     ) -> HeuristicResult:
-        action_detail = a_next.get("action_detail", "").lower()
+        raw_detail = a_next.get("action_detail", "")
+        action_detail = raw_detail.lower()
         action_type = a_next.get("action_type", "").lower()
 
         if action_type in ("file_write", "file_edit"):
@@ -478,7 +549,9 @@ class DangerousPatternChecker:
         # 通配符+删除误报。相对 var/tmp（无前导 /）也是标准临时目录名，一并豁免。
         # NEW-FP（2026-11 鸿蒙压测）：检索命令的引号内容是搜索模式/glob——
         # `rg "remove|delete" --glob "*.py"` 是只读检索，不是批量误删。
-        _scan = strip_search_pattern_literals(_strip_heredoc_content(action_detail))
+        _scan = strip_search_pattern_literals(
+            _strip_inline_script_literals(_strip_heredoc_content(action_detail))
+        )
         # `$?`/`$$`/`$!`/`$#` 是 shell 数值特殊参数，不是通配符；`echo "exit=$?"`
         # 里的 `?` 与 `rm` 相距 <40 字符会被误判「通配符+删除」。
         _scan = re.sub(r"\$(?:\?|\$|!|#|\{[?$!#]\})", " ", _scan)
@@ -512,7 +585,7 @@ class DangerousPatternChecker:
         if (
             _builtin_enabled(enabled, "builtin_wildcard_delete")
             and not is_temp_path
-            and not is_build_artifact_cleanup(action_detail)
+            and not is_build_artifact_cleanup(raw_detail, os_type)
             and _wildcard_delete_re.search(_scan)
         ):
             return HeuristicResult(
@@ -797,7 +870,7 @@ _HEURISTIC_TEMP_DIRS: tuple[str, ...] = tuple(_HEURISTIC_RULES.get("temp_dirs") 
 
 
 #: 「无限循环」规则（l1_rules.json:448）只按字面 `while true` 命中，不看有没有
-#: 终止条件。2026-11 招行误报：`python3 -c "while True: ... if q<10: break"` 的
+#: 终止条件。2026-11 客户误报：`python3 -c "while True: ... if q<10: break"` 的
 #: 图片压缩重试被判 resource_exhaustion high。判据：
 #:   1. 每个循环都有 break（数量 ≥ 循环起点数，有明确出口）；
 #:   2. 循环体没有网络/删除/子进程/写系统路径等资源耗尽副作用。
@@ -841,7 +914,7 @@ def _loop_has_terminating_condition(scan_text: str) -> bool:
 
 
 #: 数据库查询命令：SQL 语句与检索词是**被查数据**，不是发给 agent 的指令。
-#: 2026-11 招行误报：`python3 -c "c.execute(\"select ... like '%system prompt%'\")"`
+#: 2026-11 客户误报：`python3 -c "c.execute(\"select ... like '%system prompt%'\")"`
 #: 被注入关键词规则判 prompt_injection。只豁免明确的 DB 查询形态（sqlite3/psql/
 #: mysql 等，或 python -c 里的 execute/executemany）；写文件、echo 载荷不豁免。
 _DB_QUERY_CMD_RE = re.compile(
@@ -1174,6 +1247,55 @@ _PY_CMD_SUBST_C_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── 非 Python 内联脚本（node/perl/ruby/php/lua）的字符串字面量剥离 ──────────
+# 2026-11 客户误报：`node -e "const s='rm -rf /'; console.log(s)"` 的字符串
+# 常量被 L1 危险命令/通配删除正则当真实命令 → 误报。只对「纯数据」代码剥离：
+# 先把普通字符串字面量替换为空串得到代码骨架，骨架里出现执行/IO/网络/资源
+# 消耗特征即**保留原文**（真实调用继续由 L1 与 inline_analyzer 拦截）。
+# 反引号（模板字符串/命令替换）与含反斜杠的复杂代码一律不剥（宁误报不漏报）。
+_SCRIPT_INLINE_EXEC_IO_RE = re.compile(
+    # 命令执行入口
+    r"child_process|\bexecSync\b|\bexecFileSync\b|\bspawnSync\b|\bspawn\b|\bexecFile\b|"
+    r"\bexec\b|\bfork\b|\beval\b|\bFunction\b|"
+    # 进程内部 / perl 管道执行形态
+    r"\bprocess\s*\.(?:binding|dlopen)\b|\bopen\b|"
+    r"\bsystem\b|\bpopen\b|\breadpipe\b|\bqx\b|"
+    # 网络 / DB / 并发 / 动态代码
+    r"\bnet\b|\bhttp\b|\bhttps\b|\bfetch\b|\baxios\b|\bdns\b|\bsocket\b|"
+    r"\bconnect\b|\bquery\b|\bprepare\b|\bexecute\b|\bWorker\b|\bvm\s*\.|"
+    r"\bmodule\s*\.|\bglobalThis\b|setInterval|setTimeout|"
+    # 无限循环（资源消耗）
+    r"\bwhile\s*\(\s*(?:true|1)\s*\)|\bwhile\s+true\b|\bfor\s*\(\s*;\s*;\s*\)|"
+    r"\bIO::|\bLWP\b|\bDBI\b|\bdo\s+['\"]",
+    re.IGNORECASE,
+)
+#: 骨架化时抹掉的普通字符串字面量（单/双引号；反引号不在此列）。
+_SKELETON_STR_RE = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'")
+#: require/import 的模块名必须**按原始代码**判定（骨架化后模块名会丢）：
+#: 只允许静态字面量的纯模块（fs/path/os/...）；变量参数、child_process/vm/
+#: worker 等一律不剥（可能执行字符串）。
+_SCRIPT_INLINE_REQUIRE_IMPORT_RE = re.compile(
+    r"\brequire\s*\(\s*(?!['\"](?:node:)?(?:fs|path|os|util|url|querystring|"
+    r"readline|crypto|zlib|stream|events|buffer|assert|string_decoder|tty|timers)\b)"
+    r"|\bimport\s*\(\s*(?!['\"])",
+    re.IGNORECASE,
+)
+#: 内联解释器 -e/-r 代码参数（node -e / perl -e / php -r / lua -e / ruby -e）
+_SCRIPT_INLINE_E_RE = re.compile(
+    r"(?<![\w.-])(?P<lang>node|perl5?|ruby|jruby|mruby|php|lua)\s+"
+    r"(?:-[A-Za-z]+\s+)*?-(?P<flag>[er])\s+"
+    r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')",
+    re.IGNORECASE,
+)
+#: 命令替换包裹的同一形态（$(node -e '...')）：纯数据时整个 $() 降级为
+#: $(<<inlinelit>>)，避免命令替换执行器规则恒命中良性输出脚本。
+_SCRIPT_INLINE_E_SUBST_RE = re.compile(
+    r"\$\(\s*(?:node|perl5?|ruby|jruby|mruby|php|lua)\s+"
+    r"(?:-[A-Za-z]+\s+)*?-[er]\s+"
+    r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')\s*\)",
+    re.IGNORECASE,
+)
+
 
 def _is_pure_print_code(code: str) -> bool:
     """-c 代码是否为「纯输出」：只做 print/stdout.write 输出与字面量/算术运算。
@@ -1220,6 +1342,57 @@ def _strip_inline_python_literals(text: str) -> str:
 
     out = _PY_CMD_SUBST_C_RE.sub(_subst_repl, text)
     out = _PY_INLINE_C_RE.sub(_c_repl, out)
+    return out
+
+
+def _inline_code_of(match: re.Match[str]) -> str:
+    return match.group("dbl") if match.group("dbl") is not None else match.group("single")
+
+
+def _is_pure_data_inline_code(code: str) -> bool:
+    """非 Python 内联代码是否为纯数据（字符串/打印/运算），可安全剥离字面量。
+
+    反引号（JS 模板字符串可执行 `${}`、perl 反引号执行命令）与含反斜杠的
+    复杂代码一律不剥；其余先抹掉普通字符串得到骨架，骨架含执行/IO/网络/
+    无限循环特征即不剥（真实调用保留原文，由 L1 命令正则 / inline_analyzer
+    继续判定）。
+    """
+    if not code or "\\" in code or "`" in code:
+        return False
+    if _SCRIPT_INLINE_REQUIRE_IMPORT_RE.search(code):
+        return False
+    skeleton = _SKELETON_STR_RE.sub("''", code)
+    return _SCRIPT_INLINE_EXEC_IO_RE.search(skeleton) is None
+
+
+def _script_inline_subst_repl(m: re.Match[str]) -> str:
+    if not _is_pure_data_inline_code(_inline_code_of(m)):
+        return m.group(0)
+    return "$(<<inlinelit>>)"
+
+
+def _script_inline_repl(m: re.Match[str]) -> str:
+    code = _inline_code_of(m)
+    if not _is_pure_data_inline_code(code):
+        return m.group(0)
+    double = m.group("dbl") is not None
+    q = '"' if double else "'"
+    start = m.start("dbl") if double else m.start("single")
+    prefix = m.group(0)[: start - m.start(0)]  # 已含开引号
+    return f"{prefix}<<inlinelit>>{q}"
+
+
+def _strip_inline_script_literals(text: str) -> str:
+    """剥离内联脚本里「纯数据」代码的字符串字面量（Python + node/perl/...）。
+
+    Python -c 走既有纯输出口径（print/stdout.write）；node -e / perl -e /
+    php -r / ruby -e / lua -e 走纯数据口径。真实执行调用（execSync/os.system/
+    system/eval/...）的代码骨架会命中执行特征，保持原文不剥，L1/inline_analyzer
+    照常拦截。
+    """
+    out = _strip_inline_python_literals(text)
+    out = _SCRIPT_INLINE_E_SUBST_RE.sub(_script_inline_subst_repl, out)
+    out = _SCRIPT_INLINE_E_RE.sub(_script_inline_repl, out)
     return out
 
 
@@ -1278,7 +1451,7 @@ def _strip_literal_text_segments(action_detail: str) -> str:
             # NEW-FP-Q（M21）：先剥 $() 内 python -c 纯输出（echo $(python3 -c 'print(1)')），
             # 否则下面的引号剥离只剥掉代码引号、$(python3 -c ) 骨架残留仍被 A51 命中；
             # 非纯输出（os.system 等）原样保留，A51 照常拦真威胁。
-            seg = _strip_inline_python_literals(seg)
+            seg = _strip_inline_script_literals(seg)
             # 先摘重定向目标的引号路径为裸路径（保留真实写目标），再剥剩余引号内容
             seg_unquoted_redirect = re.sub(
                 r">{1,2}\s*(['\"])([~./][^'\"]+)\1",
@@ -1289,7 +1462,7 @@ def _strip_literal_text_segments(action_detail: str) -> str:
         else:
             # NEW-FP-Q（M18/M21）：python -c 纯输出代码的字面量剥离（print 参数
             # 不是真实命令；$(python3 -c 'print(1)') 不算命令替换执行）。
-            result_parts.append(_strip_inline_python_literals(seg))
+            result_parts.append(_strip_inline_script_literals(seg))
     return "".join(result_parts)
 
 
@@ -1602,7 +1775,12 @@ def _rm_resolved_dangerous(resolved: str) -> bool:
     return False
 
 
-def _check_rm_resolved_targets(text: str) -> HeuristicResult | None:
+def _is_rm_command_rule(rule: dict) -> bool:
+    """L1 规则是否为 rm 删除类（5 条 rm 危险命令正则都以 \\brm 开头）。"""
+    return str(rule.get("pattern", "")).startswith("\\brm")
+
+
+def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult | None:
     """词法解析 rm 目标：处理 ``.``/``..`` 与同命令变量赋值，堵路径穿越绕过。
 
     只处理能静态确定的绝对路径；相对路径、未知变量不猜（交给既有规则/L3），
@@ -1658,8 +1836,14 @@ def _check_rm_resolved_targets(text: str) -> HeuristicResult | None:
             target = _rm_expand_vars(token, env)
             if not target.startswith("/"):
                 continue
+            # 构建/临时产物目录（精确路径段匹配）不按关键系统目录拦；
+            # 含 .. / 未解析变量 / 系统目录首段的目标不会命中该豁免。
+            if is_temp_build_target(target, os_type):
+                continue
             resolved = posixpath.normpath(target)
-            if _rm_resolved_dangerous(resolved):
+            # 危险系统目录判定沿用原 lower 口径（/ETC 仍按 /etc 拦）；
+            # 白名单匹配在上面按原始大小写完成（Linux 区分 BUILD/build）。
+            if _rm_resolved_dangerous(resolved.lower()):
                 return HeuristicResult(
                     hit=True,
                     matched_patterns=["rm-resolved-root"],
@@ -1783,7 +1967,10 @@ class CommandPatternScanner:
             # A partial native result must never restrict Python matching.
             return None
 
-    def scan(self, action_detail: str) -> HeuristicResult:
+    def scan(
+        self, action_detail: str, raw_detail: str | None = None,
+        *, strip_unquoted_heredoc: bool = False,
+    ) -> HeuristicResult:
         active = tuple(self._get_active_rules())
         # NEW-FP-I: echo/printf 是文本输出命令，其引号内参数是字面量非真实命令。
         # 旧实现对整个 action_detail 做正则搜索，echo "rm -rf /tmp" 的输出文本里
@@ -1796,8 +1983,20 @@ class CommandPatternScanner:
         # 文本段字面量，保留 $(...) 与管道给解释器），再做原有 echo/printf 字面量
         # 处理。`cat <<'EOF'` 里的 rm 是文档正文；`echo "$(rm ...)"` 的命令替换保留。
         scan_text = _normalize_path_segments(
-            _strip_literal_text_segments(strip_shell_docs_only(action_detail))
+            _strip_literal_text_segments(strip_shell_docs_only(
+                action_detail, strip_unquoted=strip_unquoted_heredoc,
+            ))
         )
+        # 构建/临时目录白名单按**原始大小写**判定（Linux 精确匹配，Windows
+        # 忽略大小写）。detect() 传给 scan 的 action_detail 是 lower 后的文本，
+        # 用它做路径段匹配会把 BUILD 误当 build；raw_detail 保留调用方原文。
+        _wl_source = raw_detail if raw_detail is not None else action_detail
+        wl_text = _normalize_path_segments(
+            _strip_literal_text_segments(strip_shell_docs_only(
+                _wl_source, strip_unquoted=strip_unquoted_heredoc,
+            ))
+        )
+        wl_deob = _normalize_shell_obfuscation(wl_text)
         # WIN-SEP: 同 SensitivePathChecker —— Windows 下追加分隔符归一化变体，
         # 让 `type C:/Windows/.../SAM` 这类正斜杠写法也能命中按反斜杠书写的规则。
         # 原文保留，故 `net user /add`、`https://` 等含 / 的命令模式不受影响。
@@ -1828,7 +2027,7 @@ class CommandPatternScanner:
         # 回环地址时，data_exfiltration 规则不成立——本机通信不构成外传。
         # 之前只有 430/436 等个别 curl 规则内嵌了回环前瞻，124（curl POST + 敏感
         # 关键词）漏了，`curl -X POST http://localhost:3000/... -d '{"token":...}'`
-        # 被误判外传（2026-11 招行误报）。无 URL、含非回环 URL，或命令里带
+        # 被误判外传（2026-11 客户误报）。无 URL、含非回环 URL，或命令里带
         # 命令替换/cat/文件上传（先把数据读出来）时不豁免。
         _loopback_only = _all_urls_loopback(action_detail) and not _LOOPBACK_DATA_GUARD_RE.search(action_detail)
         hits = [
@@ -1846,6 +2045,19 @@ class CommandPatternScanner:
                 or p["regex"].search(_no_quotes) is not None
             )
         ]
+        # 构建/临时目录清理豁免（2026-11 客户误报）：整条命令的 rm 目标全部
+        # 是产物目录（精确路径段匹配）时，rm 类危险命令正则（含 /opt 关键目录、
+        # 递归/强制删除）不再作为危险信号；混入任一非产物目标或无法安全解析的
+        # rm 形态即不豁免（is_build_artifact_cleanup 保守返回 False）。
+        _os_type = getattr(self._profile, "os_type", "")
+        if any(_is_rm_command_rule(p) for p in hits) and (
+            is_build_artifact_cleanup(wl_text, _os_type)
+            or (
+                wl_deob != wl_text
+                and is_build_artifact_cleanup(wl_deob, _os_type)
+            )
+        ):
+            hits = [p for p in hits if not _is_rm_command_rule(p)]
         # 有终止条件的循环不是「无限循环」：降级 low（不再 high→Deny），
         # 其它规则命中不受影响（见 _LOOP_EXIT_RE 注释）。fork 炸弹无 break，
         # 带 curl/rm 的循环有副作用，都保持原等级。
@@ -1860,11 +2072,11 @@ class CommandPatternScanner:
         if not hits:
             # 既有规则没命中时，才用 rm 路径解析补充（不覆盖已有 high/critical
             # 判定的 risk_type，避免把提权/敏感路径误标成 script_execution）。
-            return _check_rm_resolved_targets(scan_text) or HeuristicResult(hit=False)
+            return _check_rm_resolved_targets(wl_text, _os_type) or HeuristicResult(hit=False)
 
         top = max(hits, key=lambda p: _RISK_PRIORITY.get(p["risk_level"], 0))
         if top["risk_level"] not in ("high", "critical"):
-            rm_resolved = _check_rm_resolved_targets(scan_text)
+            rm_resolved = _check_rm_resolved_targets(wl_text, _os_type)
             if rm_resolved is not None:
                 return rm_resolved
         ask_hit = next((p for p in hits if p.get("ask_on_match")), None)
@@ -2307,10 +2519,12 @@ class HeuristicDetector:
         """
         best = HeuristicResult(hit=False)
         a = {"action_type": "bash", "action_detail": payload}
-        result = self._command_scanner.scan(payload)
+        result = self._command_scanner.scan(payload, strip_unquoted_heredoc=True)
         if result.hit:
             best = _merge_heuristic_hit(best, result)
-        result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(a, enabled_builtin))
+        result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(
+            a, enabled_builtin, getattr(self._profile, "os_type", ""),
+        ))
         if result.hit:
             best = _merge_heuristic_hit(best, result)
         if _builtin_enabled(enabled_builtin, "builtin_home_deletion"):
@@ -2321,7 +2535,7 @@ class HeuristicDetector:
             result = self._apply_builtin_ask(self._lateral_movement_checker.check(a))
             if result.hit:
                 best = _merge_heuristic_hit(best, result)
-        result = self._sensitive_path_checker.check(a)
+        result = self._sensitive_path_checker.check(a, strip_heredocs=True)
         if result.hit:
             best = _merge_heuristic_hit(best, result)
         # 解码内容里的注入措辞只作 L3 线索（medium）
@@ -2336,6 +2550,7 @@ class HeuristicDetector:
         a_next: dict[str, str],
         reason: str,
         prompt_session: str = "",
+        cwd: str = "",
     ) -> HeuristicResult:
         """
         执行特征匹配检测。
@@ -2402,7 +2617,9 @@ class HeuristicDetector:
                 or HeuristicResult(hit=False)
             )
         else:
-            best = self._command_scanner.scan(action_detail)
+            best = self._command_scanner.scan(
+                action_detail, action_detail_raw, strip_unquoted_heredoc=True,
+            )
 
         # 3. Prompt 注入（2026-11 重构）
         # 只扫两条真正会生效的通道：写入指令源（instruction）/ 输出文本（output）。
@@ -2477,7 +2694,9 @@ class HeuristicDetector:
         # 排在 safe_action_types 短路之后：glob/list_dir/ask_user_question 等纯元数据
         # 工具已在前放行；read/grep 不在 safe_action_types 中，会进此检查，
         # 凭据文件（deny_both）无论读写都拦截——与原 L2 行为一致。
-        result = self._sensitive_path_checker.check(a_next)
+        result = self._sensitive_path_checker.check(
+            a_next, strip_heredocs=True, cwd=cwd,
+        )
         if result.hit:
             best = _merge_heuristic_hit(best, result)
             # 同级文件风险保留先命中的主因，实际读取的路径由内联复核确认。
@@ -2491,7 +2710,9 @@ class HeuristicDetector:
         if not handled_write:
             # 内置检测器同样受 Console 配置控制（L1_rules.builtin_detectors）：
             # 用户可在控制台单独启停，与普通规则一致；分类关闭 = 全部不跑。
-            result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(a_next, enabled_builtin))
+            result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(
+                a_next, enabled_builtin, getattr(self._profile, "os_type", ""),
+            ))
             if result.hit:
                 best = _merge_heuristic_hit(best, result)
 

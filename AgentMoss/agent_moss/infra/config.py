@@ -23,7 +23,7 @@ class LLMConfig:
     provider: str = ""
     #: 原样透传给模型接口的额外请求体字段（OpenAI SDK 的 ``extra_body``）。
     #:
-    #: 为什么需要（2026-11 招行）：不同私有化部署的网关对「关闭思考模式」
+    #: 为什么需要（2026-11 客户）：不同私有化部署的网关对「关闭思考模式」
     #: 各有一套私有参数，且没有统一标准 ——
     #:   - vLLM + DeepSeek-V3.2/V4: {"chat_template_kwargs": {"enable_thinking": false}}
     #:   - vLLM + DeepSeek-V3.1:    {"chat_template_kwargs": {"thinking": false}}

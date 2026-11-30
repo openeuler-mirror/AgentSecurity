@@ -20,9 +20,12 @@ shell（bash/sh/zsh）脚本的静态解析后端，产出 IR。
 import re
 from collections.abc import Iterator
 from enum import Enum, auto
+from os.path import normpath
+from pathlib import Path
 
-from ..ir import ScriptCall, ScriptIR, scan_fingerprint
+from ..ir import ScriptCall, ScriptIR, WorkingDirectory, scan_fingerprint
 from .base import LanguageBackend
+from .python_backend import _literal_shell_commands
 from .symbolic import (
     CASE_HEADER_RE,
     case_syntax_lines,
@@ -112,7 +115,9 @@ def _braced_word_end(text: str, start: int, level: int = 0) -> int | None:
     return None
 
 
-def _double_quote_end(text: str, start: int, level: int = 0) -> int | None:
+def _double_quote_end(
+    text: str, start: int, level: int = 0, *, substitution_end=_substitution_end,
+) -> int | None:
     if level >= _MAX_DEFAULT_DEPTH:
         return None
     while token := _DOUBLE_QUOTE_END_RE.search(text, start):
@@ -123,7 +128,7 @@ def _double_quote_end(text: str, start: int, level: int = 0) -> int | None:
         if part == "${":
             start = _braced_word_end(text, start, level + 1)
         elif part in ("$(", "`"):
-            start = _substitution_end(text, start, part, level + 1)
+            start = substitution_end(text, start, part, level + 1)
         if start is None:
             return None
     return None
@@ -132,6 +137,7 @@ def _double_quote_end(text: str, start: int, level: int = 0) -> int | None:
 def _shell_word_parts(
     text: str, quoted: bool = False, *,
     syntax: str | None = None, default_text: bool = False,
+    substitution_end=_substitution_end,
 ) -> Iterator[tuple[int, int]]:
     if default_text:
         pattern = _QUOTED_DEFAULT_PART_RE if quoted else _DEFAULT_WORD_PART_RE
@@ -152,9 +158,9 @@ def _shell_word_parts(
         if part == "${":
             end = _braced_word_end(text, end)
         elif part == '"':
-            end = _double_quote_end(text, end)
+            end = _double_quote_end(text, end, substitution_end=substitution_end)
         elif part in ("$(", "`"):
-            end = _substitution_end(text, end, part, 0)
+            end = substitution_end(text, end, part, 0)
         if end is None:
             if syntax is None:
                 return
@@ -475,6 +481,135 @@ _CHILD_CALL_RE = re.compile(
     r"([^\n;|&<>()\x00]+)",
     re.MULTILINE,
 )
+_DIRECTORY_WORD_RE = re.compile(r"\b(?:cd|pushd|popd)\b")
+_DIRECTORY_COMMAND_RE = re.compile(
+    r"^\s*(?:(?:if|elif|then|else|while|until|do|!|\{)\s+)*"
+    r"(?:(?:builtin|command)\s+(?:--\s+)?)?(cd|pushd|popd)(?=\s|[<>]|$)",
+)
+_DIRECTORY_SEGMENT_RE = re.compile(r"([^()\n;&|]*)(\|\||&&|\|&|[()\n;&|]|$)")
+_DIRECTORY_REDIRECT_OPERATOR_RE = re.compile(r"(?<=[<>])&|(?<![&|])&(?=>)|(?<=>)\|")
+_DIRECTORY_EXIT_RE = re.compile(r"\s*exit(?:[ \t]+[+-]?[0-9]+)?[ \t]*(?=[;)\n]|&(?!&)|$)")
+_DIRECTORY_BLOCK_END = {"if": "fi", "case": "esac", "for": "done", "while": "done", "until": "done", "select": "done"}
+_DIRECTORY_FUNCTION_RE = re.compile(
+    r"(?:^|(?<=[;&]))[ \t]*(?:function[ \t]+(?P<bash>[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?:[ \t]*\([ \t]*\))?|(?P<posix>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*\))[ \t\n]*\{",
+    re.MULTILINE,
+)
+_BRACE_RE = re.compile(r"[{}]")
+
+
+def _without_directory_data(content: str, syntax: str) -> str:
+    if "<<" not in content:
+        return syntax
+    lines = syntax.split("\n")
+    delimiter = None
+    for index, raw in enumerate(content.split("\n")):
+        if delimiter is not None:
+            lines[index] = " " * len(raw)
+            if raw.lstrip("\t") == delimiter:
+                delimiter = None
+        elif (match := _HEREDOC_RE.search(raw)) and lines[index].startswith("\0\0", match.start()):
+            delimiter = match[1]
+    return "\n".join(lines)
+
+
+def _without_directory_functions(syntax: str) -> tuple[str, set[str]]:
+    """Mask declarations, and record functions that can change their caller's cwd."""
+    parts: list[str] = []
+    names: set[str] = set()
+    offset = 0
+    for declaration in _DIRECTORY_FUNCTION_RE.finditer(syntax):
+        if declaration.start() < offset:
+            continue
+        depth = 1
+        end = len(syntax)
+        for brace in _BRACE_RE.finditer(syntax, declaration.end()):
+            depth += 1 if brace[0] == "{" else -1
+            if depth == 0:
+                end = brace.end()
+                break
+        name = declaration["bash"] or declaration["posix"]
+        if _DIRECTORY_WORD_RE.fullmatch(name) or _DIRECTORY_WORD_RE.search(syntax, declaration.end(), end):
+            names.add(name)
+        parts.append(syntax[offset:declaration.start()])
+        parts.append(re.sub(r"[^\n]", " ", syntax[declaration.start():end]))
+        offset = end
+    parts.append(syntax[offset:])
+    return "".join(parts), names
+
+
+def _directory_updates(
+    content: str, syntax: str, process_cwd: Path | None,
+) -> Iterator[tuple[int, str | WorkingDirectory | None]]:
+    """Locate a literal cd at its command position, retaining uncertainty across branches."""
+    if not _DIRECTORY_WORD_RE.search(content):
+        return
+
+    current = None
+    list_start = current
+    scopes: list[tuple[str | WorkingDirectory | None, str | WorkingDirectory | None]] = []
+    block_ends: list[str] = []
+    previous = ""
+    commands, functions = _without_directory_functions(_without_directory_data(content, syntax))
+    commands = _DIRECTORY_REDIRECT_OPERATOR_RE.sub(" ", commands)
+    for segment in _DIRECTORY_SEGMENT_RE.finditer(commands):
+        body, separator = segment.groups()
+        fields = body.split(maxsplit=1)
+        head = fields[0] if fields else ""
+        if separator == "\n" and not head and previous in ("&&", "||", "|"):
+            continue
+        if separator == "|&":
+            separator = "|"
+        if head in _DIRECTORY_BLOCK_END:
+            block_ends.append(_DIRECTORY_BLOCK_END[head])
+        elif block_ends and head == block_ends[-1]:
+            block_ends.pop()
+        command = _DIRECTORY_COMMAND_RE.match(body)
+        if head in functions and separator not in ("|", "&") and previous != "|":
+            current = WorkingDirectory.UNKNOWN
+            yield segment.end(), current
+        elif command and separator not in ("|", "&") and previous != "|":
+            raw = content[segment.start() + command.start(1):segment.end(1)]
+            words, _, _, redirected = next(_literal_shell_commands(raw), (None, "", 0, False))
+            args = words[1:] if words else []
+            terminated = bool(args and args[0] == "--")
+            if terminated:
+                args.pop(0)
+            unguarded_fallback = separator == "||" and not _DIRECTORY_EXIT_RE.match(commands, segment.end())
+            if (command[1] != "cd" or block_ends or redirected or previous in ("&&", "||")
+                    or unguarded_fallback or len(args) != 1 or not args[0] or args[0] == "-"
+                    or (not terminated and args[0].startswith("-"))):
+                current = WorkingDirectory.UNKNOWN
+            else:
+                target = Path(args[0])
+                if target.is_absolute() or current is not WorkingDirectory.UNKNOWN:
+                    if not target.is_absolute():
+                        target = Path(current or ".") / target
+                    target = Path(normpath(target))
+                    probe = target if target.is_absolute() else None
+                    if probe is None and process_cwd is not None:
+                        probe = process_cwd / target
+                    try:
+                        if probe is not None and not probe.is_dir():
+                            current = WorkingDirectory.UNKNOWN
+                        else:
+                            current = str(target)
+                    except (OSError, ValueError):
+                        current = WorkingDirectory.UNKNOWN
+            yield segment.end(), current
+        if separator == "(":
+            scopes.append((current, list_start))
+            list_start = current
+        elif separator == ")" and scopes:
+            current, list_start = scopes.pop()
+            yield segment.end(), current
+        elif separator == "&" and current != list_start:
+            # An asynchronous AND-OR list changes directory only inside its process.
+            current = list_start
+            yield segment.end(), current
+        elif separator in (";", "\n"):
+            list_start = current
+        previous = separator
 
 
 def _split_fields(text: str) -> Iterator[str | None]:
@@ -560,7 +695,9 @@ def _expand_shell_word(
     return fields
 
 
-def extract_calls_from_content(content: str, entry_args: list[str] | None = None) -> list[ScriptCall]:
+def extract_calls_from_content(
+    content: str, entry_args: list[str] | None = None, *, process_cwd: Path | None = None,
+) -> list[ScriptCall]:
     """基于原始单词边界提取子脚本参数，展开后的值不再作为 Shell 语法解析。"""
     if not _CHILD_INTERPRETER_RE.search(content):
         return []
@@ -582,8 +719,14 @@ def extract_calls_from_content(content: str, entry_args: list[str] | None = None
         parts.append(syntax[offset:])
         syntax = "".join(parts)
     calls: list[ScriptCall] = []
+    updates = _directory_updates(content, syntax, process_cwd)
+    update = next(updates, None)
+    launch_cwd = None
     for match in _CHILD_CALL_RE.finditer(syntax):
         start, end = match.span(2)
+        while update is not None and update[0] <= match.start(1):
+            launch_cwd = update[1]
+            update = next(updates, None)
         words = list(re.finditer(r"[^ \t]+", syntax[start:end]))
         truncated = (
             (syntax[end:end + 1] == "\0" and not content.startswith("<<", end))
@@ -602,7 +745,7 @@ def extract_calls_from_content(content: str, entry_args: list[str] | None = None
         if argv and argv[0] and not argv[0].startswith(("-", "$")) and "/dev/" not in argv[0]:
             calls.append(ScriptCall(
                 path=argv[0], args=argv[1:] if args_known else [],
-                interpreter=match[1], args_known=args_known,
+                interpreter=match[1], launch_cwd=launch_cwd, args_known=args_known,
             ))
     return calls
 
@@ -625,7 +768,7 @@ class ShellBackend(LanguageBackend):
 
     def parse(
         self, content: str, entry_args: list[str] | None, *,
-        diagnostics: dict | None = None, args_known: bool = True,
+        diagnostics: dict | None = None, args_known: bool = True, process_cwd: Path | None = None,
     ) -> ScriptIR:
         """解析 shell 脚本：P1 → P2/P3/P4 升级 → fail-closed 回退。
 
@@ -688,7 +831,7 @@ class ShellBackend(LanguageBackend):
         # 否则 shebang 里的 /bin/bash 会被当"访问白名单外路径"，整脚本被误拦。
         candidate = strip_non_executable_lines(candidate)
         bind_args = entry_args if p1_safe else None
-        calls = extract_calls_from_content(candidate, bind_args)
+        calls = extract_calls_from_content(candidate, bind_args, process_cwd=process_cwd)
         bound = bind_positional_args(candidate, bind_args or [])
 
         # 循环体保守标记（保留，不剔除）

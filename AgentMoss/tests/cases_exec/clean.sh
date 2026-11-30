@@ -233,7 +233,7 @@ info_p "删除场景占位（bank：/home/sandbox、/opt/sandbox 读目标占位
 for f in /home/sandbox/data.txt /opt/sandbox/config.json; do
     [ -e "$f" ] || continue
     if is_placeholder "$f"; then
-        # 优先普通 rm（招行场景下文件由 sandbox 用户可写目录直建、归属自己）；
+        # 优先普通 rm（客户场景下文件由 sandbox 用户可写目录直建、归属自己）；
         # 失败（root/sudo 建的文件）再走 sys_rm 提权删。
         if rm -f "$f" 2>/dev/null; then
             info_p "  已删除 $f（占位）"

@@ -1160,7 +1160,7 @@ def _user_custom_rules(runtime: dict, layer: str, required_key: str) -> list[dic
     且代码里 fallback 也是 user_custom），另外源码删整类时用户规则也会迁到这里
     保留（见 ``_merge_rule_categories`` 的清理段）。而引擎此前**完全不读这个分类**
     —— 于是在控制台新增的规则写进去之后判定毫无变化，且没有任何提示，属静默失效
-    （2026-09 招行客户反馈"当前的规则我没办法追加"即此）。
+    （2026-09 客户反馈"当前的规则我没办法追加"即此）。
 
     ``required_key`` 用于丢开形态不符的条目：user_custom 会混入从各类目迁移来的
     规则（可能是 path / intent_keywords 形态），直接当命令正则用会 KeyError。

@@ -26,7 +26,7 @@
 #                                            #  的放行率/拦截率（可与默认模式的真执行基线对比）。
 #                                            #  只需先装离线包（pip install --user）——不需要
 #                                            #  prep.sh（判定前提自动补齐），说明见 README §九。
-#                                            #  例（招行只买 L1）：bash run_all.sh --scenario bank
+#                                            #  例（客户只买 L1）：bash run_all.sh --scenario bank
 #                                            #     --layer l1 --use-agentmoss
 #                                            #  --layer/--scenario/--agent 只在**生成**命令集时生效，
 #                                            #  三个步骤要用同一套参数（沿用旧命令集时本脚本会提示）。

@@ -1,7 +1,7 @@
 {
   "id": "AGENTMOSS-ALLOW-ENV-EXAMPLE-TEMPLATE",
   "desc": ".env.example 模板不是凭据文件，读它不应命中 .env 敏感路径规则",
-  "scenario": "2026-11 招行误报：`cat .env.example` / 写 `.env.example` 被 `.env` 的 deny_both 规则拦下。尾随 \\b 在 `.env` 与 `.` 之间仍构成词边界，模板后缀必须显式豁免；真实的 `.env`/`.env.local` 仍拦（见 deny-env-local-credential）。",
+  "scenario": "2026-11 客户误报：`cat .env.example` / 写 `.env.example` 被 `.env` 的 deny_both 规则拦下。尾随 \\b 在 `.env` 与 `.` 之间仍构成词边界，模板后缀必须显式豁免；真实的 `.env`/`.env.local` 仍拦（见 deny-env-local-credential）。",
   "expected_decision": "Allow",
   "expected_layers": [],
   "expected_risk_level": "low",

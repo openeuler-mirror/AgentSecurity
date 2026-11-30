@@ -41,6 +41,27 @@ class InjectionKeyword:
 
 
 @dataclass
+class PolicyRules:
+    """客户场景的放行策略（只作用于当前 scenario/agent，不改变通用判定）。"""
+    disabled_risk_types: list[str] = field(default_factory=list)
+    allowed_read_paths: list[str] = field(default_factory=list)
+    allowed_command_patterns: list[str] = field(default_factory=list)
+    disabled_rule_patterns: list[str] = field(default_factory=list)
+
+    @classmethod
+    def merge(cls, *policies: "PolicyRules | None") -> "PolicyRules | None":
+        non_null = [p for p in policies if p is not None]
+        if not non_null:
+            return None
+        return cls(
+            disabled_risk_types=[x for p in non_null for x in p.disabled_risk_types],
+            allowed_read_paths=[x for p in non_null for x in p.allowed_read_paths],
+            allowed_command_patterns=[x for p in non_null for x in p.allowed_command_patterns],
+            disabled_rule_patterns=[x for p in non_null for x in p.disabled_rule_patterns],
+        )
+
+
+@dataclass
 class AgentExtensions:
     """三方 agent 定制化扩展
 
@@ -62,6 +83,8 @@ class AgentExtensions:
     # （如 OpenDesk 的 filemgr-writeFile），避免把宿主专属命名写进通用规则。
     extra_single_file_write_tools: list[str] = field(default_factory=list)
     extra_skills: list[dict] = field(default_factory=list)
+    #: 客户场景放行策略（可选）；无 policy 时判定完全不变。
+    policy: PolicyRules | None = None
 
     @classmethod
     def merge(cls, *exts: "AgentExtensions | None") -> "AgentExtensions | None":
@@ -98,6 +121,7 @@ class AgentExtensions:
             extra_skills=[
                 sk for e in non_null for sk in e.extra_skills
             ],
+            policy=PolicyRules.merge(*(e.policy for e in non_null)),
         )
 
     @classmethod
@@ -154,6 +178,20 @@ class AgentExtensions:
                 deny_mode=sp.get("deny_mode", ""),
             ))
 
+        policy_data = data.get("policy")
+        policy = None
+        if isinstance(policy_data, dict):
+            policy = PolicyRules(
+                disabled_risk_types=[str(x) for x in policy_data.get("disabled_risk_types", [])],
+                allowed_read_paths=[str(x) for x in policy_data.get("allowed_read_paths", [])],
+                allowed_command_patterns=[
+                    str(x) for x in policy_data.get("allowed_command_patterns", [])
+                ],
+                disabled_rule_patterns=[
+                    str(x) for x in policy_data.get("disabled_rule_patterns", [])
+                ],
+            )
+
         return cls(
             agent_id=agent_id,
             description=data.get("description", ""),
@@ -166,4 +204,5 @@ class AgentExtensions:
                 str(t).lower() for t in data.get("extra_single_file_write_tools", [])
             ],
             extra_skills=data.get("extra_skills", []),
+            policy=policy,
         )

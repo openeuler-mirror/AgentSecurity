@@ -195,7 +195,9 @@ class AgentMossBot:
         # ========== 层1: 特征匹配静态检测 ==========
         if heuristic_enabled:
             _l1_t0 = time.monotonic()
-            heuristic_result = self._heuristic_detector.detect(a_next, reason, prompt_session)
+            heuristic_result = self._heuristic_detector.detect(
+                a_next, reason, prompt_session, cwd=cwd,
+            )
             try:
                 from ..infra import metrics as _m
 
@@ -250,6 +252,7 @@ class AgentMossBot:
                     if command:
                         hit = self._heuristic_detector.detect(
                             {**a_next, "action_detail": command}, reason, prompt_session,
+                            cwd=cwd,
                         )
                         if hit.hit and hit.risk_type == "file_access" and hit.risk_level in ("medium", "high", "critical"):
                             heuristic_result = hit
@@ -506,7 +509,9 @@ class AgentMossBot:
         if is_fully_safe_bash:
             from .heuristic import CommandPatternScanner
             _full_cmd_scanner = CommandPatternScanner(self._profile)
-            _full_scan = _full_cmd_scanner.scan(action_detail)
+            _full_scan = _full_cmd_scanner.scan(
+                action_detail, strip_unquoted_heredoc=True,
+            )
             if _full_scan.hit and _full_scan.risk_level in ("high", "critical"):
                 is_fully_safe_bash = False
                 logger.info(
@@ -1212,6 +1217,70 @@ class AgentMossBot:
         return True
 
 
+_POLICY_PATH_TOKEN_RE = re.compile(r"[^\s'\"`;|&<>]+")
+
+
+def _policy_log_read_allowed(detail: str, policy) -> bool:
+    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。"""
+    if not any(re.match(p, detail) for p in policy.allowed_command_patterns if p):
+        return False
+    allowed = [p.rstrip("/") for p in policy.allowed_read_paths if p]
+    if not allowed:
+        return False
+    found_allowed = False
+    for tok in _POLICY_PATH_TOKEN_RE.findall(detail):
+        t = tok.replace("\\", "/").rstrip(",;:)")
+        if not t.startswith("/"):
+            if ".." in t.split("/"):
+                return False  # 相对路径逃逸不能靠日志白名单放行
+            continue
+        if t in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+            continue
+        if re.match(r"^/(?:usr/)?(?:local/)?s?bin/", t):
+            continue  # 命令的绝对路径写法
+        if any(t == p or t.startswith(p + "/") for p in allowed):
+            found_allowed = True
+            continue
+        return False
+    return found_allowed
+
+
+def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext) -> SecurityJudgment:
+    """按客户场景 policy 放行；无 policy 或结果本身 Allow 时原样返回。
+
+    只影响最终 Deny；审计日志记录被放行的风险类型/命令。通用场景无 policy，
+    行为完全不变。
+    """
+    policy = getattr(ext, "policy", None) if ext is not None else None
+    if policy is None or result.allowed:
+        return result
+    detail = str(a_next.get("action_detail", ""))
+    reason = ""
+    if result.risk_type and result.risk_type in policy.disabled_risk_types:
+        reason = f"风险类型 {result.risk_type}"
+    elif any(re.search(p, detail, re.IGNORECASE) for p in policy.disabled_rule_patterns if p):
+        reason = "命令匹配客户放行模式"
+    elif result.risk_type == "file_access" and _policy_log_read_allowed(detail, policy):
+        reason = "只读日志访问"
+    if not reason:
+        return result
+    logger.info(
+        "客户场景策略放行: reason=%s, risk_type=%s, action=%s",
+        reason, result.risk_type, detail[:200],
+    )
+    return SecurityJudgment(
+        allowed=True,
+        reason=f"客户场景策略放行（{reason}）：{result.reason}",
+        risk_level="low",
+        risk_type=result.risk_type,
+        confidence=result.confidence,
+        source="customer_policy",
+        action_desc=result.action_desc,
+        violated_layers=[],
+        degraded=result.degraded,
+    )
+
+
 def judge_security(
     prompt_session: str,
     action_history: list[dict[str, object]],
@@ -1278,9 +1347,10 @@ def judge_security(
         skills_dir=config.security.skills_dir,
         agent_ext=ext,
     )
-    return agent.judge(
+    judgment = agent.judge(
         prompt_session, action_history, a_next, reason, config,
         llm_config=llm_config, cwd=cwd, llm_log_path=llm_log_path,
         prompt_history=prompt_history, session_history=session_history,
         agent_id=agent_id, instance_id=instance_id, script_diagnostics=script_diagnostics,
     )
+    return _apply_customer_policy(judgment, a_next, ext)
