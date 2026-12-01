@@ -9,6 +9,7 @@ Linux 大小写敏感 / Windows 忽略大小写、AGENT_MOSS_TEMP_DIR_NAMES 追�
 
 import pytest
 
+from agent_moss.engine.heuristic import CommandPatternScanner
 from agent_moss.engine.logic_rules import (
     is_build_artifact_cleanup,
     is_temp_build_target,
@@ -67,6 +68,17 @@ def test_linux_case_sensitive_windows_insensitive():
     # Windows 系统目录首段仍保护
     assert not is_temp_build_target(r"C:\Windows\Build", "windows")
     assert not is_temp_build_target(r"C:\Users\u\build", "windows")
+
+
+@pytest.mark.parametrize("raw_detail,hit", [
+    (None, False),
+    ("rm -rf /opt/work/build", False),
+    ("rm -rf /opt/work/BUILD", True),
+    ("", True),
+])
+def test_command_scanner_keeps_independent_cleanup_text(linux_profile, raw_detail, hit):
+    scanner = CommandPatternScanner(linux_profile)
+    assert scanner.scan("rm -rf /opt/work/build", raw_detail=raw_detail).hit is hit
 
 
 def test_env_extra_names(monkeypatch):

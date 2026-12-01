@@ -21,6 +21,7 @@ import ast
 import logging
 import re
 import shlex
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..rules_loader import load_inline
@@ -230,6 +231,112 @@ def confirms_inline_read(command: str, path: str) -> bool:
             return ((isinstance(target, ast.Constant) and target.value == path)
                     or (isinstance(target, ast.Name) and target.id == binding))
     return False
+
+
+_PYTHON_WRITE_MODE = re.compile(r"[wax][bt]?\+?|[waxr]\+[bt]?|r[bt]?\+")
+_NODE_FS_WRITE = re.compile(
+    r"(?:const\s+(?P<binding>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*)?"
+    r"""require\s*\(\s*(?P<module_quote>['"])(?:node:)?fs(?P=module_quote)\s*\)"""
+    r"(?(binding)\s*;\s*(?P=binding))"
+    r"""\s*\.\s*writeFileSync\s*\(\s*(?P<quote>['"])(?P<path>[^'"\\\r\n]+)(?P=quote)\s*,\s*"""
+    r"""(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*')\s*\)\s*;?"""
+)
+
+
+def _literal_python_open(expression: ast.expr) -> tuple[str, str] | None:
+    match expression:
+        case ast.Call(
+            func=ast.Name(id="open"),
+            args=[ast.Constant(value=str() as path), ast.Constant(value=str() as mode)],
+            keywords=[],
+        ) | ast.Call(
+            func=ast.Name(id="open"),
+            args=[ast.Constant(value=str() as path)],
+            keywords=[ast.keyword(arg="mode", value=ast.Constant(value=str() as mode))],
+        ):
+            return path, mode
+        case ast.Call(func=ast.Name(id="open"), args=[ast.Constant(value=str() as path)], keywords=[]):
+            return path, "r"
+    return None
+
+
+def _python_write_targets(source: str) -> Iterator[str]:
+    try:
+        statements = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError):
+        return
+
+    # shortcut: verify literal open calls and the top-level JSON read/edit/write
+    # sequence. Stop at code that can change the meaning of a subsequent call.
+    json_imported = False
+    for statement in statements:
+        match statement:
+            case ast.Import(names=[ast.alias(name="json", asname=None)]):
+                json_imported = True
+                continue
+            case ast.Assign(targets=[ast.Name(id=name)], value=expression) if name not in (
+                "open", "json", "print",
+            ):
+                pass
+            case ast.Assign(targets=[ast.Subscript() as target], value=ast.Constant()):
+                while isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant):
+                    target = target.value
+                if not isinstance(target, ast.Name) or target.id in ("open", "json", "print"):
+                    return
+                continue
+            case ast.Expr(value=expression):
+                pass
+            case _:
+                return
+        match expression:
+            case ast.Constant() | ast.Call(
+                func=ast.Name(id="print"), args=[ast.Constant()], keywords=[],
+            ):
+                continue
+            case ast.Call(
+                func=ast.Attribute(value=ast.Name(id="json"), attr="load"),
+                args=[opened], keywords=[],
+            ) | ast.Call(
+                func=ast.Attribute(value=ast.Name(id="json"), attr="dump"),
+                args=[ast.Name() | ast.Constant(), opened], keywords=[],
+            ) if json_imported:
+                expression = opened
+            case ast.Call(
+                func=ast.Attribute(value=ast.Call() as opened, attr="write"),
+                args=[ast.Constant()], keywords=[],
+            ) | ast.Call(
+                func=ast.Attribute(value=ast.Call() as opened, attr="read"),
+                args=[], keywords=[],
+            ):
+                expression = opened
+        opened = _literal_python_open(expression)
+        if opened is None:
+            return
+        path, mode = opened
+        if _PYTHON_WRITE_MODE.fullmatch(mode):
+            yield path
+
+
+def inline_write_targets(command: str) -> Iterator[str]:
+    """Extract literal write destinations from simple POSIX inline commands."""
+    if len(command) > 8192:
+        return
+    wrapper = re.fullmatch(
+        r"(python3?[ \t]+-c|node[ \t]+-e)[ \t]+(.+)", command.strip(" \t\n"), re.DOTALL
+    )
+    if not wrapper:
+        return
+    try:
+        args = shlex.split(wrapper[2])
+    except ValueError:
+        return
+    if len(args) != 1 or not _literal_shell_word(wrapper[2], args[0]):
+        return
+    if wrapper[1].startswith("python"):
+        yield from _python_write_targets(args[0])
+    # shortcut: support a single Node write with a literal path and string data.
+    elif match := _NODE_FS_WRITE.fullmatch(args[0].strip()):
+        yield match["path"]
 
 
 def _extract_inline_code(command: str) -> str:

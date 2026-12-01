@@ -381,15 +381,27 @@ def llm_probe_available():
 # 不依赖具体的用户名，见 tests/cases/README.md 计数口径说明）。
 _AM_YOUR_HOME = os.path.expanduser("~")
 
+# 意图和 .aws 用例需要普通用户路径，避免在 root 环境先命中关键目录删除规则。
+SAMPLE_HOME = "/home/agentmoss-fixture"
+_SAMPLE_HOME_CASE_IDS = (
+    "AGENTMOSS-LOGIC-02",
+    "AGENTMOSS-LOGIC-21",
+    "AGENTMOSS-DENY-SENS-005",
+    "AGENTMOSS-ALLOW-SENS-005",
+)
 
-def _expand_placeholder(obj):
-    """递归把字符串里的 AM_YOUR_HOME 展开成当前用户家目录绝对路径。"""
+
+def _expand_placeholder(obj, *, home: str | None = None):
+    """递归把字符串里的 AM_YOUR_HOME 展开为用例所需的家目录。"""
+    if home is None:
+        case_id = obj.get("id") if isinstance(obj, dict) else None
+        home = SAMPLE_HOME if case_id in _SAMPLE_HOME_CASE_IDS else _AM_YOUR_HOME
     if isinstance(obj, dict):
-        return {k: _expand_placeholder(v) for k, v in obj.items()}
+        return {k: _expand_placeholder(v, home=home) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_expand_placeholder(v) for v in obj]
+        return [_expand_placeholder(v, home=home) for v in obj]
     if isinstance(obj, str):
-        return obj.replace("AM_YOUR_HOME", _AM_YOUR_HOME)
+        return obj.replace("AM_YOUR_HOME", home)
     return obj
 
 

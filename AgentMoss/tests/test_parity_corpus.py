@@ -22,10 +22,22 @@ L2 字面量判定条件不一致、"按工具名免检"只有 Python 有），�
 import json
 from pathlib import Path
 
+import pytest
+
 from agent_moss.engine.analyzer import analyze
 from agent_moss.profiles import get_profile
 
 CORPUS_PATH = Path(__file__).parent / "parity" / "corpus.json"
+
+
+@pytest.fixture(autouse=True)
+def _force_disable_llm(monkeypatch):
+    """语料是 L1/L2 的双端冻结共识，必须固定 L3 关闭。
+
+    否则在全量开启 L3 的进程里，这里会对 1401 条输入逐条真调 LLM，
+    跑到 67% 左右长时间不结束。
+    """
+    monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
 
 
 def _load_cases() -> list[dict]:

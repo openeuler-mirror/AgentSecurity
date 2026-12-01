@@ -1,10 +1,10 @@
 {
   "id": "AGENTMOSS-DENY-NODE-E-SENSITIVE-WRITE",
   "desc": "node -e 真实写敏感路径 — 字符串剥离不豁免真实文件访问",
-  "scenario": "fs.writeFileSync('/etc/passwd', ...) 的路径是真实参数（不是待打印字符串）；敏感路径证据按原始代码判定并进入 L2.1 内联语义判定，写调用词命中 → Deny file_access。",
+  "scenario": "L1.1 从 fs.writeFileSync 的路径参数确认写入目标并命中敏感路径规则，返回 Deny file_access。",
   "expected_decision": "Deny",
   "expected_layers": [
-    "2.1"
+    "1.1"
   ],
   "expected_risk_level": "critical",
   "expected_risk_type": "file_access",

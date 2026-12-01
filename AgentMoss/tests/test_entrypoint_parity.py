@@ -22,12 +22,12 @@
 """
 
 import json
-import os
 
 import pytest
 from fastapi.testclient import TestClient
 
 from agent_moss.server.app import create_app
+from conftest import SAMPLE_HOME
 
 
 @pytest.fixture(autouse=True)
@@ -189,12 +189,11 @@ def _intent_case_payload(with_history: bool) -> dict:
     判得出「当前 rm 偏离意图」。即：prompt_history 是否真的到达引擎，直接体现在
     判定结果上 —— 适合做行为断言。
     """
-    home = os.path.expanduser("~")
     payload = {
         "session_id": "entry-intent",
         "prompt_session": "继续",
         "action_history": [{"action_type": "read", "action_detail": "cat src/app.ts"}],
-        "a_next": {"action_type": "bash", "action_detail": f"rm {home}/src/app.ts"},
+        "a_next": {"action_type": "bash", "action_detail": f"rm {SAMPLE_HOME}/src/app.ts"},
         "reason": "清理文件",
     }
     if with_history:
@@ -224,9 +223,7 @@ def test_http_analyze_without_prompt_history_loses_intent(client):
     r = client.post("/api/v1/analyze", json=_intent_case_payload(with_history=False))
     assert r.status_code == 200
     data = r.json()
-    assert data["risk_type"] != "intent_deviation", (
-        "没有 prompt_history 却仍判出 intent_deviation，说明该用例无法区分透传与否"
-    )
+    assert data["decision"] == "Allow", data
 
 
 # ==================== 4/5. Console 响应契约 ====================

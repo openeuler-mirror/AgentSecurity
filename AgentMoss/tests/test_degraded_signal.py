@@ -7,7 +7,19 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent_moss.engine.formal_engine import stateful
+
+
+@pytest.fixture(autouse=True)
+def _reset_llm_breaker():
+    """health 会读取进程级熔断器；其他用例的 L3 失败不能污染本文件。"""
+    from agent_moss.infra.circuit_breaker import get_breaker
+
+    get_breaker().reset()
+    yield
+    get_breaker().reset()
 
 
 def _feed(tracker, n: int) -> None:

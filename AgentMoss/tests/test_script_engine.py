@@ -10,11 +10,14 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent_moss.engine.heuristic import HeuristicDetector
 from agent_moss.engine.script_content_analyzer import analyze_script_content
+from agent_moss.engine.script_engine.tracker import _scan_sensitive_segments
+from agent_moss.engine.types import HeuristicResult
 from agent_moss.profiles.linux import LinuxProfile
 
 
@@ -28,6 +31,31 @@ def _write(tmp_path, name, content):
     p = tmp_path / name
     p.write_text(content)
     return p
+
+
+def test_sensitive_segment_prefilter_preserves_unicode_and_order():
+    calls = []
+    results = {
+        "Key medium": HeuristicResult(hit=True, risk_level="medium"),
+        "KEY first": HeuristicResult(hit=True, risk_level="critical"),
+        "key second": HeuristicResult(hit=True, risk_level="critical"),
+    }
+
+    def check(action):
+        segment = action["action_detail"]
+        calls.append(segment)
+        return results[segment]
+
+    checker = SimpleNamespace(
+        _get_sensitive_paths=lambda: [SimpleNamespace(path="key"), SimpleNamespace(path="left;right")],
+        check=check,
+    )
+
+    assert _scan_sensitive_segments("plain text\nother text", checker) is None
+    assert _scan_sensitive_segments("left;right", checker) is None
+    assert not calls
+    assert _scan_sensitive_segments("Key medium && KEY first; key second", checker) is results["KEY first"]
+    assert calls == list(results)
 
 
 class TestDeepChain:

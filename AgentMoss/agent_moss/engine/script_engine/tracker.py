@@ -116,17 +116,28 @@ def _scan_sensitive_segments(content: str, checker):
         paths = [getattr(sp, "path", "") for sp in checker._get_sensitive_paths()]
     except Exception:
         paths = []
-    prefixes = []
+    prefixes_by_first_char: dict[str, list[str]] = {}
     for raw in paths:
         prefix = raw.split("(", 1)[0].strip()
         if prefix:
-            prefixes.append(prefix)
+            prefixes_by_first_char.setdefault(prefix[0], []).append(re.escape(prefix[1:]))
     prefilter = None
-    if prefixes:
+    if prefixes_by_first_char:
         try:
-            prefilter = re.compile("|".join(re.escape(p) for p in prefixes), re.IGNORECASE)
+            # Factor the first literal so a nonmatching character rejects the
+            # whole group. Only the existence of a match is used below.
+            alternatives = (
+                re.escape(first) + "(?:" + "|".join(tails) + ")"
+                for first, tails in prefixes_by_first_char.items()
+            )
+            prefilter = re.compile("|".join(alternatives), re.IGNORECASE)
         except Exception:
             prefilter = None
+
+    # Every candidate is a literal substring. An absent prefix in the full
+    # content also rules out a match in every trimmed segment.
+    if prefilter is not None and prefilter.search(content) is None:
+        return None
 
     best = None
     for seg in re.split(r"&&|\|\||;|\n", content):

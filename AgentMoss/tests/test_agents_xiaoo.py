@@ -20,6 +20,20 @@ from agent_moss.agents.base import AgentExtensions
 
 
 @pytest.fixture(autouse=True)
+def _reset_llm_breaker():
+    """health 断言要求进程级 LLM 熔断器处于关闭状态。
+
+    全量开启 L3 时，前序用例的真实调用失败会打开熔断器，
+    导致 status=degraded；本文件每个用例前后各重置一次。
+    """
+    from agent_moss.infra.circuit_breaker import get_breaker
+
+    get_breaker().reset()
+    yield
+    get_breaker().reset()
+
+
+@pytest.fixture(autouse=True)
 def _clear_cache():
     """每个测试前清空 agent 扩展缓存，避免污染。"""
     clear_agent_extensions_cache()

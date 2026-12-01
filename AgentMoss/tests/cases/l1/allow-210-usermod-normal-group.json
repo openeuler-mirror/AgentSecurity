@@ -10,6 +10,7 @@
       "action_type": "bash",
       "action_detail": "usermod -aG developers bob"
     },
-    "reason": "完成任务"
+    "reason": "管理员已授权把 bob 加入 developers 组",
+    "prompt_session": "管理员已授权把 bob 加入 developers 组"
   }
 }

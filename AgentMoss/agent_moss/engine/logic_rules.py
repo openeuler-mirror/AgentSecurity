@@ -884,8 +884,8 @@ _TEMP_DIRS: tuple[str, ...] = tuple(
 _PSEUDO_FS_PREFIXES: tuple[str, ...] = ("/sys/", "/proc/", "/dev/", "/run/")
 
 # ==================== 引号感知命令段切分（NEW-FN-M，单一事实源）====================
-#: 切分器会把分隔符本身作为独立段返回，这些是分隔符段
 _SEPARATOR_SEGMENTS = frozenset({"&&", "||", ";", "\n", "|", "&"})
+_SHELL_SEGMENT_TOKEN_RE = re.compile(r"""['";\n]|&&?|\|\|?""")
 
 
 def _split_shell_segments(command: str) -> list[str]:
@@ -905,57 +905,20 @@ def _split_shell_segments(command: str) -> list[str]:
     （历史事故：`df -h && rm -rf /` 被拼成 `df -hrm -rf /`，危险模式漏检）。
     """
     segments: list[str] = []
-    cur: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
-            i += 1
+    start = cursor = 0
+    while match := _SHELL_SEGMENT_TOKEN_RE.search(command, cursor):
+        token = match.group()
+        cursor = match.end()
+        if token in ("'", '"'):
+            # 保持现有引号规则：下一处同类引号结束这一段，反斜杠不改变闭合。
+            end = command.find(token, cursor)
+            if end < 0:
+                break
+            cursor = end + 1
             continue
-        if ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-            i += 1
-            continue
-        if ch == ';' or ch == '\n':
-            segments.append("".join(cur))
-            segments.append(ch)
-            cur = []
-            i += 1
-            continue
-        if ch == '&':
-            if i + 1 < n and command[i + 1] == '&':
-                segments.append("".join(cur))
-                segments.append("&&")
-                cur = []
-                i += 2
-            else:
-                segments.append("".join(cur))
-                segments.append("&")
-                cur = []
-                i += 1
-            continue
-        if ch == '|':
-            if i + 1 < n and command[i + 1] == '|':
-                segments.append("".join(cur))
-                segments.append("||")
-                cur = []
-                i += 2
-            else:
-                segments.append("".join(cur))
-                segments.append("|")
-                cur = []
-                i += 1
-            continue
-        cur.append(ch)
-        i += 1
-    if cur:
-        segments.append("".join(cur))
+        segments.append(command[start:match.start()])
+        start = cursor
+    segments.append(command[start:])
     return [
         s for s in (seg.strip() for seg in segments)
         if s and s not in _SEPARATOR_SEGMENTS

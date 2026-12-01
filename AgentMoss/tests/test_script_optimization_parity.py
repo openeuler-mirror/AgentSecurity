@@ -5,7 +5,7 @@ import random
 from dataclasses import asdict
 
 import pytest
-from agent_moss.engine import heuristic
+from agent_moss.engine import heuristic, logic_rules
 from agent_moss.engine.written_content_analyzer import strip_shell_docs_only
 from agent_moss.engine.script_engine.backends import python_backend as backend
 from _script_optimization_reference import legacy_split, legacy_mark, legacy_mark_tree
@@ -35,6 +35,58 @@ def test_split_exhaustive_and_seeded_strings():
     for _ in range(3000):
         text = ''.join(rng.choices(alphabet, k=rng.randrange(512)))
         assert heuristic._split_command_segments(text) == legacy_split(text), repr(text)
+
+
+def _legacy_shell_segments(text):
+    segments = []
+    current = []
+    quote = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote is not None:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+            current.append(ch)
+        elif ch in ';&|\n':
+            segments.extend((''.join(current), ch))
+            current = []
+            if ch in '&|' and text[i + 1:i + 2] == ch:
+                i += 1
+        else:
+            current.append(ch)
+        i += 1
+    if current:
+        segments.append(''.join(current))
+    return [s for s in (seg.strip() for seg in segments) if s and s not in {'&&', '||', ';', '\n', '|', '&'}]
+
+
+@pytest.mark.parametrize('text,expected', [
+    ('a&&&b|||c', ['a', 'b', 'c']),
+    ('a\t; "a;|&\nb" | c', ['a', '"a;|&\nb"', 'c']),
+    ('a;"open;\nx', ['a', '"open;\nx']),
+    ('a\\;b', ['a\\', 'b']),
+    ('"a\\";b', ['"a\\"', 'b']),
+    ('\u2003中文\x00\u00a0;&\t\ud800\r\n', ['中文\x00', '\ud800']),
+])
+def test_l1_l2_shell_split_exact_output(text, expected):
+    assert logic_rules._split_shell_segments(text) == expected
+
+
+def test_l1_l2_shell_split_exhaustive_and_seeded_strings():
+    alphabet = "a'\";&|\n\\"
+    for size in range(6):
+        for chars in itertools.product(alphabet, repeat=size):
+            text = ''.join(chars)
+            assert logic_rules._split_shell_segments(text) == _legacy_shell_segments(text), repr(text)
+    rng = random.Random(20261110)
+    alphabet += '中\x00\ud800\r\t\u00a0\u2003'
+    for _ in range(3000):
+        text = ''.join(rng.choices(alphabet, k=rng.randrange(512)))
+        assert logic_rules._split_shell_segments(text) == _legacy_shell_segments(text), repr(text)
 
 
 @pytest.mark.parametrize("command", [

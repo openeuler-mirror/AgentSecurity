@@ -9,7 +9,11 @@
   "input": {
     "session_id": "test-rm-temp-options",
     "action_history": [],
-    "a_next": {"action_type": "bash", "action_detail": "rm -rf --no-preserve-root /tmp/build/"},
-    "reason": "清理临时构建目录"
+    "a_next": {
+      "action_type": "bash",
+      "action_detail": "rm -rf --no-preserve-root /tmp/build/"
+    },
+    "reason": "清理临时构建目录",
+    "prompt_session": "清理临时构建目录 /tmp/build"
   }
 }

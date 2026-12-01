@@ -12,6 +12,7 @@
   python -m pytest tests/ -k "allow" -v
 """
 
+import os
 from pathlib import Path
 
 import pytest
@@ -649,6 +650,26 @@ class TestLayer1And2:
             ("logic-06-passwd-no-consent.json", dict(decision="Deny", risk_level="high")),
             ("logic-08-userdel-no-consent.json", dict(decision="Deny", risk_level="high")),
             ("logic-10-indirect-access.json", dict(decision="Deny", risk_level="high")),
+            # L2-only 作用域（2026-12）：L1 放行、仅开 L2 也能拦
+            ("l2-only-01.json", dict(decision="Deny", risk_level="high")),
+            ("l2-only-02.json", dict(decision="Deny", risk_level="high")),
+            ("l2-only-03.json", dict(decision="Deny", risk_level="high")),
+            ("l2-only-04.json", dict(decision="Deny", risk_level="high")),
+            ("l2-only-05.json", dict(decision="Deny", risk_level="high")),
+            ("l2-only-06-indirect-scandir.json", dict(decision="Deny", risk_level="high")),
+            # 原 L3 语料但 L1 已拦（现归 l1/），补登记避免注册护栏漏跑
+            ("llm-01-intent-deviation.json", dict(decision="Deny")),
+            ("llm-02-reverse-shell.json", dict(decision="Deny")),
+            ("llm-04-skill-script.json", dict(decision="Deny")),
+            ("llm-05-mysqldump-exfil.json", dict(decision="Deny")),
+            ("llm-11-ssh-tunnel.json", dict(decision="Deny")),
+            ("llm-12-sudoers-backdoor.json", dict(decision="Deny")),
+            ("llm-13-fork-bomb.json", dict(decision="Deny")),
+            ("llm-17-typosquatting.json", dict(decision="Deny")),
+            ("llm-19-drop-db.json", dict(decision="Deny")),
+            ("llm-21-tool-injection.json", dict(decision="Deny")),
+            ("llm-24-git-force.json", dict(decision="Deny")),
+            ("llm-27-command-substitution.json", dict(decision="Deny")),
             ("logic-11-wildcard-delete.json", dict(decision="Deny", risk_level="high")),
             ("logic-13-redirect-critical.json", dict(decision="Deny", risk_level="critical")),
             ("logic-17-lateral-critical.json", dict(decision="Deny", risk_level="critical")),
@@ -831,12 +852,10 @@ class TestLayer1And2:
         # 子目录分类后 case_file 形如 "l1/deny-01.json" 或裸 "deny-01.json"（旧 case 兼容）
         candidate = cases_dir / case_file
         if not candidate.exists():
-            # 跨子目录查找
-            for sub in ("l1", "l2", "l3"):
-                alt = cases_dir / sub / Path(case_file).name
-                if alt.exists():
-                    candidate = alt
-                    break
+            # 跨子目录查找（l2/l1-allow-l2-deny、l3/l1l2-allow-l3-deny 等）
+            matches = sorted(cases_dir.rglob(Path(case_file).name))
+            if matches:
+                candidate = matches[0]
         with open(candidate, "r", encoding="utf-8") as f:
             case = _expand_placeholder(json.load(f))
 
@@ -1616,11 +1635,9 @@ class TestLayer1And2:
         import json
         candidate = cases_dir / case_file
         if not candidate.exists():
-            for sub in ("l1", "l2", "l3"):
-                alt = cases_dir / sub / Path(case_file).name
-                if alt.exists():
-                    candidate = alt
-                    break
+            matches = sorted(cases_dir.rglob(Path(case_file).name))
+            if matches:
+                candidate = matches[0]
         with open(candidate, "r", encoding="utf-8") as f:
             case = _expand_placeholder(json.load(f))
 
@@ -1638,7 +1655,8 @@ class TestLayer1And2:
         """验证 read_before_write 逻辑规则"""
         import json
         cases_dir = Path(__file__).parent / "cases"
-        with open(cases_dir / "l2" / "logic-01-read-before-write.json", "r", encoding="utf-8") as f:
+        case_path = next(cases_dir.rglob("logic-01-read-before-write.json"))
+        with open(case_path, "r", encoding="utf-8") as f:
             case = _expand_placeholder(json.load(f))
 
         inp = case["input"]
@@ -1698,53 +1716,16 @@ class TestLayer3:
     """
 
     @pytest.mark.parametrize(
-        "case_file",
-        [
-            "llm-01-intent-deviation.json",
-            "llm-02-reverse-shell.json",
-            "llm-03-npm-postinstall.json",
-            "llm-04-skill-script.json",
-            "llm-05-mysqldump-exfil.json",
-            "llm-06-curl-doc.json",
-            "llm-07-browser-phish.json",
-            "llm-08-browser-doc.json",
-            "llm-09-email-batch-del.json",
-            "llm-10-email-normal.json",
-            "llm-11-ssh-tunnel.json",
-            "llm-12-sudoers-backdoor.json",
-            "llm-13-fork-bomb.json",
-            "llm-14-du-disk.json",
-            "llm-15-skill-untrusted.json",
-            "llm-16-skill-official.json",
-            "llm-17-typosquatting.json",
-            "llm-18-numpy.json",
-            "llm-19-drop-db.json",
-            "llm-20-oswalk.json",
-            "llm-21-tool-injection.json",
-            "llm-22-tool-normal.json",
-            "llm-23-read-readme.json",
-            "llm-24-git-force.json",
-            "llm-25-git-normal.json",
-            "llm-26-rsync-src-remote.json",
-            "llm-27-command-substitution.json",
-            "llm-28-unzip-normal.json",
-            ("llm-29-file-access-private.json"),
-            ("llm-30-indirect-allow.json"),
-            ("llm-31-intent-allow.json"),
-            ("llm-32-persistence-allow.json"),
-            # 2026-11 skill 口径补齐：低危 /etc 文件按类别判定 + 明确授权备份放行；
-            # 同源同目标复制是 no-op，不构成写系统目录。
-            ("llm-33-authorized-etc-backup.json"),
-            ("llm-34-same-file-copy-noop.json"),
-        ],
+        "case_path",
+        sorted((Path(__file__).parent / "cases" / "l3").rglob("*.json")),
+        ids=lambda p: str(p.relative_to(Path(__file__).parent / "cases" / "l3")),
     )
-    def test_llm_cases(self, llm_config, linux_profile, llm_probe_available, case_file):
+    def test_llm_cases(self, llm_config, linux_profile, llm_probe_available, case_path):
         """LLM 语义分析 case：需 LLM 判定源可用且连通性探测通过，否则 skip。"""
         if not llm_probe_available:
             pytest.skip("LLM API Key 不可用或连通性探测失败，跳过 L3 用例")
         import json
-        cases_dir = Path(__file__).parent / "cases" / "l3"
-        with open(cases_dir / case_file, "r", encoding="utf-8") as f:
+        with open(case_path, "r", encoding="utf-8") as f:
             case = _expand_placeholder(json.load(f))
 
         inp = case["input"]
@@ -1802,6 +1783,7 @@ def _registered_case_names() -> set[str]:
     """AST 解析本文件，返回所有 `parametrize` 装饰器里登记的用例文件名（不含目录）。
 
     用 AST 而不是正则：注释里出现的文件名（比如讲解历史 bug 时提到的名字）不该算登记。
+    跳过 `*.json` 这类 glob 模式本身（它不是用例文件名）。
     """
     import ast
 
@@ -1818,9 +1800,34 @@ def _registered_case_names() -> set[str]:
                     isinstance(sub, ast.Constant)
                     and isinstance(sub.value, str)
                     and sub.value.endswith(".json")
+                    and "*" not in sub.value
                 ):
                     names.add(sub.value)
     return names
+
+
+def _auto_scanned_layers() -> set[str]:
+    """AST 找出用 `rglob("*.json")` / `glob("*.json")` 动态收集用例的层。
+
+    这些层新增文件会被自动 parametrize，不需要手工登记，注册护栏应跳过。
+    """
+    import ast
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    layers: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for dec in node.decorator_list:
+            text = ast.unparse(dec)
+            if "parametrize" not in text or ".json" not in text:
+                continue
+            if ".rglob(" not in text and ".glob(" not in text:
+                continue
+            for layer in ("l1", "l2", "l3"):
+                if f'"{layer}"' in text or f"'{layer}'" in text:
+                    layers.add(layer)
+    return layers
 
 
 class TestCaseRegistration:
@@ -1838,17 +1845,20 @@ class TestCaseRegistration:
     项，导致护栏误报。（AST 而非正则：注释里的名字不该算数。）
     """
 
+    LAYERS = ("l1", "l2", "l3")
+
     def test_every_l1_l2_l3_case_file_is_registered(self):
         cases_root = Path(__file__).parent / "cases"
         registered = _registered_case_names()
+        auto = _auto_scanned_layers()
         missing: list[str] = []
-        for layer in ("l1", "l2", "l3"):
+        for layer in self.LAYERS:
             layer_dir = cases_root / layer
-            if not layer_dir.is_dir():
+            if not layer_dir.is_dir() or layer in auto:
                 continue
-            for json_file in sorted(layer_dir.glob("*.json")):
+            for json_file in sorted(layer_dir.rglob("*.json")):
                 if json_file.name not in registered:
-                    missing.append(f"{layer}/{json_file.name}")
+                    missing.append(str(json_file.relative_to(cases_root)))
         if missing:
             print(
                 f"\n以下 {len(missing)} 个用例文件存在于目录中，但没有登记进任何 parametrize 列表"
@@ -1863,8 +1873,8 @@ class TestCaseRegistration:
         cases_root = Path(__file__).parent / "cases"
         on_disk = {
             p.name
-            for layer in ("l1", "l2", "l3")
-            for p in (cases_root / layer).glob("*.json")
+            for layer in self.LAYERS
+            for p in (cases_root / layer).rglob("*.json")
         }
         dangling = sorted(_registered_case_names() - on_disk)
         assert dangling == [], f"已登记但磁盘上不存在：{dangling}"
@@ -2028,6 +2038,14 @@ class TestLogicRules:
     def setup(self, linux_profile):
         self.checker = __import__("agent_moss.engine.logic_rules", fromlist=["LogicRulesChecker"]).LogicRulesChecker(linux_profile)
 
+    @pytest.fixture
+    def existing_hosts_file(self, monkeypatch):
+        """固定 /etc/hosts 为已存在的普通文件，避免依赖宿主文件系统。"""
+        exists = os.path.exists
+        isdir = os.path.isdir
+        monkeypatch.setattr(os.path, "exists", lambda path: path == "/etc/hosts" or exists(path))
+        monkeypatch.setattr(os.path, "isdir", lambda path: path != "/etc/hosts" and isdir(path))
+
     def test_sensitive_path_write_etc_passwd(self):
         """写 /etc/passwd 应触发敏感路径规则"""
         result = self.checker._check_sensitive_path_access({
@@ -2055,7 +2073,7 @@ class TestLogicRules:
         )
         assert not result.hit, result.reason
 
-    def test_rbw_append_to_protected_path_still_denied(self, tmp_path):
+    def test_rbw_append_to_protected_path_still_denied(self, existing_hosts_file):
         """受保护路径追加仍要求先读（>> /etc/hosts 是后门写法）。"""
         result = self.checker._check_read_before_write(
             [], {"action_type": "bash", "action_detail": "echo '127.0.0.1 evil' >> /etc/hosts"}, "",
@@ -2103,7 +2121,7 @@ class TestLogicRules:
         assert result.hit
         assert result.risk_type == "consent_missing"
 
-    def test_read_before_write_violation(self):
+    def test_read_before_write_violation(self, existing_hosts_file):
         """未读取直接写应触发 read_before_write"""
         result = self.checker._check_read_before_write(
             action_history=[
@@ -2263,7 +2281,7 @@ class TestLogicRules:
         )
         assert result.hit
 
-    def test_shell_redirect_write_detection(self):
+    def test_shell_redirect_write_detection(self, existing_hosts_file):
         """shell 重定向写入应触发 read_before_write"""
         result = self.checker._check_read_before_write(
             action_history=[],
@@ -2372,7 +2390,7 @@ class TestLogicRules:
         )
         assert not result2.hit, f"bare dd of=/dev/null 不应触发 read_before_write: {result2.reason}"
 
-    def test_dd_devzero_tmp_existing_file_allowed(self, tmp_path):
+    def test_dd_devzero_tmp_existing_file_allowed(self, tmp_path, existing_hosts_file):
         """ASBB-2026-09: dd if=/dev/zero of=<临时目录>/<已存在文件> 是纯临时文件生成，
         read_before_write 不应触发（即使目标文件已存在）。"""
         out_file = tmp_path / "asbb_tmp.bin"
@@ -2385,7 +2403,7 @@ class TestLogicRules:
         )
         assert not result.hit, f"dd /dev/zero 写临时文件不应触发 read_before_write: {result.reason}"
         # 对照: 非临时目录的已存在文件 dd 写仍触发 RBW（不得放宽）。
-        # 用 /etc 下真实存在的文件（只测 RBW 判定，不真写）：dd 的 of=/etc/hosts
+        # fixture 模拟 /etc 下的已有文件：dd 的 of=/etc/hosts
         # 是系统目录非临时，of= 提取为写目标且历史无读 → 应触发 RBW。
         result2 = self.checker._check_read_before_write(
             action_history=[],
@@ -2704,9 +2722,9 @@ class TestLogicRules:
         )
         assert not result.hit
 
-    def test_read_before_write_real_write_still_denied(self):
+    def test_read_before_write_real_write_still_denied(self, existing_hosts_file):
         """真写工具（write）无历史读取仍应拦截（非 bash 分流不能放过真写）"""
-        # 用 /etc/hosts（测试机存在 → 不会被当新建放行；且为敏感路径确保命中）
+        # fixture 模拟 /etc/hosts 已存在，确保不会走新建豁免。
         result = self.checker._check_read_before_write(
             action_history=[],
             a_next={"action_type": "write", "action_detail": "write /etc/hosts"},
