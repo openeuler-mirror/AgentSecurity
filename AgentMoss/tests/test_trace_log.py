@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 import pytest
@@ -80,6 +81,18 @@ def test_long_field_truncated(trace_file, monkeypatch):
     record = _lines(trace_file)[0]
     assert "truncated" in record["prompt"]
     assert len(record["prompt"]) < trace_log._MAX_FIELD_CHARS + 200
+
+
+def test_rotation_limits_configurable(trace_file, monkeypatch):
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_BYTES", "12345")
+    monkeypatch.setenv("AGENT_MOSS_TRACE_BACKUP_COUNT", "7")
+    trace_log.reset_for_tests()
+    trace_log.trace_full("request", action_type="bash")
+    handlers = logging.getLogger("agent_moss.trace").handlers
+    handler = next(h for h in handlers if hasattr(h, "maxBytes"))
+    assert handler.maxBytes == 12345
+    assert handler.backupCount == 7
 
 
 def test_invalid_level_falls_back_to_summary(trace_file, monkeypatch):

@@ -155,6 +155,8 @@ class AgentExtensions:
                 risk_level=p["risk_level"],
                 risk_type=p["risk_type"],
                 reason=p["reason"],
+                shell_only=bool(p.get("shell_only", False)),
+                resolve_dotdot=bool(p.get("resolve_dotdot", False)),
             ))
 
         # extra_injection_keywords: dict → InjectionKeyword

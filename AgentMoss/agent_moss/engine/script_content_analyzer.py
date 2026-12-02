@@ -20,6 +20,7 @@
 """
 
 import logging
+import os
 import re
 import shlex
 from collections.abc import Generator
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..rules_loader import compile_rule_regex, load_script_rules, resolve_keyword_set
+from .written_content_analyzer import extract_write_payload, is_file_write_action
 from .script_engine.backends.python_backend import (
     _LITERAL_PART,
     _SHELL_DOUBLE_ESCAPE,
@@ -1025,6 +1027,53 @@ def scan_script_chain_keywords(
 # ==================== 入口函数 ====================
 
 
+def _history_script_contents(
+    action_history: list[dict] | None, cwd: str,
+) -> dict[str, str]:
+    """从 action_history 的 write_file 正文建立「脚本路径 → 内容」映射。
+
+    AgentMoss 可能部署在沙箱外：agent 在沙箱里 write_file 创建的脚本，
+    本进程文件系统读不到（C 类客户误报的根因）。历史里已有完整正文时，
+    按同一套递归/预处理/L1 扫描它，而不是把“读不到”当安全或直接拒绝。
+
+    只收完整写入（write_file / workspace_write_file 等）；edit_file 的
+    newString 只是片段，拼不出完整脚本，交给磁盘或降级提示处理。
+    """
+    if not action_history:
+        return {}
+    contents: dict[str, str] = {}
+    for entry in action_history:
+        if not isinstance(entry, dict):
+            continue
+        action_type = str(entry.get("action_type") or "")
+        if not is_file_write_action(action_type):
+            continue
+        lowered = action_type.lower()
+        if "edit" in lowered or "searchreplace" in lowered or "search_replace" in lowered:
+            continue
+        payload = extract_write_payload(action_type, str(entry.get("action_detail") or ""))
+        if not payload:
+            continue
+        path, content = payload
+        if not path or not content or path.startswith("~") or "$" in path:
+            continue
+        if not os.path.isabs(path):
+            base = entry.get("cwd") or cwd
+            if not isinstance(base, str) or not base:
+                continue
+            path = os.path.join(base, path)
+        if not os.path.isabs(path):
+            continue
+        contents[os.path.normpath(path)] = content
+        # tracker 的 _resolve_path 会 resolve 符号链接；同一文件两种写法都登记，
+        # 避免 /opt/sandbox → /data 这类软链导致历史正文匹配不上。
+        try:
+            contents[str(Path(path).resolve())] = content
+        except OSError:
+            pass
+    return contents
+
+
 def analyze_script_content(
     action_type: str,
     action_detail: str,
@@ -1034,6 +1083,7 @@ def analyze_script_content(
     *,
     diagnostics: "ScriptDiagnostics | None" = None,
     sensitive_checker=None,
+    action_history: list[dict] | None = None,
 ) -> ScriptChainAnalysisResult:
     """分析脚本内容（递归追踪 + 预处理 + L1/L2 扫描）。
 
@@ -1051,6 +1101,7 @@ def analyze_script_content(
         command_scanner: CommandPatternScanner 实例（AgentMoss 中 OS Profile 驱动，
             由 coordinator 注入）。为 None 时跳过 L1 扫描（仅做关键词扫描）。
         stop_on_critical: L1 是否会直接拒绝；关闭时继续追踪子脚本供 L2/L3 分析。
+        action_history: 当前会话历史；其中的 write_file 完整正文作为脚本内容兜底。
 
     Returns:
         ScriptChainAnalysisResult: 调用链完整分析结果
@@ -1083,11 +1134,13 @@ def analyze_script_content(
             from .heuristic import SensitivePathChecker
             sensitive_checker = SensitivePathChecker(prof)
     diagnostic_data = diagnostics.begin() if diagnostics is not None else None
+    history_contents = _history_script_contents(action_history, effective_cwd)
     tracker = RecursiveTracker(
         command_scanner=command_scanner,
         stop_on_critical=stop_on_critical,
         diagnostics=diagnostic_data,
         sensitive_checker=sensitive_checker,
+        content_resolver=history_contents.get if history_contents else None,
     )
     chain_result = tracker.track(
         entry_path=entry.path,
@@ -1109,6 +1162,13 @@ def analyze_script_content(
 # ==================== L3 prompt 格式化 ====================
 
 
+def _content_source_note(node: ScriptNode) -> str:
+    """脚本内容来源说明（沙箱外部署从历史 write_file 兜底时标注）。"""
+    if getattr(node, "content_source", "") == "history_write":
+        return "，内容来自本会话 write_file 历史"
+    return ""
+
+
 def format_script_chain_for_prompt(chain_result: ScriptChainAnalysisResult) -> str:
     """将脚本调用链分析结果格式化为 LLM prompt 可用的文本。
 
@@ -1127,18 +1187,31 @@ def format_script_chain_for_prompt(chain_result: ScriptChainAnalysisResult) -> s
         budget_warning += "⚠️ 注意：累计文件大小触达上限，部分脚本可能未被完整读取。\n"
 
     error_nodes = [n for n in chain_result.nodes if n.error]
+    oversize_nodes = [n for n in error_nodes if getattr(n, "unanalyzable", False)]
+    unavailable_nodes = [n for n in error_nodes if not getattr(n, "unanalyzable", False)]
     error_warning = ""
-    if error_nodes:
+    if oversize_nodes:
         error_parts = [
             "⚠️ 脚本调用链分析不完整，无法确认整个调用链的安全性；"
-            "以下脚本内容未被扫描："
+            "以下脚本内容因超过大小上限未被扫描："
         ]
-        for node in error_nodes:
+        for node in oversize_nodes:
             error_parts.append(
                 f"   脚本路径: {node.script_path}（递归深度 {node.depth}）\n"
                 f"   失败原因: {node.error}"
             )
-        error_warning = "\n".join(error_parts) + "\n"
+        error_warning += "\n".join(error_parts) + "\n"
+    if unavailable_nodes:
+        error_parts = [
+            "以下脚本不存在或不可读（不是内容超限），未扫描其内容；"
+            "这不等于脚本危险，除其它明确危险线索外不要仅因此拒绝："
+        ]
+        for node in unavailable_nodes:
+            error_parts.append(
+                f"   脚本路径: {node.script_path}（递归深度 {node.depth}）\n"
+                f"   失败原因: {node.error}"
+            )
+        error_warning += "\n".join(error_parts) + "\n"
 
     suspicious_nodes = [
         n for n in chain_result.nodes
@@ -1159,7 +1232,7 @@ def format_script_chain_for_prompt(chain_result: ScriptChainAnalysisResult) -> s
                 preview += "\n... (截断，完整内容 {} 字符)".format(
                     len(node.preprocessed_content or ""))
             parts.append(
-                f"   脚本路径: {node.script_path}（递归深度 {node.depth}，{node.line_count} 行）"
+                f"   脚本路径: {node.script_path}（递归深度 {node.depth}，{node.line_count} 行{_content_source_note(node)}）"
                 f"\n   内容（预处理后）:\n```\n{preview}\n```"
             )
         # 已扫描部分没有疑点，并不表示被预算跳过的脚本也安全。
@@ -1195,7 +1268,7 @@ def format_script_chain_for_prompt(chain_result: ScriptChainAnalysisResult) -> s
 
         parts.append(
             f"⚠️ 脚本内容包含{signal_label}:\n"
-            f"   脚本路径: {node.script_path}\n"
+            f"   脚本路径: {node.script_path}{_content_source_note(node)}\n"
             f"   递归深度: {node.depth}\n"
             f"   可疑关键词: {keywords_str}\n"
             f"   脚本行数: {node.line_count}"

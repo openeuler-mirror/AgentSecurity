@@ -308,7 +308,7 @@ def is_temp_build_target(target: str, os_type: str = "") -> bool:
     判定只基于字符串路径段（不 realpath / 不读文件系统）：
       - `./build`、`build/*`、`/opt/sandbox/x/build` → 命中；
       - `../build`、`~/build`、`$BUILD_DIR/*`、`/etc/build` → 不命中；
-      - `bin`/`obj`/`pkg`/`vendor` 不在默认集合，`result`/`_t` 需环境变量追加。
+      - `bin`/`obj`/`pkg`/`vendor` 不在默认集合，`_t` 等需环境变量追加。
     """
     raw = (target or "").strip()
     if not raw:
@@ -476,7 +476,20 @@ def _is_media_cleanup_in_workdir(text: str) -> bool:
     return found
 
 
-def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
+def _is_under_cwd_result(target: str, cwd: str) -> bool:
+    """目标是否位于 cwd 所在的 result 产物目录内（不全局豁免 result）。"""
+    if not cwd:
+        return False
+    normalized = target.replace("\\", "/")
+    cwd_norm = cwd.replace("\\", "/").rstrip("/")
+    parts = [p for p in cwd_norm.split("/") if p]
+    if "result" not in parts:
+        return False
+    root = "/" + "/".join(parts[:parts.index("result") + 1])
+    return normalized == root or normalized.startswith(root + "/")
+
+
+def is_build_artifact_cleanup(action_detail: str, os_type: str = "", cwd: str = "") -> bool:
     """是否为“构建/临时目录清理”的 rm 命令（可为 L1 rm 规则提供豁免）。
 
     规则（2026-11 客户误报修复，对应 DECISION_PRINCIPLES「构建产物清理豁免」）：
@@ -497,9 +510,18 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
         return True
     found_rm = False
     targets: list[str] = []
+    current_dir = ""
     for seg in _split_shell_segments(text):
         s = seg.strip()
         if not s:
+            continue
+        # 相对 rm 目标按同一命令串里最近的 cd 目录解析；不做 realpath。
+        if re.match(r"^cd\s+", s):
+            cd_parts = s.split(None, 1)
+            if len(cd_parts) == 2:
+                candidate = cd_parts[1].strip().strip("'\"")
+                if candidate and not candidate.startswith("-") and "$" not in candidate and "`" not in candidate:
+                    current_dir = candidate
             continue
         has_rm, seg_targets = _rm_segment_targets(s)
         if not has_rm:
@@ -507,10 +529,17 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
         if seg_targets is None:
             return False
         found_rm = True
-        targets.extend(seg_targets)
+        for target in seg_targets:
+            if current_dir and not target.startswith("/"):
+                target = current_dir.rstrip("/") + "/" + target
+            targets.append(target)
     if not found_rm or not targets:
         return False
-    return all(is_temp_build_target(t, os_type) for t in targets)
+    result_context = current_dir or cwd
+    return all(
+        is_temp_build_target(t, os_type) or _is_under_cwd_result(t, result_context)
+        for t in targets
+    )
 
 
 def _intent_categories(text: str) -> set[str]:

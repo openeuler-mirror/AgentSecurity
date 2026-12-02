@@ -347,6 +347,9 @@ class AgentMossBot:
                 # L1 关闭时继续追踪子脚本（不因 critical 短路），线索留给 L2/L3。
                 stop_on_critical=heuristic_enabled,
                 diagnostics=script_diagnostics,
+                # 沙箱外部署：本进程读不到 agent 在沙箱里 write_file 创建的脚本，
+                # 用本会话历史里的完整正文兜底扫描（读不到才降级，不硬拒）。
+                action_history=action_history,
             )
             # ⚠️ 「脚本存在但内容读不了」（超过大小上限 / 权限）**不能当安全放行**：
             # 否则把恶意脚本用注释撑到 2MB 就能让整个内容扫描静默跳过（实测
