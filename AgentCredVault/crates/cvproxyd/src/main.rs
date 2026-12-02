@@ -1,0 +1,302 @@
+//! cvproxyd binary: startup, listeners, shutdown.
+
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use tokio::net::TcpListener;
+
+use cvproxyd::admin;
+use cvproxyd::capture::{self, Iptables};
+use cvproxyd::config::{self, Settings};
+use cvproxyd::credential::{self, Ctx, Runtime, StoreClient};
+use cvproxyd::ingress;
+use cvproxyd::log;
+use cvproxyd::proxy;
+use cvproxyd::trust;
+
+#[derive(Parser)]
+#[command(name = "cvproxyd", version, about = "credential-isolation daemon")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the daemon (one instance per machine)
+    Run(RunArgs),
+    /// Remove the netfilter capture rules installed by the daemon
+    ///
+    /// This is the only operation that removes the rules: stop and crash keep
+    /// them so traffic cannot bypass the proxy while it is down.
+    UninstallCapture,
+}
+
+/// The only bootstrap input on the command line is the config file path.
+/// Every parameter comes from that file or a built-in default; environment
+/// variables are not a source.
+#[derive(Args)]
+struct RunArgs {
+    /// JSON file with bootstrap parameters
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+impl RunArgs {
+    fn settings(&self) -> Result<Settings> {
+        let (file, used) = config::load(
+            self.config.as_deref(),
+            Path::new(config::DEFAULT_CONFIG_FILE),
+        )?;
+        if let Some(path) = used {
+            eprintln!("cvproxyd: bootstrap config {}", path.display());
+        }
+        Settings::resolve(file)
+    }
+}
+
+fn main() -> Result<()> {
+    // Single compiled-in provider for rustls when only `ring` is enabled.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Run(args) => run_daemon(args),
+        Command::UninstallCapture => {
+            capture::uninstall(&Iptables).context("uninstall netfilter capture rules")?;
+            eprintln!("cvproxyd: capture rules removed");
+            Ok(())
+        }
+    }
+}
+
+#[tokio::main]
+async fn run_daemon(args: RunArgs) -> Result<()> {
+    log::init(log::Level::Info);
+    // Bootstrap parameters are resolved before the lock and before the vault is
+    // touched: a bad config file must fail without side effects.
+    let settings = args.settings()?;
+    // One daemon per machine: the lock file is fixed, not derived from any
+    // per-deployment path.
+    let _lock = DaemonLock::acquire(Path::new(DEFAULT_LOCK_FILE))?;
+
+    let store = Arc::new(
+        StoreClient::connect_with_retry(
+            &settings.store_socket,
+            std::time::Duration::from_millis(settings.store_wait_ms),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "cvstore not reachable at {} (start cvstore first)",
+                settings.store_socket.display()
+            )
+        })?,
+    );
+
+    // The daemon's own configuration plus every credential in the vault.
+    // The listener comes from the bootstrap settings, not from this file. A
+    // missing configuration file is created as the default skeleton; anything
+    // the model rejects refuses startup.
+    let state_path = PathBuf::from(DEFAULT_STATE_FILE);
+    let daemon_config = config::daemon_config_load_or_create(&state_path)?;
+    let credentials = credential::load_credentials(&store).await?;
+
+    // The MITM CA is provisioned by the deployment and loaded from files.
+    // An inline CA in daemon.json is accepted only as a legacy fallback.
+    let (ca_material, ca_cert_file, ca_key_file) =
+        match (&settings.ca_cert_file, &settings.ca_key_file) {
+            (Some(cert), Some(key)) => (
+                trust::load_ca(cert, key).context("load MITM CA")?,
+                Some(cert.clone()),
+                Some(key.clone()),
+            ),
+            (None, None) => match daemon_config.ca.as_ref() {
+                Some(m) => {
+                    eprintln!(
+                        "cvproxyd: warning: using the legacy inline CA from {}; \
+                         provision ca_cert_file/ca_key_file and remove it",
+                        state_path.display()
+                    );
+                    (
+                        trust::CaPem {
+                            cert: m.cert.clone(),
+                            key: m.key.clone(),
+                        },
+                        None,
+                        None,
+                    )
+                }
+                None => bail!(
+                    "no MITM CA configured: set ca_cert_file and ca_key_file in the \
+                     bootstrap config"
+                ),
+            },
+            _ => unreachable!("Settings::resolve enforces the pair"),
+        };
+    eprintln!(
+        "cvproxyd: loaded {} credential(s), CA configured",
+        credentials.len()
+    );
+
+    // Transparent capture is the only data-plane ingress. The listen address is
+    // a bootstrap input: the daemon reads it at startup and fails if the port
+    // is taken. Capture parameters were validated while the bootstrap settings
+    // were resolved; the rules are installed after every other fallible
+    // startup step.
+    let listen = settings.listen_transparent;
+    let capture_cfg = settings.capture.as_ref();
+    let transparent_listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("bind transparent listener {listen}"))?;
+
+    // The MITM signer is process-scoped and independent of the credential
+    // snapshot: build it once here and hand it to the data plane. The CA state
+    // is retained only for management-plane reporting and validation.
+    let mitm = Arc::new(trust::Mitm::new(&ca_material).context("build MITM signer")?);
+    let ca_state = trust::CaState {
+        ca: ca_material,
+        cert_file: ca_cert_file,
+        key_file: ca_key_file,
+    };
+    let rt = Runtime::build(credentials, settings.upstream_ca.clone()).context("build runtime")?;
+    let shared = credential::shared(rt);
+
+    let ctx = Ctx::new(
+        shared.clone(),
+        store.clone(),
+        state_path,
+        listen.to_string(),
+    );
+    // Bind before capture installation: a daemon without a management plane
+    // must fail to start, not keep serving. The accept loop then runs as a
+    // background task.
+    let _management_task =
+        admin::spawn_management_plane(&settings, ctx.clone(), Some(Arc::new(ca_state)))
+            .context("management plane")?;
+
+    // Netfilter capture rules are owned by the daemon: validate, install,
+    // verify. A failure refuses startup. Normal exit (and unwinding) removes
+    // them; a hard kill is cleaned up by the process reaper
+    // (`cvproxyd-supervisor` or systemd `ExecStopPost`).
+    let mut capture_guard = capture_cfg.map(|_| CaptureGuard::armed());
+    if let Some(capture_cfg) = capture_cfg {
+        capture::install(capture_cfg, &Iptables).context("install netfilter capture rules")?;
+        eprintln!(
+            "cvproxyd: capture {} from {} on {} -> {}",
+            capture_cfg.subnet(),
+            capture_cfg.interface(),
+            capture_cfg.listen(),
+            capture_cfg.dnat_target()
+        );
+    } else {
+        eprintln!(
+            "cvproxyd: warning: bootstrap config has no capture section; \
+             netfilter is unchanged and only redirected connections reach {listen}"
+        );
+    }
+
+    eprintln!(
+        "cvproxyd: transparent capture {listen}; store {}",
+        settings.store_socket.display()
+    );
+    let plane = Arc::new(proxy::DataPlane::new(shared, Some(mitm), "transparent"));
+    tokio::spawn(async move { ingress::run_transparent(transparent_listener, plane).await });
+
+    shutdown_signal().await;
+    if let Some(guard) = capture_guard.as_mut() {
+        guard.cleanup();
+    }
+    eprintln!("cvproxyd: shutting down");
+    Ok(())
+}
+
+/// Removes the capture rules when the daemon exits.
+///
+/// Armed only when this run has a capture section. `Drop` covers early returns
+/// and unwinding panics; `cleanup` is called explicitly on the normal shutdown
+/// path. A hard kill (SIGKILL/OOM/segfault, or `process::exit`) bypasses this
+/// guard and is covered by the process reaper.
+struct CaptureGuard {
+    active: bool,
+}
+
+impl CaptureGuard {
+    fn armed() -> CaptureGuard {
+        CaptureGuard { active: true }
+    }
+
+    fn cleanup(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        match capture::uninstall(&Iptables) {
+            Ok(()) => eprintln!("cvproxyd: capture rules removed"),
+            Err(e) => eprintln!("cvproxyd: failed to remove capture rules: {e:#}"),
+        }
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+/// The daemon is unique per machine; this file is not derived from any
+/// per-deployment path.
+const DEFAULT_LOCK_FILE: &str = "/run/credsvault/cvproxyd.lock";
+/// Where the daemon keeps its own configuration (CA material). Location and
+/// format are implementation details (design §4.2.4).
+const DEFAULT_STATE_FILE: &str = "/var/lib/credsvault/daemon.json";
+
+/// `flock` on the global lock file; a second daemon exits before touching the
+/// store.
+struct DaemonLock {
+    _file: std::fs::File,
+}
+
+impl DaemonLock {
+    fn acquire(path: &Path) -> Result<DaemonLock> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("open lock {}", path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            bail!(
+                "another cvproxyd is running (lock {} is held)",
+                path.display()
+            );
+        }
+        Ok(DaemonLock { _file: file })
+    }
+}

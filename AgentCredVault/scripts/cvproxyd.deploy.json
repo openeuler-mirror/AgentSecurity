@@ -1,0 +1,12 @@
+{
+  "store_socket": "/run/cvstore/store.sock",
+  "mgmt_socket": "/run/credsvault/mgmt.sock",
+  "ca_cert_file": "/etc/credsvault/tls/ca.crt",
+  "ca_key_file": "/etc/credsvault/tls/ca.key",
+  "listen_transparent": "0.0.0.0:4100",
+  "capture": {
+    "interface": "cni-conch0",
+    "subnet": "10.12.0.0/20",
+    "gateway": "10.12.0.1"
+  }
+}

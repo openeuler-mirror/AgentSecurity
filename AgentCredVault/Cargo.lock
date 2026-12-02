@@ -215,28 +215,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
-name = "credclient"
+name = "cvclient"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "credproxyd",
- "credstore",
- "libc",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
 [[package]]
-name = "credproxyd"
+name = "cvproxyd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
  "bytes",
  "clap",
- "credstore",
  "globset",
  "http-body-util",
  "hyper",
@@ -248,7 +243,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -256,14 +251,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "credstore"
+name = "cvstore"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "libc",
+ "serde",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -313,12 +309,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "fastrand"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "find-msvc-tools"
@@ -536,12 +526,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "linux-raw-sys"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lock_api"
@@ -779,19 +763,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustix"
-version = "1.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
-dependencies = [
- "bitflags",
- "errno",
- "libc",
- "linux-raw-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "rustls"
 version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -971,19 +942,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.3",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
