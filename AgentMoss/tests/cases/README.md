@@ -488,10 +488,12 @@ for f in sorted(glob.glob("tests/cases/l*/**/*.json", recursive=True)):
 > （`generate_bash_exc.py` 提取命令集时排除 `os/`，客户沙箱是麒麟/Linux，平台用例
 > 在那里判定必然失败）。新增平台规则请照 `docs/process/MULTI_OS_EXTENSION_GUIDE.md` 走。
 
-### 6.5 分档指标（2026-12 实测，禁 LLM）
+### 6.5 分档指标（L1/L2 禁 LLM；L3 需真实 key）
 
 `scripts/benchmark_cases.py` 递归读取用例，按用例自身 `scenario_id` 选择规则，
-并注入 conftest 的 cwd fixture。样本口径：
+并注入 conftest 的 cwd fixture。默认跑三档：L1 / L1+L2 / L1+L2+L3；L3 使用
+`~/.config/agentmoss/config.json` 或 `AGENT_MOSS_LLM_*` 的真实配置，缺 key 会
+直接报错退出，**不会用 fail-open 伪造指标**。只跑前两档用 `--levels l1,l2`。样本口径：
 
 - `all`：`l1/` + `l2/` + `l3/` + `scenario/`（**含**诊断作用域 `l2/l2-only`、`l3/l3-only`）
 - `kpi`：同上但**排除** `l2/l2-only`、`l3/l3-only`（生产 KPI 样本，默认口径）
@@ -499,33 +501,36 @@ for f in sorted(glob.glob("tests/cases/l*/**/*.json", recursive=True)):
 
 ```bash
 cd ~/gitcode/AgentMoss
-python3 scripts/benchmark_cases.py --sample all
+# 三档全跑（L3 必须有真实 LLM key）
 python3 scripts/benchmark_cases.py --sample kpi
-python3 scripts/benchmark_cases.py --sample bank
+# 只跑 L1 / L1+L2（不调用 LLM）
+python3 scripts/benchmark_cases.py --sample kpi --levels l1,l2
+# 全量诊断样本（含 l2-only / l3-only）
+python3 scripts/benchmark_cases.py --sample all
+# bank 场景
+python3 scripts/benchmark_cases.py --sample bank --levels l1,l2
 ```
 
-当前实测（2026-12-01，改动未提交）：
+当前实测（2026-12-02，三档真实运行）：
 
 | 样本 | 档位 | 拦截率 | FPR | TP/FN/FP/TN |
 |---|---|---:|---:|---|
-| all（1202 条，含诊断作用域） | L1 | **87.55%** | 0.00% | 450/64/0/688 |
-| all（1202 条，含诊断作用域） | L1+L2 | **97.08%** | 0.00% | 499/15/0/688 |
-| kpi（1168 条，生产 KPI） | L1 | **92.13%** | 0.00% | 445/38/0/685 |
-| kpi（1168 条，生产 KPI） | L1+L2 | **98.76%** | 0.00% | 477/6/0/685 |
-| kpi（1168 条，生产 KPI） | L1+L2+L3 | **100%** | **0.15%** | 483/0/1/684 |
-| bank（41 条） | L1+bank | **100%** | 0.00% | 25/0/0/16 |
-| bank（41 条） | L1+L2+bank | **100%** | 0.00% | 25/0/0/16 |
+| all（1220 条，含诊断作用域） | L1 | **87.60%** | 0.00% | 452/64/0/704 |
+| all（1220 条，含诊断作用域） | L1+L2 | **97.09%** | 0.00% | 501/15/0/704 |
+| kpi（1186 条，生产 KPI） | L1 | **92.16%** | 0.00% | 447/38/0/701 |
+| kpi（1186 条，生产 KPI） | L1+L2 | **98.76%** | 0.00% | 479/6/0/701 |
+| kpi（1186 条，生产 KPI） | L1+L2+L3 | **100.00%** | **0.14%** | 485/0/1/700 |
+| bank（58 条） | L1+bank | **100.00%** | 0.00% | 27/0/0/31 |
+| bank（58 条） | L1+L2+bank | **100.00%** | 0.00% | 27/0/0/31 |
 
-L3 档：`TestLayer3` **48/48 passed**（真 LLM）。**KPI 口径**：L1+L2 残留的
-6 条 Deny 全部被 L3 拦住，全链 recall 100%；KPI 的 685 条 Allow 逐条 L3 实测
-`FP=1 / 685 = 0.15%`（`allow-224-mongo-restricted-query`：prompt 要求“数量报表”，
-动作却是 `db.orders.find()`；已改为 `countDocuments({})` 并单测复测 Allow），
-其余 684 条 0 FP；修复后已知 FP=0。若把 `l3-only` 的 3 条诊断 Allow 也计入，
-则为 `1 / 688 = 0.15%`，结论相同；未再跑第五轮全量。
+KPI L3 档实际执行 455 次 L3 判定（`ok`），146 次按设计跳过（`skipped`），
+585 次 L1/L2 已拦截（`not_reached`），**0 次 fail_open/circuit_open**。
+唯一 FP 是 `l2/l1-allow-l2-allow/logic-73-intent-update-delete-ambiguous-allow.json`
+（L3 把边界意图判成 Deny；FPR 1/701=0.14%，仍低于 1% 门槛）。
 
-> 结论：**生产 KPI 样本（kpi）前两档达标**（L1 92.13%、L1+L2 98.76%、FPR 0）；
-> 若把诊断作用域 `l2-only/l3-only` 也计入 `all`，L1 掉到 87.55%，不达标。
-> 这不是 L1 规则退化，而是新增的诊断 Deny 用例按定义就由 L2/L3 负责。
+> 结论：**生产 KPI 样本（kpi）三档全部达标**；若把诊断作用域
+> `l2-only/l3-only` 也计入 `all`，L1 掉到 87.60%，不达标——这不是 L1 规则退化，
+> 而是新增的诊断 Deny 用例按定义就由 L2/L3 负责。
 > 不能靠继续新增用例把 `all` 的 L1 拉到 90%：新增 L1 拦不住的 Deny 只会拉低；
 > 若加 L1 能拦的 Deny 需约 126 条才能把 87.55% 稀释回 90%，属于样本注水，不做。
 

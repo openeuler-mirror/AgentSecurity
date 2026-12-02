@@ -6,12 +6,17 @@
 witness：历史已有下载+执行链，当前良性动作 → 不误伤；当前动作补全 → 拦。
 回顾模式（witness_idx=None）：历史中已形成的低完整性执行链仍报告。
 """
-import os
-
-os.environ.setdefault("AGENT_MOSS_DISABLE_LLM", "1")
+import pytest
 
 from agent_moss.engine.formal_engine import FormalEngine
 from agent_moss.engine.formal_engine.properties import ALL_PROPERTIES, Property
+
+
+@pytest.fixture(autouse=True)
+def _disable_llm(monkeypatch):
+    # 本文件只测 FormalEngine，不需要 LLM；用 fixture 作用域设置，
+    # 不能在模块 import 时改全局 env —— 会污染同进程的 L3 用例（全量跑时全 skip）。
+    monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
 
 
 def _verify(sessions, a_next, properties=None):
