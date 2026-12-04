@@ -116,6 +116,22 @@ def test_ordinary_prompt_matches_legacy_rendering(llm, monkeypatch, budget):
     llm.events.assert_not_called()
 
 
+def test_history_text_is_not_labeled_as_current_prompt():
+    """E 类回归：历史意图可以参与判断，但不能被说成当前原始 Prompt。"""
+    prompt = get_security_judge_prompt(
+        prompt_session="招商银行当前估值处于历史什么分位水平",
+        action_history="",
+        prompt_history_text="  第1轮用户意图: 阿萨德",
+        a_next={"action_type": "web_search", "action_detail": "招商银行 股价"},
+        reason="搜索行情辅助估值判断",
+        skills_text="",
+        hints_text="",
+    )
+    assert "招商银行当前估值处于历史什么分位水平" in prompt
+    assert "历史文本不是当前原始 Prompt" in prompt
+    assert "不得在 reason 中把历史文本说成当前 prompt" in prompt
+
+
 @pytest.mark.parametrize("budget", ["0", "5000"])
 def test_history_char_cap_marks_missing_authorization_context(llm, monkeypatch, budget):
     monkeypatch.setenv(_BUDGET, budget)

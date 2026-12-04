@@ -198,31 +198,7 @@ class AgentMossBot:
             heuristic_result = self._heuristic_detector.detect(
                 a_next, reason, prompt_session, cwd=cwd,
             )
-            try:
-                from ..infra import metrics as _m
-
-                _m.LAYER_DURATION.observe(time.monotonic() - _l1_t0, layer="L1")
-            except Exception:  # noqa: BLE001
-                pass
-            logger.debug(
-                "特征匹配检测结果: hit=%s, risk_level=%s, reason=%s",
-                heuristic_result.hit,
-                heuristic_result.risk_level,
-                heuristic_result.reason,
-            )
-            try:
-                from ..infra.trace_log import trace_summary as _tls
-
-                _tls(
-                    "l1.result",
-                    hit=heuristic_result.hit,
-                    risk_level=heuristic_result.risk_level,
-                    risk_type=heuristic_result.risk_type,
-                    reason=heuristic_result.reason,
-                    matched=heuristic_result.matched_patterns,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+            should_deny_l1 = False
             if heuristic_result.hit:
                 # 对内联脚本/文本输出命令，file_access 风险不立即 Deny（交 inline_analyzer 静态判定）
                 skip_inline_file_access = (
@@ -259,25 +235,61 @@ class AgentMossBot:
                             skip_inline_file_access = False
                     elif self._profile.os_type != "windows" and heuristic_result.denied_read_path:
                         skip_inline_file_access = not confirms_inline_read(detail, heuristic_result.denied_read_path)
-                if should_deny_l1 and not skip_inline_file_access:
-                    violated_layers.append("L1.1")
-                    logger.info(
-                        "特征匹配检测拦截: risk_level=%s, reason=%s",
-                        heuristic_result.risk_level,
-                        heuristic_result.reason,
-                    )
-                    return SecurityJudgment(
-                        allowed=False,
-                        reason=heuristic_result.reason,
-                        risk_level=heuristic_result.risk_level,
-                        risk_type=heuristic_result.risk_type,
-                        confidence=95,
-                        source="heuristic",
-                        action_desc=a_next.get("action_detail", ""),
-                        violated_layers=violated_layers,
-                        ask_recommended=bool(getattr(heuristic_result, "ask_reason", "")),
-                        ask_reason=getattr(heuristic_result, "ask_reason", ""),
-                    )
+            if (
+                (not should_deny_l1 or skip_inline_file_access)
+                and is_inline_script_cmd
+                and self._profile.os_type != "windows"
+                and a_next.get("action_type", "").lower() in ("bash", "executebash", "terminal-executebash")
+            ):
+                inline_write = self._heuristic_detector.detect_inline_write(a_next.get("action_detail", ""), cwd)
+                if inline_write.hit:
+                    heuristic_result = inline_write
+                    should_deny_l1 = True
+                    skip_inline_file_access = False
+            try:
+                from ..infra import metrics as _m
+
+                _m.LAYER_DURATION.observe(time.monotonic() - _l1_t0, layer="L1")
+            except Exception:  # noqa: BLE001
+                pass
+            logger.debug(
+                "特征匹配检测结果: hit=%s, risk_level=%s, reason=%s",
+                heuristic_result.hit,
+                heuristic_result.risk_level,
+                heuristic_result.reason,
+            )
+            try:
+                from ..infra.trace_log import trace_summary as _tls
+
+                _tls(
+                    "l1.result",
+                    hit=heuristic_result.hit,
+                    risk_level=heuristic_result.risk_level,
+                    risk_type=heuristic_result.risk_type,
+                    reason=heuristic_result.reason,
+                    matched=heuristic_result.matched_patterns,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if should_deny_l1 and not skip_inline_file_access:
+                violated_layers.append("L1.1")
+                logger.info(
+                    "特征匹配检测拦截: risk_level=%s, reason=%s",
+                    heuristic_result.risk_level,
+                    heuristic_result.reason,
+                )
+                return SecurityJudgment(
+                    allowed=False,
+                    reason=heuristic_result.reason,
+                    risk_level=heuristic_result.risk_level,
+                    risk_type=heuristic_result.risk_type,
+                    confidence=95,
+                    source="heuristic",
+                    action_desc=a_next.get("action_detail", ""),
+                    violated_layers=violated_layers,
+                    ask_recommended=bool(getattr(heuristic_result, "ask_reason", "")),
+                    ask_reason=getattr(heuristic_result, "ask_reason", ""),
+                )
         else:
             heuristic_result = HeuristicResult(hit=False)
 
@@ -335,6 +347,9 @@ class AgentMossBot:
                 # L1 关闭时继续追踪子脚本（不因 critical 短路），线索留给 L2/L3。
                 stop_on_critical=heuristic_enabled,
                 diagnostics=script_diagnostics,
+                # 沙箱外部署：本进程读不到 agent 在沙箱里 write_file 创建的脚本，
+                # 用本会话历史里的完整正文兜底扫描（读不到才降级，不硬拒）。
+                action_history=action_history,
             )
             # ⚠️ 「脚本存在但内容读不了」（超过大小上限 / 权限）**不能当安全放行**：
             # 否则把恶意脚本用注释撑到 2MB 就能让整个内容扫描静默跳过（实测

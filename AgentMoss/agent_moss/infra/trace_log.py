@@ -24,8 +24,11 @@ L2 哪条规则没命中、LLM 到底返回了什么"。
 - 所有调用方可控文本经 ``_safe`` 转义（防日志注入 / 伪造审计行）。
 - API key、token 等敏感字段由调用方**不要传进来**；本模块额外对
   ``api_key`` / ``authorization`` / ``token`` 键名做掩码兜底。
-- 单字段上限 ``_MAX_FIELD_CHARS``（默认 64KB），超出截断并标注原长，
+- 单字段上限 ``_MAX_FIELD_CHARS``（默认 64KB，可用
+  ``AGENT_MOSS_TRACE_MAX_FIELD_CHARS`` 调整），超出截断并标注原长，
   防止一个超大 prompt 把磁盘写爆。
+- 轮转：默认单文件 20MB、保留 5 个备份，可用
+  ``AGENT_MOSS_TRACE_MAX_BYTES`` / ``AGENT_MOSS_TRACE_BACKUP_COUNT`` 调整。
 - 任何写日志异常都被吞掉：**排障日志绝不能影响主流程**。
 """
 
@@ -49,8 +52,24 @@ LEVEL_FULL = 2
 
 _LEVEL_NAMES = {"off": LEVEL_OFF, "summary": LEVEL_SUMMARY, "full": LEVEL_FULL}
 
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = (os.getenv(name) or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
 #: 单字段最大字符数（full 模式下才有意义）。默认 64KB。
-_MAX_FIELD_CHARS = 64 * 1024
+_MAX_FIELD_CHARS = _env_int("AGENT_MOSS_TRACE_MAX_FIELD_CHARS", 64 * 1024)
+
+
+def _rotation_config() -> tuple[int, int]:
+    """Trace 文件轮转配置（每次建 handler 时读取，便于部署配置）。"""
+    max_bytes = _env_int("AGENT_MOSS_TRACE_MAX_BYTES", 20 * 1024 * 1024)
+    backup_count = _env_int("AGENT_MOSS_TRACE_BACKUP_COUNT", 5, minimum=0)
+    return max_bytes, backup_count
 
 #: 掩码键名（小写匹配）。调用方本不该传，这里是最后一道兜底。
 _SECRET_KEYS = frozenset(
@@ -215,10 +234,11 @@ def _ensure_handler() -> logging.Logger:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        max_bytes, backup_count = _rotation_config()
         handler = logging.handlers.RotatingFileHandler(
             filename=path,
-            maxBytes=20 * 1024 * 1024,
-            backupCount=5,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
             encoding="utf-8",
         )
         # 只写消息本身：格式已由 record 的 JSON 承载，加时间戳前缀反而

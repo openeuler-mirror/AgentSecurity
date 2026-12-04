@@ -127,6 +127,8 @@ class ScriptNode:
     depth: int = 0                                 # 递归深度（0=入口脚本）
     child_paths: list[str] = field(default_factory=list)  # 提取到的子脚本路径
     error: str = ""                                # 读取错误信息
+    #: 内容来源：""=磁盘文件，history_write=本会话 write_file 正文（沙箱外部署兜底）。
+    content_source: str = ""
     # 「文件存在但内容读不了」（过大 / 权限）—— 与「脚本不存在」本质不同：
     # 前者是**无法分析**（不能当安全放行），后者是"跑也跑不起来"（无所谓）。
     unanalyzable: bool = False

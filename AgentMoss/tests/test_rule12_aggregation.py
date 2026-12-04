@@ -6,12 +6,16 @@
 witness：历史已含聚合外发，当前良性动作 → 不误伤；当前动作补全（EXFIL）→ 拦。
 回顾模式（witness_idx=None）：历史中已形成的聚合外发仍报告。
 """
-import os
-
-os.environ.setdefault("AGENT_MOSS_DISABLE_LLM", "1")
+import pytest
 
 from agent_moss.engine.formal_engine import FormalEngine
 from agent_moss.engine.formal_engine.properties import ALL_PROPERTIES, Property
+
+
+@pytest.fixture(autouse=True)
+def _disable_llm(monkeypatch):
+    # 本文件只测 FormalEngine；fixture 作用域设置，避免污染同进程的 L3 用例。
+    monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
 
 
 def _rule12_only():

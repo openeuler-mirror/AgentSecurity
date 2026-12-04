@@ -48,11 +48,18 @@ KNOWN_DRIFT = _load_known_drift()
 
 
 def _case_files() -> list[tuple[str, str]]:
+    """(层, 相对路径)；递归子目录（l2/l1-allow-l2-deny、l3/... 等）。
+
+    漂移清单的 key 仍按「层/文件名」（不含子目录），移动用例不改变历史债 key。
+    """
     out: list[tuple[str, str]] = []
     for sub in SUBS:
         d = CASES / sub
         if d.is_dir():
-            out.extend((sub, p.name) for p in sorted(d.glob("*.json")))
+            out.extend(
+                (sub, p.relative_to(d).as_posix())
+                for p in sorted(d.rglob("*.json"))
+            )
     return out
 
 
@@ -66,11 +73,13 @@ def test_expected_risk_type_matches_actual(sub, case_file, default_config, linux
     # 脚本内容用例依赖 conftest 的 cwd fixture（deploy-large.sh / build-large.py 等）。
     # 本测试的 `_run_case` 不注入该 fixture，脚本文件不存在 → 只做命令级判定，
     # risk_type 恒为空；真实验证在 test_all_cases / TS json-cases（都带 fixture）。
-    if case_file.startswith("script-"):
+    if Path(case_file).name.startswith("script-"):
         pytest.skip("脚本内容用例的 risk_type 由 test_all_cases（带 cwd fixture）校验")
+    if "indirect" in Path(case_file).name:
+        pytest.skip("间接访问用例的 risk_type 由 test_case_scopes（带 cwd fixture）校验")
 
     result, _ = T._run_case(case, default_config, linux_profile)
-    key = f"{sub}/{case_file}"
+    key = f"{sub}/{Path(case_file).name}"
     expected = str(case.get("expected_risk_type") or "").strip()
     actual = str(result.get("risk_type") or "").strip()
 

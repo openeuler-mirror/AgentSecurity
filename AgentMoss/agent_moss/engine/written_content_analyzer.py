@@ -36,8 +36,8 @@ _MAX_MS = int(_CFG.get("max_scan_ms") or 100)
 
 #: 单文件写工具（action_type 已小写）。applyPatch 是多文件 diff，不做内容命令分析。
 _WRITE_TOOL_EXACT = {
-    "write", "file_write", "writefile", "edit", "file_edit", "editfile",
-    "searchreplace", "search_replace",
+    "write", "write_file", "file_write", "writefile", "edit", "edit_file",
+    "file_edit", "editfile", "searchreplace", "search_replace",
     # 通用 workspace 工具名（ClawPartner/QwenPaw 等宿主常用），语义明确：
     # workspace_write_file 写单个文件，workspace_edit_file 编辑单个文件。
     "workspace_write_file", "workspace_edit_file",

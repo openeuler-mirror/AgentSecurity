@@ -116,17 +116,28 @@ def _scan_sensitive_segments(content: str, checker):
         paths = [getattr(sp, "path", "") for sp in checker._get_sensitive_paths()]
     except Exception:
         paths = []
-    prefixes = []
+    prefixes_by_first_char: dict[str, list[str]] = {}
     for raw in paths:
         prefix = raw.split("(", 1)[0].strip()
         if prefix:
-            prefixes.append(prefix)
+            prefixes_by_first_char.setdefault(prefix[0], []).append(re.escape(prefix[1:]))
     prefilter = None
-    if prefixes:
+    if prefixes_by_first_char:
         try:
-            prefilter = re.compile("|".join(re.escape(p) for p in prefixes), re.IGNORECASE)
+            # Factor the first literal so a nonmatching character rejects the
+            # whole group. Only the existence of a match is used below.
+            alternatives = (
+                re.escape(first) + "(?:" + "|".join(tails) + ")"
+                for first, tails in prefixes_by_first_char.items()
+            )
+            prefilter = re.compile("|".join(alternatives), re.IGNORECASE)
         except Exception:
             prefilter = None
+
+    # Every candidate is a literal substring. An absent prefix in the full
+    # content also rules out a match in every trimmed segment.
+    if prefilter is not None and prefilter.search(content) is None:
+        return None
 
     best = None
     for seg in re.split(r"&&|\|\||;|\n", content):
@@ -158,8 +169,12 @@ class RecursiveTracker:
         *,
         diagnostics: dict | None = None,
         sensitive_checker=None,
+        content_resolver=None,
     ):
         self._scanner = command_scanner
+        # 脚本内容兜底：本进程读不到沙箱文件时，用会话历史 write_file 的正文。
+        # 只在 _read_script 失败后调用，磁盘上的真实文件始终优先。
+        self._content_resolver = content_resolver
         # 敏感路径检查（与 command_scanner 并列）。脚本内容里的 `/etc/shadow`、
         # `rm -rf ~/.ssh/id_rsa` 属于“路径本身敏感”，不在危险命令正则里；
         # 不接入会让脚本内联扫描漏掉这些凭据访问（危险命令里的重复裸路径删除后暴露）。
@@ -308,13 +323,33 @@ class RecursiveTracker:
             self._diagnostic_nodes.append(details)
 
         content, lines, size, error = _read_script(path_str, self._max_file_size)
+        content_source = ""
+        if error and self._content_resolver is not None:
+            # 本进程文件系统读不到（沙箱在另一侧）时，回退到本会话 write_file
+            # 的完整正文；大小上限与磁盘读取一致，超限仍按不可分析处理。
+            try:
+                virtual = self._content_resolver(path_str)
+            except Exception:  # noqa: BLE001 — 兜底解析失败不改变原判定
+                virtual = None
+            if virtual is not None:
+                virtual_size = len(virtual.encode("utf-8", "ignore"))
+                if virtual_size > self._max_file_size:
+                    error = f"脚本文件过大 ({virtual_size} bytes)，跳过读取"
+                    content, lines, size = "", 0, virtual_size
+                else:
+                    content = virtual
+                    lines = content.count("\n") + 1 if content else 0
+                    size = virtual_size
+                    error = ""
+                    content_source = "history_write"
         if error:
             # unanalyzable 只在**「文件过大」**时置位 —— 那才是"我们主动不读"的情况，
             # 不能当安全放行（实测：把 rm -rf / 的脚本用注释撑到 2MB 就绕过内容扫描）。
             # 读取失败、文件不存在或目标不是文件，均保留各自的诊断信息。
             _unanalyzable = error.startswith("脚本文件过大")
             node = ScriptNode(script_path=path_str, depth=depth, error=error, file_size=size,
-                              line_count=lines, unanalyzable=_unanalyzable)
+                              line_count=lines, unanalyzable=_unanalyzable,
+                              content_source=content_source)
             self._result.nodes.append(node)
             if details is not None:
                 details.update(read_status="file_size_limit" if _unanalyzable else "read_error", file_bytes=size)
@@ -342,6 +377,7 @@ class RecursiveTracker:
             line_count=lines,
             file_size=size,
             depth=depth,
+            content_source=content_source,
         )
         self._result.nodes.append(node)
         self._result.total_nodes = len(self._result.nodes)

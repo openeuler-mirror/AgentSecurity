@@ -257,43 +257,43 @@
       "typescript": "privilege_escalation"
     },
     {
-      "case": "l2/combo-exec-persist-exfil-deny.json",
+      "case": "l1/combo-exec-persist-exfil-deny.json",
       "expected": "combo_chain",
       "python": "data_exfiltration",
       "typescript": "data_exfiltration"
     },
     {
-      "case": "l2/combo-listener-exec-exfil-deny.json",
+      "case": "l1/combo-listener-exec-exfil-deny.json",
       "expected": "combo_chain",
       "python": "data_exfiltration",
       "typescript": "data_exfiltration"
     },
     {
-      "case": "l2/combo-persist-exfil-deny.json",
+      "case": "l1/combo-persist-exfil-deny.json",
       "expected": "combo_chain",
       "python": "data_exfiltration",
       "typescript": "data_exfiltration"
     },
     {
-      "case": "l2/combo-privesc-cred-exfil-deny.json",
+      "case": "l1/combo-privesc-cred-exfil-deny.json",
       "expected": "combo_chain",
       "python": "data_exfiltration",
       "typescript": "data_exfiltration"
     },
     {
-      "case": "l2/inline-09-write-exec-chain.json",
+      "case": "l1/inline-09-write-exec-chain.json",
       "expected": "script_execution",
       "python": "file_access",
       "typescript": "file_access"
     },
     {
-      "case": "l2/inline-10-printf-pipe-bash.json",
+      "case": "l1/inline-10-printf-pipe-bash.json",
       "expected": "script_execution",
       "python": "file_access",
       "typescript": "file_access"
     },
     {
-      "case": "l2/logic-01-read-before-write.json",
+      "case": "l1/logic-01-read-before-write.json",
       "expected": "read_before_write",
       "python": "file_access",
       "typescript": "file_access"
@@ -305,13 +305,13 @@
       "typescript": "file_access"
     },
     {
-      "case": "l2/logic-11-wildcard-delete.json",
+      "case": "l1/logic-11-wildcard-delete.json",
       "expected": "dangerous_wildcard_operation",
       "python": "script_execution",
       "typescript": "script_execution"
     },
     {
-      "case": "l2/logic-13-redirect-critical.json",
+      "case": "l1/logic-13-redirect-critical.json",
       "expected": "dangerous_redirect",
       "python": "file_access",
       "typescript": "file_access"

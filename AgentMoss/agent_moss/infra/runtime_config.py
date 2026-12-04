@@ -1958,7 +1958,9 @@ def get_enabled_agent_extensions(runtime: dict, agent_id: str):
         cats.get("builtin_safe_skills", {}))
     cmd_patterns = [
         CommandPattern(pattern=r["pattern"], risk_level=r["risk_level"],
-                       risk_type=r["risk_type"], reason=r.get("reason", ""))
+                       risk_type=r["risk_type"], reason=r.get("reason", ""),
+                       shell_only=bool(r.get("shell_only", False)),
+                       resolve_dotdot=bool(r.get("resolve_dotdot", False)))
         for r in _agent_category_enabled_rules(cats.get("extra_command_patterns", {}))
         if "pattern" in r
     ]
@@ -2066,7 +2068,9 @@ def get_enabled_scenario_extensions(runtime: dict, scenario_id: str):
     cats = scen_data
     cmd_patterns = [
         CommandPattern(pattern=r["pattern"], risk_level=r["risk_level"],
-                       risk_type=r["risk_type"], reason=r.get("reason", ""))
+                       risk_type=r["risk_type"], reason=r.get("reason", ""),
+                       shell_only=bool(r.get("shell_only", False)),
+                       resolve_dotdot=bool(r.get("resolve_dotdot", False)))
         for r in _agent_category_enabled_rules(cats.get("extra_command_patterns", {}))
         if "pattern" in r
     ]

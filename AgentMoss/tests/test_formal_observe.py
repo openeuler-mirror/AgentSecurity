@@ -5,12 +5,16 @@ witness 语义：实时判定只当**当前动作（a_next）补全链/触发后
 历史中已随机出现的完整链不再误伤后续良性动作（修复"历史全局匹配 → 永久拒绝锁定"FP，
 见 docs/security/DETECTION_METHODS.md 六.3；对齐站点 L2.2"仅当当前事件属于 violation witness"）。
 """
-import os
-
-os.environ.setdefault("AGENT_MOSS_DISABLE_LLM", "1")  # 测试确定性：禁 L3
+import pytest
 
 from agent_moss.engine.analyzer import analyze
 from agent_moss.infra.config import Config, SecurityConfig
+
+
+@pytest.fixture(autouse=True)
+def _disable_llm(monkeypatch):
+    """本文件只测 L2.2 observe 语义；L3 必须关闭，避免模型波动改判定。"""
+    monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
 
 
 # 历史前序：A 建监听（LISTEN）、B 执行（EXEC）——链未完整

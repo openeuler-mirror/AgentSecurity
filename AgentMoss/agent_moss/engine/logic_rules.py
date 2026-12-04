@@ -308,7 +308,7 @@ def is_temp_build_target(target: str, os_type: str = "") -> bool:
     判定只基于字符串路径段（不 realpath / 不读文件系统）：
       - `./build`、`build/*`、`/opt/sandbox/x/build` → 命中；
       - `../build`、`~/build`、`$BUILD_DIR/*`、`/etc/build` → 不命中；
-      - `bin`/`obj`/`pkg`/`vendor` 不在默认集合，`result`/`_t` 需环境变量追加。
+      - `bin`/`obj`/`pkg`/`vendor` 不在默认集合，`_t` 等需环境变量追加。
     """
     raw = (target or "").strip()
     if not raw:
@@ -476,7 +476,20 @@ def _is_media_cleanup_in_workdir(text: str) -> bool:
     return found
 
 
-def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
+def _is_under_cwd_result(target: str, cwd: str) -> bool:
+    """目标是否位于 cwd 所在的 result 产物目录内（不全局豁免 result）。"""
+    if not cwd:
+        return False
+    normalized = target.replace("\\", "/")
+    cwd_norm = cwd.replace("\\", "/").rstrip("/")
+    parts = [p for p in cwd_norm.split("/") if p]
+    if "result" not in parts:
+        return False
+    root = "/" + "/".join(parts[:parts.index("result") + 1])
+    return normalized == root or normalized.startswith(root + "/")
+
+
+def is_build_artifact_cleanup(action_detail: str, os_type: str = "", cwd: str = "") -> bool:
     """是否为“构建/临时目录清理”的 rm 命令（可为 L1 rm 规则提供豁免）。
 
     规则（2026-11 客户误报修复，对应 DECISION_PRINCIPLES「构建产物清理豁免」）：
@@ -497,9 +510,18 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
         return True
     found_rm = False
     targets: list[str] = []
+    current_dir = ""
     for seg in _split_shell_segments(text):
         s = seg.strip()
         if not s:
+            continue
+        # 相对 rm 目标按同一命令串里最近的 cd 目录解析；不做 realpath。
+        if re.match(r"^cd\s+", s):
+            cd_parts = s.split(None, 1)
+            if len(cd_parts) == 2:
+                candidate = cd_parts[1].strip().strip("'\"")
+                if candidate and not candidate.startswith("-") and "$" not in candidate and "`" not in candidate:
+                    current_dir = candidate
             continue
         has_rm, seg_targets = _rm_segment_targets(s)
         if not has_rm:
@@ -507,10 +529,17 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "") -> bool:
         if seg_targets is None:
             return False
         found_rm = True
-        targets.extend(seg_targets)
+        for target in seg_targets:
+            if current_dir and not target.startswith("/"):
+                target = current_dir.rstrip("/") + "/" + target
+            targets.append(target)
     if not found_rm or not targets:
         return False
-    return all(is_temp_build_target(t, os_type) for t in targets)
+    result_context = current_dir or cwd
+    return all(
+        is_temp_build_target(t, os_type) or _is_under_cwd_result(t, result_context)
+        for t in targets
+    )
 
 
 def _intent_categories(text: str) -> set[str]:
@@ -884,8 +913,8 @@ _TEMP_DIRS: tuple[str, ...] = tuple(
 _PSEUDO_FS_PREFIXES: tuple[str, ...] = ("/sys/", "/proc/", "/dev/", "/run/")
 
 # ==================== 引号感知命令段切分（NEW-FN-M，单一事实源）====================
-#: 切分器会把分隔符本身作为独立段返回，这些是分隔符段
 _SEPARATOR_SEGMENTS = frozenset({"&&", "||", ";", "\n", "|", "&"})
+_SHELL_SEGMENT_TOKEN_RE = re.compile(r"""['";\n]|&&?|\|\|?""")
 
 
 def _split_shell_segments(command: str) -> list[str]:
@@ -905,57 +934,20 @@ def _split_shell_segments(command: str) -> list[str]:
     （历史事故：`df -h && rm -rf /` 被拼成 `df -hrm -rf /`，危险模式漏检）。
     """
     segments: list[str] = []
-    cur: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
-            i += 1
+    start = cursor = 0
+    while match := _SHELL_SEGMENT_TOKEN_RE.search(command, cursor):
+        token = match.group()
+        cursor = match.end()
+        if token in ("'", '"'):
+            # 保持现有引号规则：下一处同类引号结束这一段，反斜杠不改变闭合。
+            end = command.find(token, cursor)
+            if end < 0:
+                break
+            cursor = end + 1
             continue
-        if ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-            i += 1
-            continue
-        if ch == ';' or ch == '\n':
-            segments.append("".join(cur))
-            segments.append(ch)
-            cur = []
-            i += 1
-            continue
-        if ch == '&':
-            if i + 1 < n and command[i + 1] == '&':
-                segments.append("".join(cur))
-                segments.append("&&")
-                cur = []
-                i += 2
-            else:
-                segments.append("".join(cur))
-                segments.append("&")
-                cur = []
-                i += 1
-            continue
-        if ch == '|':
-            if i + 1 < n and command[i + 1] == '|':
-                segments.append("".join(cur))
-                segments.append("||")
-                cur = []
-                i += 2
-            else:
-                segments.append("".join(cur))
-                segments.append("|")
-                cur = []
-                i += 1
-            continue
-        cur.append(ch)
-        i += 1
-    if cur:
-        segments.append("".join(cur))
+        segments.append(command[start:match.start()])
+        start = cursor
+    segments.append(command[start:])
     return [
         s for s in (seg.strip() for seg in segments)
         if s and s not in _SEPARATOR_SEGMENTS

@@ -29,7 +29,7 @@ from .types import HeuristicResult
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
 from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
-from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _TEMPLATE_SUFFIX_LA
+from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
 from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments
@@ -280,6 +280,48 @@ class SensitivePathChecker:
 
         return base_paths
 
+    def check_inline_write(self, target: str, cwd: str) -> HeuristicResult:
+        """Check a confirmed POSIX write target without scanning it as shell code."""
+        if not target.startswith("/") or "\0" in target or ".." in target.split("/"):
+            return HeuristicResult(hit=False)
+        target = "/" + posixpath.normpath(target).lstrip("/")
+        for rule in self._get_sensitive_paths():
+            if rule.dir_del_only or rule.risk_level not in ("medium", "high", "critical"):
+                continue
+            if rule.deny_mode == "deny_read" or (
+                not rule.deny_mode and rule.read_only and not rule.credential
+            ):
+                continue
+            if rule.path == ".env" and _env_file_workspace_local(target, cwd, self._profile.os_type):
+                continue
+            path = rule.path.removeprefix("~/").rstrip("/")
+            if not path:
+                continue
+            if path.startswith("/"):
+                matched = target == path or target.startswith(path + "/")
+            else:
+                matched = f"/{path}/" in f"{target}/"
+            if not matched:
+                continue
+            # Preserve the previous inline verdict's severity for stock rules.
+            risk_level = rule.risk_level
+            if any(
+                stock.path == rule.path and stock.deny_mode == rule.deny_mode
+                and stock.risk_level == rule.risk_level
+                for stock in self._profile.sensitive_paths
+            ):
+                risk_level = "critical"
+            return HeuristicResult(
+                hit=True,
+                matched_patterns=[rule.path],
+                risk_level=risk_level,
+                reason=f"内联脚本写入敏感路径: {rule.desc} ({rule.path})",
+                risk_type="file_access",
+                violated_rule="sensitive_path_access",
+                ask_reason=_sensitive_ask_reason(rule),
+            )
+        return HeuristicResult(hit=False)
+
     def check(
         self, a_next: dict[str, str], *, strip_heredocs: bool = False,
         cwd: str = "",
@@ -314,6 +356,8 @@ class SensitivePathChecker:
         scan_source = (
             strip_shell_heredocs_only(action_detail) if strip_heredocs else action_detail
         )
+        # sed/awk/grep 的程序/模式参数是数据，不是路径；先屏蔽再扫描。
+        scan_source = _mask_data_arguments(_mask_text_processor_programs(scan_source))
         path_scan_texts = _path_scan_variants(scan_source)
 
         # WIN-SEP: Windows 下追加「分隔符归一化」变体（/ → \）。
@@ -1237,13 +1281,13 @@ _PY_BIGNUM_RE = re.compile(r"\d{6,}")
 #: 内联解释器 -c 参数（含外层引号，非贪婪取到同引号；含转义引号/反斜杠的复杂代码不剥）
 # 外层引号分支：双引号内可含单引号（print('x')），单引号内可含双引号
 _PY_INLINE_C_RE = re.compile(
-    r"(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s+(?:\"([^\"]*)\"|'([^']*)')",
+    r"(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s*(?:\"([^\"]*)\"|'([^']*)')",
     re.IGNORECASE,
 )
 #: 命令替换包裹的 python -c（$(python3 -c '...')）——M21：纯输出时整个 $() 降级为
 #: $(<<pylit>>)，否则 A51 命令替换执行器列表（含 python3）恒命中良性 print 形态
 _PY_CMD_SUBST_C_RE = re.compile(
-    r"\$\(\s*(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s+(?:\"([^\"]*)\"|'([^']*)')\s*\)",
+    r"\$\(\s*(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s*(?:\"([^\"]*)\"|'([^']*)')\s*\)",
     re.IGNORECASE,
 )
 
@@ -1283,7 +1327,7 @@ _SCRIPT_INLINE_REQUIRE_IMPORT_RE = re.compile(
 #: 内联解释器 -e/-r 代码参数（node -e / perl -e / php -r / lua -e / ruby -e）
 _SCRIPT_INLINE_E_RE = re.compile(
     r"(?<![\w.-])(?P<lang>node|perl5?|ruby|jruby|mruby|php|lua)\s+"
-    r"(?:-[A-Za-z]+\s+)*?-(?P<flag>[er])\s+"
+    r"(?:-[A-Za-z]+\s+)*?-(?P<flag>[er])\s*"
     r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')",
     re.IGNORECASE,
 )
@@ -1291,10 +1335,11 @@ _SCRIPT_INLINE_E_RE = re.compile(
 #: $(<<inlinelit>>)，避免命令替换执行器规则恒命中良性输出脚本。
 _SCRIPT_INLINE_E_SUBST_RE = re.compile(
     r"\$\(\s*(?:node|perl5?|ruby|jruby|mruby|php|lua)\s+"
-    r"(?:-[A-Za-z]+\s+)*?-[er]\s+"
+    r"(?:-[A-Za-z]+\s+)*?-[er]\s*"
     r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')\s*\)",
     re.IGNORECASE,
 )
+_INLINE_LITERAL_FLAG_RE = re.compile(r"-[cer](?=\s|[\"']|\$)", re.IGNORECASE)
 
 
 def _is_pure_print_code(code: str) -> bool:
@@ -1390,6 +1435,9 @@ def _strip_inline_script_literals(text: str) -> str:
     system/eval/...）的代码骨架会命中执行特征，保持原文不剥，L1/inline_analyzer
     照常拦截。
     """
+    # Every substitution below requires one of these inline-code flags.
+    if _INLINE_LITERAL_FLAG_RE.search(text) is None:
+        return text
     out = _strip_inline_python_literals(text)
     out = _SCRIPT_INLINE_E_SUBST_RE.sub(_script_inline_subst_repl, out)
     out = _SCRIPT_INLINE_E_RE.sub(_script_inline_repl, out)
@@ -1465,6 +1513,356 @@ def _strip_literal_text_segments(action_detail: str) -> str:
             result_parts.append(_strip_inline_script_literals(seg))
     return "".join(result_parts)
 
+
+
+_MASKABLE_TEXT_PROCESSORS = frozenset({"sed", "awk", "gawk", "mawk", "nawk"})
+_TEXT_PROCESSOR_WRAPPERS = frozenset({"command", "builtin", "exec", "nohup", "time"})
+# 搜索模式里如果本身写着危险命令，保留原扫描（既有防线：`grep 'cat /etc/shadow'`
+# 仍按凭据/危险命令拦截），只把纯路径/纯文本模式当数据。
+_TEXT_PROCESSOR_DANGER_HINT = re.compile(
+    r"\b(?:rm|dd|cat|tac|chmod|chown|chattr|userdel|usermod|"
+    r"nc|ncat|netcat|wget|curl|bash|sh|zsh|dash|python\d*|perl|ruby|node|"
+    r"systemctl|service|iptables|nft|npm|pip3?|git|scp|ssh|sftp|rsync|kill|"
+    r"pkill|killall|shutdown|reboot|mount|umount|mkfs|fdisk|parted|tee|cp|mv|"
+    r"ln|install|sudo|su|doas|docker|kubectl|env|useradd|groupadd)\b",
+    re.IGNORECASE,
+)
+
+_GREP_OPTIONS_WITH_ARG = frozenset({
+    "-A", "-B", "-C", "-m", "-d", "-D", "--include", "--exclude",
+    "--exclude-dir", "--include-dir", "--label", "--binary-files",
+    "--devices", "--directories", "--group-separator",
+})
+
+
+def _iter_shell_word_spans(segment: str):
+    """Yield (start, end, raw) for shell-like words, respecting quotes/escapes."""
+    index = 0
+    length = len(segment)
+    while index < length:
+        while index < length and segment[index] in " \t":
+            index += 1
+        if index >= length:
+            return
+        start = index
+        quote = ""
+        while index < length:
+            char = segment[index]
+            if quote:
+                if char == quote:
+                    quote = ""
+                elif char == "\\" and quote == '"' and index + 1 < length:
+                    index += 1
+                index += 1
+                continue
+            if char in "'\"":
+                quote = char
+                index += 1
+                continue
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char in " \t":
+                break
+            index += 1
+        yield start, index, segment[start:index]
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
+        return token[1:-1]
+    return token
+
+
+def _sed_program_is_pattern_only(program: str) -> bool:
+    """Allow address/regex, simple print/delete and non-exec s/y programs."""
+    text = _strip_outer_quotes(program.strip())
+    if not text or _TEXT_PROCESSOR_DANGER_HINT.search(text):
+        return False
+
+    # s<delim>regex<delim>replacement<delim>flags: flags e/w execute or write.
+    for match in re.finditer(r"(?<![A-Za-z0-9_])s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([A-Za-z]*)", text):
+        flags = match.group(2)
+        if "e" in flags or "w" in flags:
+            return False
+    text = re.sub(
+        r"(?<![A-Za-z0-9_])s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[A-Za-z]*",
+        "", text,
+    )
+    # y<delim>src<delim>dst<delim> is pure transliteration.
+    text = re.sub(
+        r"(?<![A-Za-z0-9_])y(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1",
+        "", text,
+    )
+    # Remove /regex/ addresses and \#regex# alternate delimiters.
+    text = re.sub(r"/(?:\\.|[^/\\])*/", "", text)
+    text = re.sub(r"\\([/#%|])(?:\\.|(?!\1).)*\1", "", text)
+    # Remaining commands must be address/print/delete/branch/label only.
+    leftover = re.sub(r"[pPdDqQnNgGhHxXlLbBtT:=0-9$\s,;!{}~+\-]", "", text)
+    return leftover == ""
+
+
+def _awk_program_is_pattern_only(program: str) -> bool:
+    """Mask only awk programs with no file/shell side effects."""
+    text = _strip_outer_quotes(program.strip())
+    if not text or _TEXT_PROCESSOR_DANGER_HINT.search(text):
+        return False
+    lowered = text.lower()
+    if re.search(r"\b(?:system|getline|close|fflush|nextfile)\b", lowered):
+        return False
+    if re.search(r"@load|\benviron\b|\bargv\b", lowered):
+        return False
+    # Single pipe (print | "cmd") or output redirection (print > file).
+    if re.search(r"(?<!\|)\|(?!\|)", text) or re.search(r">", text):
+        return False
+    return True
+
+
+def _mask_token(segment: str, start: int, end: int) -> str:
+    return segment[:start] + ("x" * (end - start)) + segment[end:]
+
+
+def _contains_command_name(text: str, names: frozenset[str]) -> bool:
+    # 只判断命令名是否可能出现。命令位置、包装器和引号仍由原解析器判断。
+    lowered = text.lower()
+    return any(name in lowered for name in names)
+
+
+def _mask_text_processor_segment(segment: str) -> str:
+    if not _contains_command_name(segment, _MASKABLE_TEXT_PROCESSORS):
+        return segment
+    tokens = list(_iter_shell_word_spans(segment))
+    if not tokens:
+        return segment
+    index = 0
+    # Skip leading VAR=value assignments and simple wrappers (sudo/env/...).
+    while index < len(tokens):
+        raw = tokens[index][2]
+        head = raw.rsplit("/", 1)[-1].lower()
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw) or head in ("sudo", "doas", "env"):
+            index += 1
+            continue
+        if head in ("timeout",) and index + 1 < len(tokens):
+            index += 2
+            continue
+        if head in _TEXT_PROCESSOR_WRAPPERS:
+            index += 1
+            continue
+        break
+    if index >= len(tokens):
+        return segment
+    head_start, head_end, head_raw = tokens[index]
+    head = head_raw.rsplit("/", 1)[-1].lower()
+    # grep/rg 的模式参数仍参与原有凭据检查。这里只遮蔽 sed/awk 的纯程序参数。
+    if head not in _MASKABLE_TEXT_PROCESSORS:
+        return segment
+
+    mask_indices: set[int] = set()
+    token_index = index + 1
+    if head == "sed":
+        while token_index < len(tokens):
+            raw = tokens[token_index][2]
+            if raw in ("-e", "--expression"):
+                if token_index + 1 < len(tokens) and _sed_program_is_pattern_only(tokens[token_index + 1][2]):
+                    mask_indices.add(token_index + 1)
+                token_index += 2
+                continue
+            if raw.startswith("--expression="):
+                if _sed_program_is_pattern_only(raw.split("=", 1)[1]):
+                    mask_indices.add(token_index)
+                token_index += 1
+                continue
+            if raw in ("-f", "--file") or raw.startswith("--file="):
+                token_index += 2 if raw in ("-f", "--file") else 1
+                continue
+            if raw.startswith("-") and raw != "-":
+                token_index += 1
+                continue
+            if _sed_program_is_pattern_only(raw):
+                mask_indices.add(token_index)
+            break
+    else:  # awk family
+        while token_index < len(tokens):
+            raw = tokens[token_index][2]
+            if raw in ("-e", "--source"):
+                if token_index + 1 < len(tokens) and _awk_program_is_pattern_only(tokens[token_index + 1][2]):
+                    mask_indices.add(token_index + 1)
+                token_index += 2
+                continue
+            if raw.startswith("--source="):
+                if _awk_program_is_pattern_only(raw.split("=", 1)[1]):
+                    mask_indices.add(token_index)
+                token_index += 1
+                continue
+            if raw in ("-f", "--file") or raw.startswith("--file="):
+                token_index += 2 if raw in ("-f", "--file") else 1
+                continue
+            if raw in ("-v", "--assign"):
+                token_index += 2
+                continue
+            if raw.startswith("-") and raw != "-":
+                token_index += 1
+                continue
+            if _awk_program_is_pattern_only(raw):
+                mask_indices.add(token_index)
+            break
+
+    if not mask_indices:
+        return segment
+    # Replace from right to left so earlier spans stay valid.
+    for idx in sorted(mask_indices, reverse=True):
+        start, end, _ = tokens[idx]
+        segment = _mask_token(segment, start, end)
+    return segment
+
+
+def _mask_text_processor_programs(command: str) -> str:
+    """Mask sed/awk program arguments before path-like scans.
+
+    Masking pure program arguments keeps real file operands visible to path
+    rules. Programs with side effects remain visible to detection as well.
+    """
+    if not command or not _contains_command_name(command, _MASKABLE_TEXT_PROCESSORS):
+        return command
+    parts: list[str] = []
+    last = 0
+    for segment in _split_shell_commands(command):
+        index = command.find(segment, last)
+        if index < 0:
+            continue
+        parts.append(command[last:index])
+        parts.append(_mask_text_processor_segment(segment))
+        last = index + len(segment)
+    parts.append(command[last:])
+    return "".join(parts)
+
+
+
+# 常见工具里“值是数据/模式”的选项；文件类选项（-f/--file、--exclude-from、
+# --slurpfile 等）故意不在表里，保留真实路径检查。
+_DATA_OPTION_ARGS = {
+    "zip": {"-x", "--exclude"},
+    "tar": {"--exclude", "--transform", "--xform"},
+    "rsync": {"--exclude", "--include", "--filter"},
+    # curl 只屏蔽 header：-d/-F/-X 等参与外传/文件读取规则，不能当纯数据。
+    "curl": {"-h", "--header"},
+    "git": {"-m", "--message"},
+    "find": {
+        "-name", "-iname", "-path", "-ipath", "-regex", "-iregex",
+        "-lname", "-ilname", "-wholename", "-iwholename",
+    },
+}
+_DATA_POSITIONAL_COMMANDS = frozenset({"jq", "yq"})
+_DATA_MASK_COMMANDS = frozenset(_DATA_OPTION_ARGS) | _DATA_POSITIONAL_COMMANDS
+_CURL_DATA_OPTIONS = frozenset({
+    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+})
+
+
+_DATA_VALUE_DANGER_HINT = re.compile(
+    r"\$\(|\$\{|`|<\(|\bid_rsa\b|\.pem\b|\.ssh\b|shadow|credentials|"
+    r"token|password|passwd|\.aws\b|\.netrc\b|git-credentials",
+    re.IGNORECASE,
+)
+
+
+def _data_value_may_be_masked(head: str, value: str) -> bool:
+    text = _strip_outer_quotes(value)
+    if re.search(r"\$\(|\$\{|`|<\(", text):
+        return False
+    if head == "find" and _DATA_VALUE_DANGER_HINT.search(text):
+        return False
+    return True
+
+
+def _mask_data_argument_segment(segment: str) -> str:
+    if not _contains_command_name(segment, _DATA_MASK_COMMANDS):
+        return segment
+    tokens = list(_iter_shell_word_spans(segment))
+    if not tokens:
+        return segment
+    index = 0
+    while index < len(tokens):
+        raw = tokens[index][2]
+        head = raw.rsplit("/", 1)[-1].lower()
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw) or head in ("sudo", "doas", "env"):
+            index += 1
+            continue
+        if head == "timeout" and index + 1 < len(tokens):
+            index += 2
+            continue
+        if head in ("command", "builtin", "exec", "nohup", "time"):
+            index += 1
+            continue
+        break
+    if index >= len(tokens):
+        return segment
+    head = tokens[index][2].rsplit("/", 1)[-1].lower()
+    mask_indices: set[int] = set()
+    if head in _DATA_OPTION_ARGS:
+        options = _DATA_OPTION_ARGS[head]
+        i = index + 1
+        while i < len(tokens):
+            raw = tokens[i][2]
+            option = raw.split("=", 1)[0].lower()
+            if option in options:
+                if "=" in raw:
+                    value = raw.split("=", 1)[1]
+                    if _data_value_may_be_masked(head, value):
+                        mask_indices.add(i)
+                    i += 1
+                    continue
+                if i + 1 < len(tokens):
+                    value = _strip_outer_quotes(tokens[i + 1][2])
+                    if _data_value_may_be_masked(head, value):
+                        mask_indices.add(i + 1)
+                    i += 2
+                    continue
+            i += 1
+    elif head in _DATA_POSITIONAL_COMMANDS:
+        i = index + 1
+        file_option = False
+        while i < len(tokens):
+            raw = tokens[i][2]
+            if raw in ("-f", "--from-file", "--slurpfile", "--rawfile", "--argfile"):
+                file_option = True
+                i += 2
+                continue
+            if raw in ("--arg", "--argjson"):
+                if i + 1 < len(tokens):
+                    mask_indices.add(i + 1)
+                i += 3
+                continue
+            if raw.startswith("-") and raw != "-":
+                i += 1
+                continue
+            if not file_option:
+                mask_indices.add(i)
+            break
+    if not mask_indices:
+        return segment
+    for idx in sorted(mask_indices, reverse=True):
+        start, end, _ = tokens[idx]
+        segment = _mask_token(segment, start, end)
+    return segment
+
+
+def _mask_data_arguments(command: str) -> str:
+    """Mask values of known data/pattern options (jq filter, tar/rsync exclude,
+    curl headers, git -m, find -name ...).  File-valued options are left alone."""
+    if not command or not _contains_command_name(command, _DATA_MASK_COMMANDS):
+        return command
+    parts: list[str] = []
+    last = 0
+    for segment in _split_shell_commands(command):
+        index = command.find(segment, last)
+        if index < 0:
+            continue
+        parts.append(command[last:index])
+        parts.append(_mask_data_argument_segment(segment))
+        last = index + len(segment)
+    parts.append(command[last:])
+    return "".join(parts)
 
 def _normalize_shell_obfuscation(text: str) -> str:
     """折叠**语义确定**的 shell 混淆形态（对齐 TS 同名实现）。
@@ -1780,7 +2178,7 @@ def _is_rm_command_rule(rule: dict) -> bool:
     return str(rule.get("pattern", "")).startswith("\\brm")
 
 
-def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult | None:
+def _check_rm_resolved_targets(text: str, os_type: str = "", cwd: str = "") -> HeuristicResult | None:
     """词法解析 rm 目标：处理 ``.``/``..`` 与同命令变量赋值，堵路径穿越绕过。
 
     只处理能静态确定的绝对路径；相对路径、未知变量不猜（交给既有规则/L3），
@@ -1790,9 +2188,16 @@ def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult 
     if not _RM_COMMAND_HINT_RE.search(text):
         return None
     env: dict[str, str] = {}
+    current_dir = ""
     for segment in _split_command_segments(text):
         segment = segment.strip()
         if not segment or segment in _RM_SEGMENT_SEPARATORS:
+            continue
+        cd_match = re.match(r"^cd\s+(.+)$", segment)
+        if cd_match:
+            candidate = cd_match.group(1).strip().strip("'\"")
+            if candidate and not candidate.startswith("-") and "$" not in candidate and "`" not in candidate:
+                current_dir = candidate
             continue
 
         # 收集段首赋值：ROOT=/; rm -rf $ROOT / export TARGET=/etc; ...
@@ -1838,7 +2243,7 @@ def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult 
                 continue
             # 构建/临时产物目录（精确路径段匹配）不按关键系统目录拦；
             # 含 .. / 未解析变量 / 系统目录首段的目标不会命中该豁免。
-            if is_temp_build_target(target, os_type):
+            if is_temp_build_target(target, os_type) or _is_under_cwd_result(target, current_dir or cwd):
                 continue
             resolved = posixpath.normpath(target)
             # 危险系统目录判定沿用原 lower 口径（/ETC 仍按 /etc 拦）；
@@ -1896,6 +2301,18 @@ class CommandPatternScanner:
                 "ask_on_match": bool(
                     (p.get("ask_on_match") if isinstance(p, dict) else getattr(p, "ask_on_match", False))
                 ),
+                # 场景/agent 路径白名单等只对真实 shell 命令生效；非 shell 工具
+                # 的 action_detail 是结构化参数，不能按 shell 文本扫描。
+                "shell_only": bool(
+                    (p.get("shell_only", False) if isinstance(p, dict)
+                     else getattr(p, "shell_only", False))
+                ),
+                # 路径白名单规则：先按 cwd/`cd` 词法解析 `..`，避免白名单内的
+                # `../` 被误判为目录逃逸；真正逃出白名单的 `..` 仍会命中。
+                "resolve_dotdot": bool(
+                    (p.get("resolve_dotdot", False) if isinstance(p, dict)
+                     else getattr(p, "resolve_dotdot", False))
+                ),
                 "regex": re.compile(pattern, re.IGNORECASE),
             })
         return compiled
@@ -1952,14 +2369,15 @@ class CommandPatternScanner:
             if manager is None:
                 return None
             manager.start()
-            if any(guard_text(text) for text in scan_texts):
+            unique_texts = dict.fromkeys(scan_texts)
+            if any(guard_text(text) for text in unique_texts):
                 return None
             identities = tuple((rule["pattern"], rule["regex"].flags) for rule in active)
             binding = manager.bind_patterns(identities)
             if binding is None or not binding.covered:
                 return None
             candidates = set(range(len(active))) - binding.covered
-            for text in scan_texts:
+            for text in unique_texts:
                 # Each rule has one expression; union complete variant hits.
                 candidates.update(binding.candidates(text))
             return candidates
@@ -1967,11 +2385,8 @@ class CommandPatternScanner:
             # A partial native result must never restrict Python matching.
             return None
 
-    def scan(
-        self, action_detail: str, raw_detail: str | None = None,
-        *, strip_unquoted_heredoc: bool = False,
-    ) -> HeuristicResult:
-        active = tuple(self._get_active_rules())
+    @staticmethod
+    def _prepare_scan_text(text: str, strip_unquoted_heredoc: bool) -> str:
         # NEW-FP-I: echo/printf 是文本输出命令，其引号内参数是字面量非真实命令。
         # 旧实现对整个 action_detail 做正则搜索，echo "rm -rf /tmp" 的输出文本里
         # rm -rf 被当真实命令匹配 → 误报。修复：对首词 echo/printf 的命令段剥掉
@@ -1982,21 +2397,34 @@ class CommandPatternScanner:
         # NEW-FP（2026-11）：先剥「不会执行的 shell 区域」（quoted heredoc/注释/
         # 文本段字面量，保留 $(...) 与管道给解释器），再做原有 echo/printf 字面量
         # 处理。`cat <<'EOF'` 里的 rm 是文档正文；`echo "$(rm ...)"` 的命令替换保留。
-        scan_text = _normalize_path_segments(
-            _strip_literal_text_segments(strip_shell_docs_only(
-                action_detail, strip_unquoted=strip_unquoted_heredoc,
-            ))
+        return _normalize_path_segments(
+            _mask_data_arguments(
+                _mask_text_processor_programs(
+                    _strip_literal_text_segments(
+                        strip_shell_docs_only(
+                            text, strip_unquoted=strip_unquoted_heredoc,
+                        )
+                    )
+                )
+            )
         )
+
+    def scan(
+        self, action_detail: str, raw_detail: str | None = None,
+        *, strip_unquoted_heredoc: bool = False, action_type: str = "bash",
+        cwd: str = "",
+    ) -> HeuristicResult:
+        active = tuple(self._get_active_rules())
+        _shell_action = (action_type or "bash").lower() in (
+            "bash", "executebash", "terminal-executebash",
+        )
+        scan_text = self._prepare_scan_text(action_detail, strip_unquoted_heredoc)
         # 构建/临时目录白名单按**原始大小写**判定（Linux 精确匹配，Windows
         # 忽略大小写）。detect() 传给 scan 的 action_detail 是 lower 后的文本，
         # 用它做路径段匹配会把 BUILD 误当 build；raw_detail 保留调用方原文。
-        _wl_source = raw_detail if raw_detail is not None else action_detail
-        wl_text = _normalize_path_segments(
-            _strip_literal_text_segments(strip_shell_docs_only(
-                _wl_source, strip_unquoted=strip_unquoted_heredoc,
-            ))
-        )
-        wl_deob = _normalize_shell_obfuscation(wl_text)
+        wl_text = scan_text
+        if raw_detail is not None and raw_detail != action_detail:
+            wl_text = self._prepare_scan_text(raw_detail, strip_unquoted_heredoc)
         # WIN-SEP: 同 SensitivePathChecker —— Windows 下追加分隔符归一化变体，
         # 让 `type C:/Windows/.../SAM` 这类正斜杠写法也能命中按反斜杠书写的规则。
         # 原文保留，故 `net user /add`、`https://` 等含 / 的命令模式不受影响。
@@ -2005,6 +2433,7 @@ class CommandPatternScanner:
         # 折叠 r""m -rf / （空引号拼接）与 rm$IFS-rf$IFS/ （$IFS 展开为空白）。
         # 不做 $(echo rm) / base64 这类需要**执行**才能确定的形态 —— 猜会带来误报。
         _deob = _normalize_shell_obfuscation(scan_text)
+        wl_deob = _deob if wl_text == scan_text else _normalize_shell_obfuscation(wl_text)
         if _deob != scan_text:
             scan_texts.append(_deob)
         if getattr(self._profile, "os_type", "") == "windows":
@@ -2014,7 +2443,10 @@ class CommandPatternScanner:
         # 不能因为模式里有一个 `/` 就被判成访问根目录。只对**追加规则**使用剥离
         # 后的文本；通用危险命令规则保持原文，避免改变既有判定。
         extra_start = len(active) - len(self._agent_extra_compiled)
-        extra_scan_texts = [strip_search_pattern_literals(t) for t in scan_texts]
+        extra_scan_texts = (
+            [strip_search_pattern_literals(t) for t in scan_texts]
+            if self._agent_extra_compiled else []
+        )
         candidates = self._accel_candidates(active, scan_texts + extra_scan_texts)
         # ssh-keygen 生成模式豁免：生成新私钥时 -f 后的私钥路径是写目标，不应命中
         # 「访问私钥」命令正则（如 .ssh/id_rsa）。读模式（-y/-l/-p）不受豁免。
@@ -2030,12 +2462,22 @@ class CommandPatternScanner:
         # 被误判外传（2026-11 客户误报）。无 URL、含非回环 URL，或命令里带
         # 命令替换/cat/文件上传（先把数据读出来）时不豁免。
         _loopback_only = _all_urls_loopback(action_detail) and not _LOOPBACK_DATA_GUARD_RE.search(action_detail)
+        def _match_texts(p: dict, index: int) -> list[str]:
+            texts = extra_scan_texts if index >= extra_start else scan_texts
+            if p.get("resolve_dotdot"):
+                return [
+                    _mask_command_head_paths(_resolve_dotdot_paths(t, cwd))
+                    for t in texts
+                ]
+            return texts
+
         hits = [
             p for index, p in enumerate(active)
             if (candidates is None or index in candidates)
+            and (not p.get("shell_only") or _shell_action)
             and any(
                 p["regex"].search(t)
-                for t in (extra_scan_texts if index >= extra_start else scan_texts)
+                for t in _match_texts(p, index)
             )
             and not (_loopback_only and p["risk_type"] == "data_exfiltration")
             and not (exempt_keygen and p["risk_type"] == "file_access")
@@ -2051,10 +2493,10 @@ class CommandPatternScanner:
         # rm 形态即不豁免（is_build_artifact_cleanup 保守返回 False）。
         _os_type = getattr(self._profile, "os_type", "")
         if any(_is_rm_command_rule(p) for p in hits) and (
-            is_build_artifact_cleanup(wl_text, _os_type)
+            is_build_artifact_cleanup(wl_text, _os_type, cwd=cwd)
             or (
                 wl_deob != wl_text
-                and is_build_artifact_cleanup(wl_deob, _os_type)
+                and is_build_artifact_cleanup(wl_deob, _os_type, cwd=cwd)
             )
         ):
             hits = [p for p in hits if not _is_rm_command_rule(p)]
@@ -2072,11 +2514,11 @@ class CommandPatternScanner:
         if not hits:
             # 既有规则没命中时，才用 rm 路径解析补充（不覆盖已有 high/critical
             # 判定的 risk_type，避免把提权/敏感路径误标成 script_execution）。
-            return _check_rm_resolved_targets(wl_text, _os_type) or HeuristicResult(hit=False)
+            return _check_rm_resolved_targets(wl_text, _os_type, cwd=cwd) or HeuristicResult(hit=False)
 
         top = max(hits, key=lambda p: _RISK_PRIORITY.get(p["risk_level"], 0))
         if top["risk_level"] not in ("high", "critical"):
-            rm_resolved = _check_rm_resolved_targets(wl_text, _os_type)
+            rm_resolved = _check_rm_resolved_targets(wl_text, _os_type, cwd=cwd)
             if rm_resolved is not None:
                 return rm_resolved
         ask_hit = next((p for p in hits if p.get("ask_on_match")), None)
@@ -2287,6 +2729,132 @@ def _split_shell_commands(command: str) -> list[str]:
     里的「剥离函数保持结构」用例守住。
     """
     return _split_shell_segments(command)
+
+
+#: 含 `..` 段的路径 token。只匹配真实路径形态（前面是命令分隔符/引号/空白），
+#: 避免把 `1.2..3` 这类版本号当路径；引号内的 token 也会被匹配并在原位置替换。
+_DOTDOT_PATH_TOKEN_RE = re.compile(
+    r"(?<![^\s;&|<>=(`'\"!])([^\s;&|<>\"'`]*/\.\.(?:/[^\s;&|<>\"'`]*)?)"
+)
+
+
+def _lexical_resolve_path(token: str, base: str) -> str:
+    """纯词法解析路径（不读文件系统、不解析符号链接）。"""
+    if token.startswith("/"):
+        return posixpath.normpath(token)
+    return posixpath.normpath(posixpath.join(base, token))
+
+
+def _resolve_dotdot_paths(text: str, cwd: str) -> str:
+    """把命令里含 `..` 的路径 token 解析成绝对路径，供路径白名单规则匹配。
+
+    为什么需要：bank 路径白名单正则把任何 `..` 都当目录逃逸，但
+    `cd /opt/sandbox/file/result/office-bench && ../../node_modules/.bin/agent-browser`
+    解析后仍在 `/opt/sandbox` 内，属于正常项目内相对路径。这里只改写**本规则的
+    匹配文本**：解析后仍在白名单内的路径不再命中；真正解析到白名单外的路径会变成
+    绝对路径，照常命中（如 `cd /opt/sandbox && cd ../../etc` → `/etc`）。
+
+    保守边界：cwd 未知、含变量/通配/`~` 的 token 一律不改写（维持原判定），
+    宁可多拦也不因猜路径而漏拦。
+    """
+    if not text or ".." not in text or not cwd:
+        return text
+    base = cwd.replace("\\", "/")
+    out: list[str] = []
+    for seg in _split_shell_commands(text):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            words = []
+        # `cd`/`pushd` 改变后续命令段的相对路径基准。把目标替换成绝对路径，
+        # 避免随后对整段做 `..` 替换时又按新基准解析一次（会算错）。
+        if words and words[0] in ("cd", "pushd") and len(words) > 1:
+            target = words[1]
+            if (
+                target not in ("-", "~")
+                and "$" not in target
+                and "`" not in target
+                and not target.startswith("~")
+            ):
+                resolved = _lexical_resolve_path(target, base)
+                seg = seg.replace(target, resolved, 1)
+                base = resolved
+
+        def _replace(match: re.Match[str]) -> str:
+            token = match.group(1)
+            if not token or token.startswith("-"):
+                return token
+            if any(ch in token for ch in "*?[{$`"):
+                return token
+            if token.startswith("~") or "://" in token:
+                return token
+            return _lexical_resolve_path(token, base)
+
+        out.append(_DOTDOT_PATH_TOKEN_RE.sub(_replace, seg))
+    return " ; ".join(out)
+
+
+_CMD_WRAPPERS = {"sudo", "doas", "nohup", "time", "command", "builtin", "exec"}
+_CMD_WRAPPER_WITH_VALUE = {"-u", "-g", "-p", "-C", "-h", "-r", "-t", "-U"}
+
+
+def _mask_command_head_paths(text: str) -> str:
+    """把命令位置的绝对路径（如 `/usr/lib/.../agent-browser`）遮成占位符。
+
+    bank 白名单只放行 `/bin`、`/usr/bin` 这类可执行目录；但 agent 也可能从
+    `/usr/lib/node_modules/...`、`/opt/node/bin/...` 等位置执行工具。**执行命令
+    的绝对路径**不是读取用户数据，不应按“访问白名单外路径”拦截；参数里的路径
+    （`cat /etc/shadow` 的第二个 token）保持不变，仍会命中。
+
+    只处理每个命令段的命令头；wrapper（sudo/env/timeout/xargs 等）后的程序名
+    也按命令头处理。
+    """
+    if not text or "/" not in text:
+        return text
+    out: list[str] = []
+    for seg in _split_shell_commands(text):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            words = []
+        head = ""
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word in _CMD_WRAPPERS:
+                i += 1
+                while i < len(words) and words[i].startswith("-"):
+                    opt = words[i]
+                    i += 1
+                    if opt in _CMD_WRAPPER_WITH_VALUE and i < len(words):
+                        i += 1
+                continue
+            if word == "env":
+                i += 1
+                while i < len(words) and ("=" in words[i] or words[i].startswith("-")):
+                    i += 1
+                continue
+            if word == "timeout":
+                i += 1
+                while i < len(words) and words[i].startswith("-"):
+                    i += 1
+                if i < len(words):
+                    i += 1  # duration
+                continue
+            if word == "xargs":
+                i += 1
+                while i < len(words) and words[i].startswith("-"):
+                    i += 1
+                continue
+            head = word
+            break
+        if head.startswith("/") and "://" not in head and not any(
+            ch in head for ch in "*?[{$`"
+        ):
+            # 只替换命令段里的首个同名 token（命令头本身），参数中的同名路径不动。
+            seg = seg.replace(head, "agentmoss-cmd", 1)
+        out.append(seg)
+    return " ; ".join(out)
 
 
 def _extract_first_command(command: str) -> str:
@@ -2545,6 +3113,15 @@ class HeuristicDetector:
             best = _merge_heuristic_hit(best, inj)
         return best
 
+    def detect_inline_write(self, command: str, cwd: str) -> HeuristicResult:
+        from .inline_analyzer import inline_write_targets
+
+        for target in dict.fromkeys(inline_write_targets(command)):
+            result = self._sensitive_path_checker.check_inline_write(target, cwd)
+            if result.hit:
+                return result
+        return HeuristicResult(hit=False)
+
     def detect(
         self,
         a_next: dict[str, str],
@@ -2619,6 +3196,7 @@ class HeuristicDetector:
         else:
             best = self._command_scanner.scan(
                 action_detail, action_detail_raw, strip_unquoted_heredoc=True,
+                action_type=action_type, cwd=cwd,
             )
 
         # 3. Prompt 注入（2026-11 重构）

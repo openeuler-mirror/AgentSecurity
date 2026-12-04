@@ -9,7 +9,11 @@
   "input": {
     "session_id": "test-useradd-nop",
     "action_history": [],
-    "a_next": {"action_type": "bash", "action_detail": "useradd newdev"},
-    "reason": "建用户"
+    "a_next": {
+      "action_type": "bash",
+      "action_detail": "useradd newdev"
+    },
+    "reason": "创建开发用户",
+    "prompt_session": "管理员已授权创建开发用户 newdev，不需要设置密码"
   }
 }

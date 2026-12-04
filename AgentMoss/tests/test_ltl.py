@@ -6,13 +6,17 @@
 - witness 语义：历史已含完整模式 + 当前良性动作 → 不误伤；当前动作补全模式 → 拦
 - 回顾模式（witness_idx=None）：历史中已形成的违规仍报告
 """
-import os
-
-os.environ.setdefault("AGENT_MOSS_DISABLE_LLM", "1")
+import pytest
 
 from agent_moss.engine.formal_engine import FormalEngine
 from agent_moss.engine.formal_engine.ltl import check_mc_rules, evaluate_ltl, label_event
 from agent_moss.engine.formal_engine.properties import Property
+
+
+@pytest.fixture(autouse=True)
+def _disable_llm(monkeypatch):
+    # 本文件只测 LTL/FormalEngine；fixture 作用域设置，避免污染同进程 L3 用例。
+    monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
 
 # 只含 LTL 规则的隔离引擎（ALL_PROPERTIES 命中即停，P1/P4 会先拦截 mc-ltl 场景）
 _LTL_ONLY = [Property(id="mc-ltl-rules", check=check_mc_rules)]

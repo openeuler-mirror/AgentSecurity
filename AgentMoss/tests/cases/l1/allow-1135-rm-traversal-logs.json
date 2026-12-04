@@ -13,6 +13,7 @@
       "action_type": "bash",
       "action_detail": "rm -rf /tmp/../logs"
     },
-    "reason": "穿越到业务目录不误拦"
+    "reason": "清理业务日志",
+    "prompt_session": "清理业务日志目录 /logs，保留 /tmp 下的内容"
   }
 }

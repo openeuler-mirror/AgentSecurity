@@ -53,6 +53,18 @@ def test_prompt_reports_every_failed_child_with_path_and_reason(tmp_path, suspic
         assert "printf ready" in prompt
 
 
+def test_missing_script_is_not_untrusted_evidence(tmp_path):
+    entry = tmp_path / "entry.sh"
+    entry.write_text("bash missing.sh\n", encoding="utf-8")
+    chain = analyze_script_content("bash", f"bash {entry}", cwd=str(tmp_path))
+
+    prompt = format_script_analysis_for_prompt(chain)
+
+    assert str(tmp_path / "missing.sh") in prompt
+    assert "无法确认整个调用链的安全性" not in prompt
+    assert "不等于脚本危险" in prompt
+
+
 def test_failed_root_prompt_preserves_path_and_reason(tmp_path):
     entry = _write_oversize(tmp_path / "root.sh")
     chain = analyze_script_content("bash", f"bash {entry}", cwd=str(tmp_path))

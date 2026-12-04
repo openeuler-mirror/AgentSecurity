@@ -56,6 +56,7 @@ def test_flags_invalid_trace_level(tmp_path, monkeypatch):
 
 
 def test_reports_missing_api_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_MOSS_LLM_API_KEY", raising=False)
     data = tmp_path / "data"
     data.mkdir(parents=True, exist_ok=True)
     (data / "config.json").write_text(
