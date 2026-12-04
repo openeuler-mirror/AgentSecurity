@@ -28,7 +28,9 @@ L2 哪条规则没命中、LLM 到底返回了什么"。
   ``AGENT_MOSS_TRACE_MAX_FIELD_CHARS`` 调整），超出截断并标注原长，
   防止一个超大 prompt 把磁盘写爆。
 - 轮转：默认单文件 20MB、保留 5 个备份，可用
-  ``AGENT_MOSS_TRACE_MAX_BYTES`` / ``AGENT_MOSS_TRACE_BACKUP_COUNT`` 调整。
+  ``AGENT_MOSS_TRACE_MAX_MB``（易读，支持小数/``MB`` 后缀）/
+  ``AGENT_MOSS_TRACE_MAX_BYTES``（精确字节，优先级更高）/
+  ``AGENT_MOSS_TRACE_BACKUP_COUNT`` 调整。
 - 任何写日志异常都被吞掉：**排障日志绝不能影响主流程**。
 """
 
@@ -38,6 +40,7 @@ import contextvars
 import json
 import logging
 import logging.handlers
+import math
 import os
 import time
 from typing import Any
@@ -61,15 +64,83 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
     return value if value >= minimum else default
 
 
+def _env_int_or_none(name: str, minimum: int = 1) -> int | None:
+    """读取正整数环境变量；未设置/非法/低于下限返回 None。
+
+    与 ``_env_int`` 的区别：调用方需要区分“没配”和“配错了”，以便回退到
+    下一个来源（例如 ``MAX_BYTES`` 没配时再读 ``MAX_MB``）。
+    """
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= minimum else None
+
+
+def _env_mb_as_bytes(name: str) -> int | None:
+    """读取以 MB 为单位的上限并换算成字节。
+
+    允许 ``140`` / ``140.5`` / ``140MB``（大小写不敏感）。非正数或非法值
+    返回 None，交给调用方回退到默认值。
+    """
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    text = raw.lower()
+    if text.endswith("mb"):
+        text = text[:-2].strip()
+    try:
+        mb = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(mb) or mb <= 0:
+        return None
+    return max(1, int(round(mb * 1024 * 1024)))
+
+
 #: 单字段最大字符数（full 模式下才有意义）。默认 64KB。
 _MAX_FIELD_CHARS = _env_int("AGENT_MOSS_TRACE_MAX_FIELD_CHARS", 64 * 1024)
 
 
 def _rotation_config() -> tuple[int, int]:
-    """Trace 文件轮转配置（每次建 handler 时读取，便于部署配置）。"""
-    max_bytes = _env_int("AGENT_MOSS_TRACE_MAX_BYTES", 20 * 1024 * 1024)
+    """Trace 文件轮转配置（每次建 handler 时读取，便于部署配置）。
+
+    优先级：``AGENT_MOSS_TRACE_MAX_BYTES``（精确字节）>
+    ``AGENT_MOSS_TRACE_MAX_MB``（易读 MB）> 默认 20MB。
+    """
+    max_bytes = _env_int_or_none("AGENT_MOSS_TRACE_MAX_BYTES")
+    if max_bytes is None:
+        max_bytes = _env_mb_as_bytes("AGENT_MOSS_TRACE_MAX_MB")
+    if max_bytes is None:
+        max_bytes = 20 * 1024 * 1024
     backup_count = _env_int("AGENT_MOSS_TRACE_BACKUP_COUNT", 5, minimum=0)
     return max_bytes, backup_count
+
+
+class _TraceRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """``backupCount=0`` 时清空当前文件。
+
+    标准库在 ``backupCount=0`` 时只关闭再以追加模式打开，文件会**无限增长**
+    （达到 maxBytes 也不截断），与“不保留备份”的部署预期不符。这里显式
+    删除当前文件，保证关闭备份后单文件仍然有上限。
+    """
+
+    def doRollover(self) -> None:  # noqa: D401 - 覆盖标准库方法
+        if self.backupCount > 0:
+            super().doRollover()
+            return
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        try:
+            os.remove(self.baseFilename)
+        except FileNotFoundError:
+            pass
+        if not self.delay:
+            self.stream = self._open()
 
 #: 掩码键名（小写匹配）。调用方本不该传，这里是最后一道兜底。
 _SECRET_KEYS = frozenset(
@@ -235,7 +306,7 @@ def _ensure_handler() -> logging.Logger:
         if parent:
             os.makedirs(parent, exist_ok=True)
         max_bytes, backup_count = _rotation_config()
-        handler = logging.handlers.RotatingFileHandler(
+        handler = _TraceRotatingFileHandler(
             filename=path,
             maxBytes=max_bytes,
             backupCount=backup_count,

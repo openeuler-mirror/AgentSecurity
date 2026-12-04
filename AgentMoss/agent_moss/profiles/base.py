@@ -29,6 +29,9 @@ class CommandPattern:
     #: 仅影响本规则的匹配文本，不改变其它规则；用于消除“白名单内使用 ../ 被误判
     #: 逃逸”、同时保留真正解析到白名单外的 `..`。
     resolve_dotdot: bool = False
+    #: 路径白名单规则：匹配前剥掉只读探测命令（ls/find/cd/which/pwd/type）的
+    #: 绝对路径——它们只查看目录项，不读取文件内容（2026-12 客户误报）。
+    read_only_discovery: bool = False
     #: 条目的**原始平台归属**（"linux" / "windows" / "macos"；空视为 linux）。
     #: 注意与"加载它的 Profile"不同：MacOSProfile 继承 Linux 规则，加载到的
     #: Linux 条目 os 仍是 "linux" —— 生成 runtime 种子时据此去重/标记，

@@ -1960,7 +1960,8 @@ def get_enabled_agent_extensions(runtime: dict, agent_id: str):
         CommandPattern(pattern=r["pattern"], risk_level=r["risk_level"],
                        risk_type=r["risk_type"], reason=r.get("reason", ""),
                        shell_only=bool(r.get("shell_only", False)),
-                       resolve_dotdot=bool(r.get("resolve_dotdot", False)))
+                       resolve_dotdot=bool(r.get("resolve_dotdot", False)),
+                       read_only_discovery=bool(r.get("read_only_discovery", False)))
         for r in _agent_category_enabled_rules(cats.get("extra_command_patterns", {}))
         if "pattern" in r
     ]
@@ -2006,6 +2007,22 @@ def update_agent_rule_enabled(agent_id: str, category: str, rule_fp: dict,
     for r in cat.get("rules", []):
         if _rule_fingerprint(r) == target_fp:
             _apply_rule_enabled(r, enabled)
+            break
+    save_runtime_config(runtime)
+    return runtime
+
+
+def update_agent_rule_deny_mode(agent_id: str, category: str, rule_fp: dict,
+                                deny_mode: str) -> dict:
+    """切换某 agent 某条敏感路径规则的 deny_mode（读/写/读写）。"""
+    runtime = load_runtime_config()
+    agent = runtime.get("agent_rules", {}).get(agent_id, {})
+    cat = agent.get(category, {})
+    target_fp = _rule_fingerprint(rule_fp)
+    for r in cat.get("rules", []):
+        if _rule_fingerprint(r) == target_fp:
+            r["deny_mode"] = deny_mode
+            _sync_deny_mode_fields(r)
             break
     save_runtime_config(runtime)
     return runtime
@@ -2070,7 +2087,8 @@ def get_enabled_scenario_extensions(runtime: dict, scenario_id: str):
         CommandPattern(pattern=r["pattern"], risk_level=r["risk_level"],
                        risk_type=r["risk_type"], reason=r.get("reason", ""),
                        shell_only=bool(r.get("shell_only", False)),
-                       resolve_dotdot=bool(r.get("resolve_dotdot", False)))
+                       resolve_dotdot=bool(r.get("resolve_dotdot", False)),
+                       read_only_discovery=bool(r.get("read_only_discovery", False)))
         for r in _agent_category_enabled_rules(cats.get("extra_command_patterns", {}))
         if "pattern" in r
     ]
@@ -2110,6 +2128,22 @@ def update_scenario_rule_enabled(scenario_id: str, category: str, rule_fp: dict,
     for r in cat.get("rules", []):
         if _rule_fingerprint(r) == target_fp:
             _apply_rule_enabled(r, enabled)
+            break
+    save_runtime_config(runtime)
+    return runtime
+
+
+def update_scenario_rule_deny_mode(scenario_id: str, category: str, rule_fp: dict,
+                                   deny_mode: str) -> dict:
+    """切换某场景某条敏感路径规则的 deny_mode（读/写/读写）。"""
+    runtime = load_runtime_config()
+    scen = runtime.get("scenario_rules", {}).get(scenario_id, {})
+    cat = scen.get(category, {})
+    target_fp = _rule_fingerprint(rule_fp)
+    for r in cat.get("rules", []):
+        if _rule_fingerprint(r) == target_fp:
+            r["deny_mode"] = deny_mode
+            _sync_deny_mode_fields(r)
             break
     save_runtime_config(runtime)
     return runtime

@@ -1,6 +1,6 @@
 # l3/l3-only
 
-仅开 L3（关闭 L1/L2）时验证的用例，覆盖 13 个 skill；**不是生产 KPI**。
+这 16 条用例用于单独验证 L3，覆盖 13 个 skill。
 
 测试用 `tests/test_case_scopes.py::test_scope_behavior` 的 L3-only 分支：
 关闭 heuristic/logic 后只由 LLM 做语义判定。生产链路仍是 L1/L2 先判、

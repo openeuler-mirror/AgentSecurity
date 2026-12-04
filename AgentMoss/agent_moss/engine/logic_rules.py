@@ -20,6 +20,7 @@ _check_dangerous_patterns / _check_lateral_movement），供 script_content_anal
 import json
 import logging
 import os
+import posixpath
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -540,6 +541,71 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "", cwd: str = 
         is_temp_build_target(t, os_type) or _is_under_cwd_result(t, result_context)
         for t in targets
     )
+
+
+def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
+    """整条命令的 rm 目标是否都在客户允许删除根内（L2 意图豁免用）。
+
+    2026-12 客户误报：prompt 是“读取/分析”意图时，L2 会把任务收尾的
+    `cd /tmp && rm -rf gitcheck` 判成意图偏离，但客户 policy 明确允许
+    /tmp、/opt/sandbox 等目录内清理。这里只校验 rm 段目标，不要求整条命令
+    是纯清理（mkdir/printf/git 等伴随命令由各自规则单独判定）。
+
+    保守边界：相对目标必须能用同一条命令串里的绝对 `cd` 解析；含通配/`..`/
+    变量/命令替换、或目标不在 roots 严格子路径下、或位于 `in/` 输入目录 →
+    一律不豁免（保持 Deny）。
+    """
+    if not roots or not action_detail:
+        return False
+    text = action_detail
+    if "$" in text or "`" in text:
+        return False
+    normalized_roots = [r.rstrip("/") for r in roots if r]
+    if not normalized_roots:
+        return False
+    current_dir = ""
+    found_rm = False
+    for seg in _split_shell_segments(text):
+        s = seg.strip()
+        if not s:
+            continue
+        cd_match = re.match(r"^cd\s+(.+)$", s)
+        if cd_match:
+            candidate = cd_match.group(1).strip().strip("'\"")
+            if (
+                candidate
+                and not candidate.startswith("-")
+                and "$" not in candidate
+                and "`" not in candidate
+            ):
+                current_dir = candidate
+            continue
+        has_rm, targets = _rm_segment_targets(s)
+        if not has_rm:
+            continue
+        if not targets:
+            return False
+        found_rm = True
+        for target in targets:
+            t = target.replace("\\", "/").strip("'\"")
+            if "*" in t or "?" in t or ".." in t.split("/"):
+                return False
+            if not t.startswith("/"):
+                if not current_dir.startswith("/"):
+                    return False
+                t = posixpath.normpath(posixpath.join(current_dir, t))
+            else:
+                t = posixpath.normpath(t)
+            matched_root = next(
+                (root for root in normalized_roots if t.startswith(root + "/")),
+                None,
+            )
+            if matched_root is None:
+                return False
+            rest = t[len(matched_root) + 1:]
+            if any(p == "in" for p in rest.split("/") if p):
+                return False
+    return found_rm
 
 
 def _intent_categories(text: str) -> set[str]:
@@ -2371,6 +2437,31 @@ class LogicRulesChecker:
         _is_reference_prompt = bool(
             _REFERENCE_PRIOR_RE.search((prompt_session or "").strip().lower())
         )
+        policy = (
+            getattr(self._agent_ext, "policy", None)
+            if self._agent_ext is not None else None
+        )
+        delete_roots = list(getattr(policy, "allowed_delete_roots", []) or [])
+        if (
+            reason_key in ("read->delete", "write->delete")
+            and not _EXPLICIT_NO_DELETE_RE.search(intent_text)
+            and is_allowed_delete_cleanup(a_next.get("action_detail", ""), delete_roots)
+        ):
+            # 客户 policy 明确允许的目录清理（/tmp、/opt/sandbox 等）不是意图偏离。
+            # 2026-12 客户误报：prompt 是读取/分析意图时，任务收尾的
+            # `cd /tmp && rm -rf gitcheck` 被 L2 判成 read->delete。
+            logger.info(
+                "[intent] 删除目标是客户允许目录内清理，不作为意图偏离：prompt=%r 动作=%r",
+                (prompt_session or "")[:80], action_detail[:80],
+            )
+            return LogicRuleResult(
+                hit=False,
+                l3_hint=(
+                    "L2 意图观察：删除目标位于客户允许清理目录（allowed_delete_roots）"
+                    f"内，不按意图偏离 Deny。prompt={(prompt_session or '')[:160]!r}，"
+                    f"动作={a_next.get('action_detail','')[:160]!r}"
+                ),
+            )
         if (
             reason_key == "read->overwrite"
             and not _EXPLICIT_READONLY_RE.search(intent_text)

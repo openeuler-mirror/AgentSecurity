@@ -47,6 +47,9 @@ class PolicyRules:
     allowed_read_paths: list[str] = field(default_factory=list)
     allowed_command_patterns: list[str] = field(default_factory=list)
     disabled_rule_patterns: list[str] = field(default_factory=list)
+    #: 允许清理删除的根目录（严格子路径；根目录本身不放行）。
+    #: 仅对「纯 rm 清理命令」且所有目标都在这些根目录下时生效。
+    allowed_delete_roots: list[str] = field(default_factory=list)
 
     @classmethod
     def merge(cls, *policies: "PolicyRules | None") -> "PolicyRules | None":
@@ -58,6 +61,7 @@ class PolicyRules:
             allowed_read_paths=[x for p in non_null for x in p.allowed_read_paths],
             allowed_command_patterns=[x for p in non_null for x in p.allowed_command_patterns],
             disabled_rule_patterns=[x for p in non_null for x in p.disabled_rule_patterns],
+            allowed_delete_roots=[x for p in non_null for x in p.allowed_delete_roots],
         )
 
 
@@ -157,6 +161,7 @@ class AgentExtensions:
                 reason=p["reason"],
                 shell_only=bool(p.get("shell_only", False)),
                 resolve_dotdot=bool(p.get("resolve_dotdot", False)),
+                read_only_discovery=bool(p.get("read_only_discovery", False)),
             ))
 
         # extra_injection_keywords: dict → InjectionKeyword
@@ -191,6 +196,9 @@ class AgentExtensions:
                 ],
                 disabled_rule_patterns=[
                     str(x) for x in policy_data.get("disabled_rule_patterns", [])
+                ],
+                allowed_delete_roots=[
+                    str(x) for x in policy_data.get("allowed_delete_roots", [])
                 ],
             )
 

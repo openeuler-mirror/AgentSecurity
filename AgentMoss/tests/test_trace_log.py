@@ -95,6 +95,89 @@ def test_rotation_limits_configurable(trace_file, monkeypatch):
     assert handler.backupCount == 7
 
 
+def test_rotation_mb_configurable(trace_file, monkeypatch):
+    """AGENT_MOSS_TRACE_MAX_MB 按 MB 换算，省得手算一长串字节数。"""
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.delenv("AGENT_MOSS_TRACE_MAX_BYTES", raising=False)
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_MB", "10")
+    trace_log.reset_for_tests()
+    trace_log.trace_full("request", action_type="bash")
+    handlers = logging.getLogger("agent_moss.trace").handlers
+    handler = next(h for h in handlers if hasattr(h, "maxBytes"))
+    assert handler.maxBytes == 10 * 1024 * 1024
+
+
+def test_rotation_mb_accepts_decimal_and_suffix(trace_file, monkeypatch):
+    """0.5MB / 0.5mb 都应可用，方便测试和精细化控制。"""
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.delenv("AGENT_MOSS_TRACE_MAX_BYTES", raising=False)
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_MB", "0.5MB")
+    trace_log.reset_for_tests()
+    trace_log.trace_full("request", action_type="bash")
+    handlers = logging.getLogger("agent_moss.trace").handlers
+    handler = next(h for h in handlers if hasattr(h, "maxBytes"))
+    assert handler.maxBytes == 512 * 1024
+
+
+def test_rotation_bytes_takes_precedence_over_mb(trace_file, monkeypatch):
+    """两个都设置时，精确字节版优先（避免部署时遗留变量互相打架）。"""
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_BYTES", "12345")
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_MB", "10")
+    trace_log.reset_for_tests()
+    trace_log.trace_full("request", action_type="bash")
+    handlers = logging.getLogger("agent_moss.trace").handlers
+    handler = next(h for h in handlers if hasattr(h, "maxBytes"))
+    assert handler.maxBytes == 12345
+
+
+@pytest.mark.parametrize("raw", ["140G", "nan", "inf", "-1", "0"])
+def test_rotation_invalid_mb_falls_back_to_default(trace_file, monkeypatch, raw):
+    """写错单位/非有限值不能把日志变成无限大，回退默认 20MB。"""
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.delenv("AGENT_MOSS_TRACE_MAX_BYTES", raising=False)
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_MB", raw)
+    trace_log.reset_for_tests()
+    trace_log.trace_full("request", action_type="bash")
+    handlers = logging.getLogger("agent_moss.trace").handlers
+    handler = next(h for h in handlers if hasattr(h, "maxBytes"))
+    assert handler.maxBytes == 20 * 1024 * 1024
+
+
+def test_rotation_mb_actually_rotates(trace_file, monkeypatch):
+    """MB 配置不只写进 handler，实际写盘也要按它轮转。"""
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.delenv("AGENT_MOSS_TRACE_MAX_BYTES", raising=False)
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_MB", "0.01")  # 约 10KB
+    monkeypatch.setenv("AGENT_MOSS_TRACE_BACKUP_COUNT", "2")
+    trace_log.reset_for_tests()
+    for i in range(200):
+        trace_log.trace_summary("test.line", i=i, payload="x" * 200)
+    trace_log.flush()
+
+    names = set(os.listdir(trace_file.parent))
+    assert "trace.log.1" in names
+    assert "trace.log.2" in names
+    assert "trace.log.3" not in names
+    for name in names:
+        assert (trace_file.parent / name).stat().st_size < 12 * 1024
+
+
+def test_rotation_zero_backups_keeps_current_file_bounded(trace_file, monkeypatch):
+    """BACKUP_COUNT=0 时当前文件也要封顶，不能无限增长。"""
+    monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "full")
+    monkeypatch.delenv("AGENT_MOSS_TRACE_MAX_BYTES", raising=False)
+    monkeypatch.setenv("AGENT_MOSS_TRACE_MAX_MB", "0.01")
+    monkeypatch.setenv("AGENT_MOSS_TRACE_BACKUP_COUNT", "0")
+    trace_log.reset_for_tests()
+    for i in range(200):
+        trace_log.trace_summary("test.line", i=i, payload="x" * 200)
+    trace_log.flush()
+
+    assert not (trace_file.parent / "trace.log.1").exists()
+    assert trace_file.stat().st_size < 12 * 1024
+
+
 def test_invalid_level_falls_back_to_summary(trace_file, monkeypatch):
     monkeypatch.setenv("AGENT_MOSS_TRACE_LEVEL", "verbose")
     trace_log.reset_for_tests()

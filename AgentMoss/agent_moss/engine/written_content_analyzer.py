@@ -300,27 +300,30 @@ def strip_shell_docs_only(content: str, *, strip_unquoted: bool = False) -> str:
     return _strip_shell_comments(content)
 
 
-def _line_snippets(content: str, precheck: re.Pattern) -> list[str]:
-    """按行提取命中预筛词的片段（命中行 ±1 行），总大小受限。
+def _line_snippets(content: str, precheck: re.Pattern) -> tuple[list[tuple[str, int, int, str]], bool]:
+    """按行提取命中预筛词的片段（命中行 ±1 行），返回 (片段, 行号) 与是否被截断。
 
-    只对危险行附近跑规则，避免大内容全文扫描（1MB 全文正则 2~4 秒）。
+    行号从 1 开始；只对危险行附近跑规则，避免大内容全文扫描
+    （1MB 全文正则 2~4 秒）。
     """
     lines = content.splitlines()
     picked: set[int] = set()
     for i, line in enumerate(lines):
         if precheck.search(line):
             picked.update({i - 1, i, i + 1})
-    snippets: list[str] = []
+    snippets: list[tuple[str, int, int, str]] = []
     total = 0
+    truncated = False
     for i in sorted(picked):
         if i < 0 or i >= len(lines):
             continue
         s = lines[i]
         if total + len(s) > _MAX_SCAN:
+            truncated = True
             break
-        snippets.append(s)
+        snippets.append((s, i + 1, 0, ""))
         total += len(s) + 1
-    return snippets
+    return snippets, truncated
 
 
 def _call_name(node: ast.AST) -> str:
@@ -352,13 +355,13 @@ def _string_values(node: ast.AST) -> list[str]:
     return []
 
 
-def _python_snippets(content: str) -> tuple[list[str], bool]:
-    """AST 遍历真实调用，返回 (危险调用片段, 是否解析成功)。"""
+def _python_snippets(content: str) -> tuple[list[tuple[str, int, int, str]], bool]:
+    """AST 遍历真实调用，返回 ((片段, 行号, 列号, 调用名), 是否解析成功)。"""
     try:
         tree = ast.parse(content)
     except (SyntaxError, ValueError):
         return [], False
-    snippets: list[str] = []
+    snippets: list[tuple[str, int, int, str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -368,21 +371,64 @@ def _python_snippets(content: str) -> tuple[list[str], bool]:
         args: list[str] = []
         for arg in node.args:
             args.extend(_string_values(arg))
-        snippets.append(f"{name}({' '.join(args)})")
+        snippets.append((
+            f"{name}({' '.join(args)})",
+            int(getattr(node, "lineno", 0) or 0),
+            int(getattr(node, "col_offset", 0) or 0) + 1,
+            name,
+        ))
     return snippets, True
 
 
-def _scan_snippets(snippets: list[str], scanner, deadline: float) -> HeuristicResult | None:
+_MAX_EVIDENCE = 5
+_MAX_SNIPPET_CHARS = 160
+
+
+def _scan_snippets(
+    snippets: list[tuple[str, int, int, str]], scanner, deadline: float,
+) -> tuple[HeuristicResult | None, list[dict], bool]:
+    """扫描片段，返回 (最高风险结果, 证据列表, 是否因时间预算未扫完)。
+
+    证据来自**已经存在的扫描结果**：行号/列号是片段自带元数据，
+    pattern 是 scanner 已匹配到的规则，不额外再扫内容。
+    """
     best: HeuristicResult | None = None
-    for snippet in snippets:
+    evidence: list[dict] = []
+    timed_out = False
+    seen: set[tuple] = set()
+    for text, line, column, call_name in snippets:
         if time.monotonic() > deadline:
+            timed_out = True
             break
-        result = scanner.scan(snippet)
+        result = scanner.scan(text)
         if not result.hit:
             continue
         if best is None or _priority(result.risk_level) > _priority(best.risk_level):
             best = result
-    return best
+        if call_name:
+            # Python AST：危险调用本身就是最准确的“规则”。
+            rule_id = f"py_dangerous_call:{call_name}"
+            pattern = call_name
+        else:
+            rule_id = result.violated_rule or result.rule_id or "l1_content"
+            pattern = "; ".join((result.matched_patterns or [rule_id])[:3])
+            if len(pattern) > _MAX_SNIPPET_CHARS:
+                pattern = pattern[:_MAX_SNIPPET_CHARS] + "…"
+        key = (line, column, rule_id, pattern)
+        if key in seen or len(evidence) >= _MAX_EVIDENCE:
+            continue
+        seen.add(key)
+        evidence.append({
+            "field": "content",
+            "line": line or None,
+            "column": column or None,
+            "snippet": (text or "")[:_MAX_SNIPPET_CHARS],
+            "rule_id": rule_id,
+            "pattern": pattern,
+            # AST 自带行列 → exact；shell 行号精确但列号未算 → line。
+            "precision": "exact" if call_name and column else "line",
+        })
+    return best, evidence, timed_out
 
 
 _PRIORITY = {"critical": 4, "high": 3, "medium": 2, "low": 1}
@@ -416,9 +462,11 @@ def analyze_written_content(
     # 分隔符后的前导空白（`— import os`）会让 ast.parse 报 unexpected indent；
     # 去掉行首空白不改变语义（shell/python 顶层语句允许前导空格）。
     content = content.lstrip()
+    content_truncated = len(content) > _MAX_CONTENT
     content = content[:_MAX_CONTENT]
 
     resolved = True
+    scan_truncated = False
     if language == "python":
         if not _PY_PRECHECK.search(content):
             return None
@@ -431,12 +479,17 @@ def analyze_written_content(
             content = literal_stripper(content)
         if not _SHELL_PRECHECK.search(content):
             return None
-        snippets = _line_snippets(content, _SHELL_PRECHECK)
+        snippets, scan_truncated = _line_snippets(content, _SHELL_PRECHECK)
 
     deadline = time.monotonic() + _MAX_MS / 1000.0
-    best = _scan_snippets(snippets, scanner, deadline)
+    best, evidence, timed_out = _scan_snippets(snippets, scanner, deadline)
     if best is None:
         return None
+    truncated = content_truncated or scan_truncated or timed_out
+    for item in evidence:
+        item["path"] = path
+        item["scanned_bytes"] = len(content)
+        item["truncated"] = truncated
     if not resolved:
         # 解析失败：不直接 Deny，降级 medium 交 L2/L3
         return HeuristicResult(
@@ -446,5 +499,7 @@ def analyze_written_content(
             reason=f"{best.reason}（内容无法完整静态解析，降级为可疑）",
             risk_type=best.risk_type,
             violated_rule=best.violated_rule,
+            evidence=evidence,
         )
+    best.evidence = evidence
     return best

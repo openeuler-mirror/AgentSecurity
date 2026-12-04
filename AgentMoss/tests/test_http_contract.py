@@ -32,6 +32,8 @@ ANALYZE_FIELDS = {
     "reason": str,
     "risk_level": str,
     "risk_type": str,
+    "source": str,
+    "action_desc": str,
     "violated_layers": list,
     "policy": str,
     "violated_policy": str,
@@ -61,6 +63,7 @@ def test_analyze_response_schema(client):
         assert field in body, f"响应缺少字段: {field}"
         assert isinstance(body[field], typ), f"{field} 类型变了: {type(body[field])}"
     assert body["decision"] in ("Allow", "Deny")
+    assert body["source"], "source 不能为空（看板用它区分 L1/L2/L3/fail_closed）"
 
 
 @pytest.mark.parametrize("incremental", ["off", "on", "error"])
