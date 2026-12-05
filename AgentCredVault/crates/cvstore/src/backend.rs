@@ -70,30 +70,66 @@ pub trait Backend: Send + Sync {
 
 mod fs;
 
-#[cfg(all(feature = "backend-file", not(feature = "backend-sdf")))]
+#[cfg(all(
+    feature = "backend-file",
+    not(any(feature = "backend-sdf", feature = "backend-sg"))
+))]
 mod file;
-#[cfg(all(feature = "backend-sdf", not(feature = "backend-file")))]
+#[cfg(all(
+    feature = "backend-sdf",
+    not(any(feature = "backend-file", feature = "backend-sg"))
+))]
 mod sdf;
-#[cfg(all(feature = "backend-sdf", not(feature = "backend-file")))]
+#[cfg(all(
+    feature = "backend-sdf",
+    not(any(feature = "backend-file", feature = "backend-sg"))
+))]
 mod sdf_encrypted;
+#[cfg(all(
+    feature = "backend-sg",
+    not(any(feature = "backend-file", feature = "backend-sdf"))
+))]
+pub mod sg;
 
 /// Opens the storage backend selected at compile time.
 ///
 /// The concrete implementation is deliberately hidden: callers only receive
 /// the `Backend` contract and must not depend on whether it is local files,
 /// memory, object storage, or something else.
-#[cfg(all(feature = "backend-file", not(feature = "backend-sdf")))]
+#[cfg(all(
+    feature = "backend-file",
+    not(any(feature = "backend-sdf", feature = "backend-sg"))
+))]
 pub fn get_backend(root: impl Into<PathBuf>) -> std::io::Result<Box<dyn Backend>> {
     Ok(Box::new(file::FileBackend::open(root)?))
 }
 
-#[cfg(all(feature = "backend-sdf", not(feature = "backend-file")))]
+#[cfg(all(
+    feature = "backend-sdf",
+    not(any(feature = "backend-file", feature = "backend-sg"))
+))]
 pub fn get_backend(root: impl Into<PathBuf>) -> std::io::Result<Box<dyn Backend>> {
     Ok(Box::new(sdf_encrypted::SdfEncryptedBackend::open(root)?))
 }
 
-#[cfg(all(feature = "backend-file", feature = "backend-sdf"))]
+#[cfg(all(
+    feature = "backend-sg",
+    not(any(feature = "backend-file", feature = "backend-sdf"))
+))]
+pub fn get_sg_backend(cfg: sg::SgConfig) -> Result<Box<dyn Backend>, BackendError> {
+    Ok(Box::new(sg::SgBackend::open(cfg)?))
+}
+
+#[cfg(any(
+    all(feature = "backend-file", feature = "backend-sdf"),
+    all(feature = "backend-file", feature = "backend-sg"),
+    all(feature = "backend-sdf", feature = "backend-sg"),
+))]
 compile_error!("select only one storage backend feature");
 
-#[cfg(not(any(feature = "backend-file", feature = "backend-sdf")))]
+#[cfg(not(any(
+    feature = "backend-file",
+    feature = "backend-sdf",
+    feature = "backend-sg"
+)))]
 compile_error!("select a storage backend feature, e.g. --features backend-file");

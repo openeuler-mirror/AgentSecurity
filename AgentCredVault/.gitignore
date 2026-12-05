@@ -1,4 +1,6 @@
 .claude
 .agents
 target
+__pycache__/
+*.pyc
 
