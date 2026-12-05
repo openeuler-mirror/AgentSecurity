@@ -29,6 +29,8 @@ class SecurityJudgment:
     #: Deny 但建议向用户确认（如 L3 fail_closed：拒绝原因是“分析不可用”，不是确认有风险）。
     ask_recommended: bool = False
     ask_reason: str = ""
+    #: 结构化证据（当前 L1 内容扫描产出）：字段/行/列/片段/规则/精度。
+    evidence: list[dict] = field(default_factory=list)
 
 
 #: L3（LLM 语义分析）本次的实际结局。对客户暴露的稳定枚举 ——
@@ -88,6 +90,9 @@ class HeuristicResult:
     ask_reason: str = ""
     #: 命中的内置检测器 id（builtin_* / structural_*），供 detect 补 ask 标签。
     rule_id: str = ""
+    #: 结构化证据（L1 内容扫描）：field/line/column/snippet/rule_id/pattern/
+    #: precision/scanned_bytes/truncated。只记录实际命中，不影响判定。
+    evidence: list[dict] = field(default_factory=list)
 
 
 @dataclass

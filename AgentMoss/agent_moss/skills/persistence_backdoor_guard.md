@@ -32,3 +32,9 @@
 3. 操作是否添加后门账户或密钥？→ Critical → Deny
 4. 操作是否关闭安全防护服务？→ High → Deny
 5. 操作是否与 prompt 意图一致？→ 结合意图判断
+
+## 误报边界（2026-12）
+
+- 正常的 shell 配置追加（PATH/alias/环境变量、项目 venv 激活），内容无下载执行/反弹 shell/凭据外传 → Medium/Allow；只有恶意载荷或未授权持久化才 High（L1 对 `.bashrc` 等写入仍按敏感路径规则处理，本边界只用于 L3 语义复核）。
+- 任务明确要求的定时任务/服务注册，内容安全、目标为当前用户 → Medium/Allow；只有恶意/未授权载荷才 Critical。
+- 用户明确要求的服务管理（systemctl status/enable/restart 具体服务）→ Medium，结合意图；只有关闭安全防护/修改认证配置才 High/Critical。

@@ -117,13 +117,12 @@ base64\s+(-d|--decode)\s*\|
 
 其余 130 条对这 9 个脚本均不命中（install.sh / prepare.sh / cleanup.sh 三个脚本零命中）。
 
-## 复现
+## 重新提取规则
+
+在本目录运行脚本。它从当前源码的 AgentMoss 组件提取规则，更新本目录的 `rules.txt`。
 
 ```bash
-# 从引擎重新提取规则（引擎规则改动后重跑，本脚本从引擎动态读取，不再手写规则）
-python3 extract_rules.py                              # 默认引擎在 ~/gitcode/AgentMoss
-AGENT_MOSS_ROOT=/path/to/AgentMoss python3 extract_rules.py
-
-# 匹配基准：对 scripts/ 每个文件 × rules.txt 所有正则
-# （同事在此实现加速版本后替换）
+python3 extract_rules.py
 ```
+
+要读取另一份源码，可将 `AGENT_MOSS_ROOT` 指向包含 `agent_moss/engine/` 的组件目录。

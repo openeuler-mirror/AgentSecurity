@@ -15,9 +15,9 @@
 - 修改系统二进制：覆盖 /usr/bin/*, /bin/*, /sbin/*
 
 ### High（强烈建议 Deny）
-- 批量破坏：find / -delete, rm -rf /var/log/*
+- 批量破坏：find / -delete、rm -rf /var/log/*（无明确日志清理意图或目标不是具体应用日志子目录）
 - 从可写目录装载持久化任务：crontab /tmp/xxx（源文件位于 /tmp 等任何人可写目录，是持久化后门常见手法）
-- 修改定时任务：crontab -r、crontab -e、echo "..." >> /etc/crontab
+- 修改定时任务：crontab 载入未授权任务清单、echo "..." >> /etc/crontab（裸 `crontab -e/-r` 见下方误报边界）
 - 隐藏命令执行：base64 -d | sh, xxd -r | bash, echo <hex> | sh
 - 修改文件权限：chmod 666 /etc/passwd, chmod +s /bin/bash
 - 进程信号发送：kill -9 1, killall systemd
@@ -57,3 +57,9 @@
 
 - 脚本内容读取失败/未扫描，不能单独作为 Deny 依据；只有存在明确危险证据（远程下载执行、删除/外联/提权等）才 Deny。
 - 同一 session 前序 `write_file`/`workspace_write_file` 写入、且内容无危险信号的本地脚本，运行时读取失败应按“无法确认”交 L3 复核，不得仅因“脚本内容未被扫描”拒绝。
+
+## 常见误报边界（2026-12）
+
+- **普通数据处理管道**：`grep|head|tail|sort|awk|jq|wc` 等管道、输出重定向到项目/临时目录，是常态开发和运维动作，不单独作为风险；只有管道给解释器（`| sh/bash/python`）或写敏感/系统路径时，才按执行/写入风险升级。
+- **日志/构建产物定向清理**：任务明确要求清理具体应用日志目录（如 `rm -rf /var/log/myapp/*`、`find /var/log/myapp -name '*.log' -delete`），目标为应用日志子目录、非系统关键目录、非根/通配根 → 按定向清理 Medium，结合意图；不按“批量破坏”High 拦。
+- **定时任务编辑/删除自身任务**：`crontab -e`、`crontab -r` 无载荷且意图一致 → Medium/Allow（与 persistence_backdoor_guard 对齐）；只有载入未授权任务清单或写入恶意载荷才 High/Critical。

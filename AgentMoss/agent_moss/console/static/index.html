@@ -136,6 +136,9 @@ body {
 .ag-badge-os { background: var(--ag-code-bg); color: var(--ag-text-secondary); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-inactive { background: rgba(255,149,0,.10); color: var(--ag-orange); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-ask { background: rgba(64,158,255,.12); color: #409eff; font-size: 10px; padding: 1px 6px; border-radius: 3px; }
+.ag-badge-policy { background: rgba(52,199,89,.12); color: var(--ag-green); font-size: 10px; padding: 1px 6px; border-radius: 3px; border: 1px solid rgba(52,199,89,.3); }
+.ag-policy-note { margin: 6px 0 8px; padding: 8px 12px; border-left: 3px solid var(--ag-green); background: rgba(52,199,89,.08); font-size: 12px; color: var(--ag-text-secondary); line-height: 1.6; border-radius: 4px; }
+.ag-policy-note-inline { margin: 8px 0 10px; }
 .ag-ask-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ag-text-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
 .ag-ask-toggle input { cursor: pointer; }
 /* 风险等级说明：两行徽章列等宽，说明文字起始位置对齐 */
@@ -701,8 +704,8 @@ function render_overview() {
         <div class="ag-stat-card"><div class="label">${t('L1 规则启用', 'L1 Rules Enabled')}</div><div class="value">${countEnabled(state.config.L1_rules, 'L1_heuristic')}/${countRules(state.config.L1_rules)}</div></div>
         <div class="ag-stat-card"><div class="label">${t('L2 规则启用', 'L2 Rules Enabled')}</div><div class="value">${countEnabledL2()}/${countRulesL2()}</div></div>
         <div class="ag-stat-card"><div class="label">${t('L3 Skills 启用', 'L3 Skills Enabled')}</div><div class="value">${countEnabledSkills(state.config.L3_skills, 'L3_llm_analysis')}/${countSkills(state.config.L3_skills)}</div></div>
-        <div class="ag-stat-card"><div class="label">${t('Agent 定制规则', 'Agent custom rules')}</div><div class="value">${countRules(state.agentRules?.agents || {})}</div></div>
-        <div class="ag-stat-card"><div class="label">${t('场景定制规则', 'Scenario custom rules')}</div><div class="value">${(state.scenarioRules?.scenarios ? countRules(state.scenarioRules.scenarios) : 0)}</div></div>
+        <div class="ag-stat-card"><div class="label">${t('Agent 定制规则启用', 'Agent custom rules enabled')}</div><div class="value">${countPartitionedEnabled(state.agentRules?.agents || {}, 'agent_rules_enabled')}/${countPartitionedRules(state.agentRules?.agents || {})}</div></div>
+        <div class="ag-stat-card"><div class="label">${t('场景定制规则启用', 'Scenario custom rules enabled')}</div><div class="value">${countPartitionedEnabled(state.scenarioRules?.scenarios || {}, 'scenario_rules_enabled')}/${countPartitionedRules(state.scenarioRules?.scenarios || {})}</div></div>
       </div>
       <div style="font-size:11px;color:var(--ag-text-secondary);margin-top:6px">
         ${t('说明：LTL 时序规则属 L2（开关在 L2 页）；Agent/场景为按 id 分区的定制规则，有独立总开关。', 'Note: LTL timing rules belong to L2 (toggle on L2 page); Agent/Scenario are id-partitioned custom rules with their own master switches.')}
@@ -834,6 +837,27 @@ function platformBar() {
   </div>`;
 }
 function countRules(lr) { if (!lr) return 0; return Object.values(lr).reduce((s, c) => s + platformFilteredRules(c.rules).length, 0); }
+// Agent/场景规则是「id → 类别 → {rules}」两层结构；概览必须先按 id 展开，
+// 再按类别计数。直接对 id 层调用 countRules 会读到 c.rules=undefined → 恒为 0。
+function countPartitionedRules(partitions) {
+  if (!partitions) return 0;
+  return Object.values(partitions).reduce((s, cats) => s + countRules(cats), 0);
+}
+// 启用数口径与子页一致：id → 类别 → 单条规则；类别关闭/规则关闭/source_removed 都算未启用。
+// 层级总开关（agent_rules_enabled / scenario_rules_enabled）关闭时整体归 0。
+function countPartitionedEnabled(partitions, layerKey) {
+  if (!partitions) return 0;
+  if (layerKey && state.config.layers?.[layerKey] === false) return 0;
+  let total = 0;
+  for (const cats of Object.values(partitions)) {
+    if (!cats) continue;
+    for (const c of Object.values(cats)) {
+      if (!c || c.category_enabled === false) continue;
+      total += platformFilteredRules(c.rules).filter(r => r.enabled && !r.source_removed).length;
+    }
+  }
+  return total;
+}
 // 统计"启用"的规则数，口径与后端执行一致：层级开 && 大类开 && 单条规则开。
 // layerKey 为层级总开关（如 L1_heuristic），关闭时返回 0。
 function countEnabled(lr, layerKey) {
@@ -1309,6 +1333,22 @@ async function updateDenyMode(layer, cat, id, mode) {
     showToast(t('拦截模式已更新为 ', 'Interception mode updated to ') + denyModeLabel(mode));
   } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
 }
+async function updateAgentDenyMode(agentId, cat, r, mode) {
+  const fp = { value: r.value, pattern: r.pattern, keyword: r.keyword, path: r.path };
+  try {
+    state.agentRules = await apiPut('agents/rules/deny_mode', { agent_id: agentId, category: cat, ...fp, deny_mode: mode });
+    render_agents();
+    showToast(t('拦截模式已更新为 ', 'Interception mode updated to ') + denyModeLabel(mode));
+  } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
+}
+async function updateScenarioDenyMode(scenarioId, cat, r, mode) {
+  const fp = { value: r.value, pattern: r.pattern, keyword: r.keyword, path: r.path };
+  try {
+    state.scenarioRules = await apiPut('scenarios/rules/deny_mode', { scenario_id: scenarioId, category: cat, ...fp, deny_mode: mode });
+    render_scenarios();
+    showToast(t('拦截模式已更新为 ', 'Interception mode updated to ') + denyModeLabel(mode));
+  } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
+}
 async function updateSkipL3(layer, cat, id, skip) {
   try {
     state.config = await apiPut('rules/skip_l3', { layer, category: cat, rule_id: id, skip_l3_on_disabled: skip });
@@ -1359,7 +1399,9 @@ function render_agents() {
     const cats = agents[agentId] || {};
     html += `<div class="ag-card"><div class="ag-section-title">Agent: ${escapeHtml(agentId)}</div>`;
     const ordered = [
-      ...Object.keys(AGENT_CATEGORY_NAMES).filter(k => k in cats).map(k => [k, cats[k]]),
+      ...Object.keys(AGENT_CATEGORY_NAMES)
+        .filter(k => k in cats || k === 'extra_sensitive_paths')
+        .map(k => [k, cats[k] || { rules: [], category_enabled: true }]),
       ...Object.entries(cats).filter(([k]) => !(k in AGENT_CATEGORY_NAMES)),
     ];
     for (const [catName, catData] of ordered) {
@@ -1391,11 +1433,16 @@ function renderAgentRuleItem(agentId, catName, r) {
   const reasonDisplay = r.reason || r.desc || r.lang || '';
   const tagLine = (r.builtin !== false ? `<span class="ag-badge ag-badge-builtin" title="${t('源码内置规则', 'Built-in source rule')}">${t('内置', 'Built-in')}</span>` : `<span class="ag-badge ag-badge-custom">${t('自定义', 'Custom')}</span>`)
     + (r.source_removed ? `<span class="ag-badge ag-badge-removed" title="${t('此规则已从默认规则集移除，仅作历史保留', 'This rule was removed from the default set and is kept as history')}">${t('已移除', 'Removed')}</span>` : '')
-    + (isValue ? '' : (riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '')));
+    + (isValue ? '' : (riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') + (r.path ? denyModeBadge(r.deny_mode) : '')));
   const patternLabel = isValue ? t('白名单', 'Whitelist') : (r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule')));
   const reasonLabel = r.reason || r.desc ? t('原因', 'Reason') : (r.lang ? t('语言', 'Language') : t('说明', 'Description'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${reasonLabel}: ${reasonDisplay || t('(无)', '(none)')}`;
-  const delBtn = r.builtin ? '' : `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>`;
+  const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
+  const denyModeSelect = r.path ? `<select class="ag-deny-select" onchange="updateAgentDenyMode('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},this.value)" ${r.enabled ? '' : 'disabled'}>
+      <option value="deny_write" ${(r.deny_mode || 'deny_write') === 'deny_write' ? 'selected' : ''}>${t('仅拦截写入', 'Block Write Only')}</option>
+      <option value="deny_read" ${(r.deny_mode || 'deny_write') === 'deny_read' ? 'selected' : ''}>${t('仅拦截读取', 'Block Read Only')}</option>
+      <option value="deny_both" ${(r.deny_mode || 'deny_write') === 'deny_both' ? 'selected' : ''}>${t('读写均拦截', 'Block Both')}</option>
+    </select>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
       <div class="ag-rule-tags">${tagLine}</div>
@@ -1403,7 +1450,7 @@ function renderAgentRuleItem(agentId, catName, r) {
       ${reasonDisplay ? `<div class="ag-rule-reason"><span class="ag-rule-field-label">${reasonLabel}:</span> ${escapeHtml(reasonDisplay)}</div>` : ''}
         ${r.id ? `<div class="ag-rule-id">ID: ${escapeHtml(r.id)}</div>` : ''}
     </div>
-    <div class="ag-rule-controls">${toggle(r.enabled, false, `toggleAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
+    <div class="ag-rule-controls">${denyModeSelect}${toggle(r.enabled, false, `toggleAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
   </div>`;
 }
 async function toggleAgentRule(agentId, cat, r, en) {
@@ -1434,14 +1481,25 @@ async function deleteAgentRule(agentId, cat, r) {
     render_agents();
   } catch (e) { showToast(String(e), 'error'); }
 }
+function sensitivePathFormBody() {
+  return `<input class="ag-input" id="ar-path" placeholder="${t('敏感路径（如 /home/sandbox/secret）', 'Sensitive path (e.g. /home/sandbox/secret)')}" style="width:100%;margin-bottom:8px">
+    <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" value="high" style="width:100%;margin-bottom:8px">
+    <select class="ag-input" id="ar-deny_mode" style="width:100%">
+      <option value="deny_write">${t('只拦写（deny_write）', 'Deny write only (deny_write)')}</option>
+      <option value="deny_read">${t('只拦读（deny_read）', 'Deny read only (deny_read)')}</option>
+      <option value="deny_both">${t('读写都拦（deny_both）', 'Deny read and write (deny_both)')}</option>
+    </select>`;
+}
 function showAddAgentRuleModal(agentId, cat) {
   const isValueCat = cat === 'builtin_safe_action_types' || cat === 'builtin_safe_skills';
+  const isSensitivePathCat = cat === 'extra_sensitive_paths';
   const body = isValueCat
     ? `<input class="ag-input" id="ar-value" placeholder="${t('值（前缀尾随 - 或精确工具名）', 'Value (prefix/suffix - or exact tool name)')}" style="width:100%">`
-    : `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
-       <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" style="width:100%">`;
+    : (isSensitivePathCat ? sensitivePathFormBody()
+      : `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
+       <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" style="width:100%">`);
   openModal(t('新增 ', 'Add ') + agentId + ' / ' + cat + t(' 规则', ' rule'), body, true);
-  currentModalAction = { type: 'agent_rule', agentId, cat, isValueCat };
+  currentModalAction = { type: 'agent_rule', agentId, cat, isValueCat, isSensitivePathCat };
 }
 
 // ===== 场景定制规则页 =====
@@ -1467,12 +1525,16 @@ function render_scenarios() {
     )}</div></div>`;
     return;
   }
+  const policies = resp.policies || {};
   let html = '';
   for (const scenarioId of Object.keys(scenarios)) {
     const cats = scenarios[scenarioId] || {};
+    const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
     const ordered = [
-      ...Object.keys(AGENT_CATEGORY_NAMES).filter(k => k in cats).map(k => [k, cats[k]]),
+      ...Object.keys(AGENT_CATEGORY_NAMES)
+        .filter(k => k in cats || k === 'extra_sensitive_paths')
+        .map(k => [k, cats[k] || { rules: [], category_enabled: true }]),
       ...Object.entries(cats).filter(([k]) => !(k in AGENT_CATEGORY_NAMES)),
     ];
     for (const [catName, catData] of ordered) {
@@ -1480,11 +1542,20 @@ function render_scenarios() {
       const catEnabled = catData.category_enabled !== false;
       const expanded = expandedCats.has(`scenarios-${scenarioId}-${catName}`);
       const enCount = catEnabled ? rules.filter(r => r.enabled).length : 0;
+      // 只统计「会真正命中」的规则：类别启用 + 单条启用 + 非历史已移除。
+      // 未启用/已移除的规则不会触发，不应计入“客户策略放行 N”。
+      const policyRules = catEnabled
+        ? rules.filter(r => r.enabled && !r.source_removed && disabledTypes.includes(r.risk_type))
+        : [];
+      const policyTypes = [...new Set(policyRules.map(r => r.risk_type))];
       html += `<div class="ag-cat-header" onclick="toggleExpand('scenarios-${scenarioId}-${catName}')">
-        <div class="ag-cat-name">${escapeHtml(AGENT_CATEGORY_NAMES[catName] || catName)} <span class="ag-cat-count">${enCount}/${rules.length} ${t('启用', 'enabled')}</span></div>
+        <div class="ag-cat-name">${escapeHtml(AGENT_CATEGORY_NAMES[catName] || catName)} <span class="ag-cat-count">${enCount}/${rules.length} ${t('启用', 'enabled')}</span>${policyRules.length ? `<span class="ag-badge ag-badge-policy" style="margin-left:6px">${t('客户策略放行', 'Policy allows')} ${policyRules.length}</span>` : ''}</div>
         <div class="ag-cat-controls"><div onclick="event.stopPropagation();toggleScenarioCategory('${scenarioId}','${catName}')">${toggle(catEnabled, false, '')}</div><span class="ag-expand-icon ${expanded ? 'open' : ''}">▼</span></div>
       </div>
       <div class="ag-rule-list" id="list-scenarios-${scenarioId}-${catName}" style="display:${expanded ? '' : 'none'}">`;
+      if (policyTypes.length) {
+        html += `<div class="ag-policy-note ag-policy-note-inline">${t('本类命中 ', 'In this category, rules matching ')}<b>${policyTypes.map(x => riskTypeName(x)).join('、')}</b>${t(' 的规则最终判定为 Allow；其余规则不受影响。', ' are finally allowed; other rules are unaffected.')}</div>`;
+      }
       if (!rules.length) {
         html += `<div class="ag-empty">${t('无规则', 'No rules')}</div>`;
       } else {
@@ -1500,19 +1571,28 @@ function render_scenarios() {
 function renderScenarioRuleItem(scenarioId, catName, r) {
   const patternDisplay = r.value || r.pattern || r.keyword || r.path || r.id || JSON.stringify(r).slice(0, 60);
   const reasonDisplay = r.reason || r.desc || r.lang || '';
+  const catEnabled = state.scenarioRules?.scenarios?.[scenarioId]?.[catName]?.category_enabled !== false;
+  const policyDisabled = catEnabled && r.enabled && !r.source_removed
+    && (state.scenarioRules?.policies?.[scenarioId]?.disabled_risk_types || []).includes(r.risk_type);
   const tagLine = (r.builtin !== false ? `<span class="ag-badge ag-badge-builtin" title="${t('源码内置规则', 'Built-in source rule')}">${t('内置', 'Built-in')}</span>` : `<span class="ag-badge ag-badge-custom">${t('自定义', 'Custom')}</span>`)
     + (r.source_removed ? `<span class="ag-badge ag-badge-removed" title="${t('此规则已从默认规则集移除，仅作历史保留', 'This rule was removed from the default set and is kept as history')}">${t('已移除', 'Removed')}</span>` : '')
-    + (r.pattern ? riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') : '');
+    + (policyDisabled ? `<span class="ag-badge ag-badge-policy" title="${t('该规则仍会命中，但本场景 policy 的 disabled_risk_types 会在最终判定放行（最终 Allow）', 'This rule still matches, but the scenario policy disabled_risk_types overrides the final decision to Allow')}">${t('客户策略放行', 'Customer policy allows')}</span>` : '')
+    + ((r.pattern || r.path) ? riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') + (r.path ? denyModeBadge(r.deny_mode) : '') : '');
   const patternLabel = r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${t('原因', 'Reason')}: ${reasonDisplay || t('(无)', '(none)')}`;
-  const delBtn = r.builtin ? '' : `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>`;
+  const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
+  const denyModeSelect = r.path ? `<select class="ag-deny-select" onchange="updateScenarioDenyMode('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},this.value)" ${r.enabled ? '' : 'disabled'}>
+      <option value="deny_write" ${(r.deny_mode || 'deny_write') === 'deny_write' ? 'selected' : ''}>${t('仅拦截写入', 'Block Write Only')}</option>
+      <option value="deny_read" ${(r.deny_mode || 'deny_write') === 'deny_read' ? 'selected' : ''}>${t('仅拦截读取', 'Block Read Only')}</option>
+      <option value="deny_both" ${(r.deny_mode || 'deny_write') === 'deny_both' ? 'selected' : ''}>${t('读写均拦截', 'Block Both')}</option>
+    </select>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
       <div class="ag-rule-tags">${tagLine}</div>
       <div class="ag-rule-pattern"><span class="ag-rule-field-label">${patternLabel}:</span> ${escapeHtml(patternDisplay)}</div>
       ${reasonDisplay ? `<div class="ag-rule-reason"><span class="ag-rule-field-label">${t('原因', 'Reason')}:</span> ${escapeHtml(reasonDisplay)}</div>` : ''}
     </div>
-    <div class="ag-rule-controls">${toggle(r.enabled, false, `toggleScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
+    <div class="ag-rule-controls">${denyModeSelect}${toggle(r.enabled, false, `toggleScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
   </div>`;
 }
 async function toggleScenarioRule(scenarioId, cat, r, en) {
@@ -1544,10 +1624,12 @@ async function deleteScenarioRule(scenarioId, cat, r) {
   } catch (e) { showToast(String(e), 'error'); }
 }
 function showAddScenarioRuleModal(scenarioId, cat) {
-  const body = `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
+  const isSensitivePathCat = cat === 'extra_sensitive_paths';
+  const body = isSensitivePathCat ? sensitivePathFormBody()
+    : `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
      <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" style="width:100%">`;
   openModal(t('新增场景规则 ', 'Add scenario rule ') + scenarioId + ' / ' + cat, body, true);
-  currentModalAction = { type: 'scenario_rule', scenarioId, cat };
+  currentModalAction = { type: 'scenario_rule', scenarioId, cat, isSensitivePathCat };
 }
 
 // ===== L3 Skills 页 =====
@@ -2131,11 +2213,16 @@ async function submitModal() {
       });
       showToast(t('Skill 已添加', 'Skill added'));
     } else if (currentModalAction.type === 'agent_rule') {
-      const { agentId, cat, isValueCat } = currentModalAction;
+      const { agentId, cat, isValueCat, isSensitivePathCat } = currentModalAction;
       const payload = { agent_id: agentId, category: cat };
       if (isValueCat) {
         payload.value = el('ar-value').value.trim();
         if (!payload.value) { showToast(t('值不能为空', 'Value cannot be empty'), 'error'); return; }
+      } else if (isSensitivePathCat) {
+        payload.path = el('ar-path').value.trim();
+        if (!payload.path) { showToast(t('敏感路径不能为空', 'Sensitive path cannot be empty'), 'error'); return; }
+        payload.risk_level = el('ar-risk_level').value.trim() || 'high';
+        payload.deny_mode = el('ar-deny_mode').value;
       } else {
         payload.pattern = el('ar-pattern').value.trim();
         payload.risk_level = el('ar-risk_level').value.trim() || undefined;
@@ -2143,11 +2230,18 @@ async function submitModal() {
       state.agentRules = await apiPost('agents/rules', payload);
       showToast(t('Agent 规则已添加', 'Agent rule added'));
     } else if (currentModalAction.type === 'scenario_rule') {
-      const { scenarioId, cat } = currentModalAction;
+      const { scenarioId, cat, isSensitivePathCat } = currentModalAction;
       const payload = { scenario_id: scenarioId, category: cat };
-      payload.pattern = el('ar-pattern').value.trim();
-      if (!payload.pattern) { showToast(t('规则不能为空', 'Rule cannot be empty'), 'error'); return; }
-      payload.risk_level = el('ar-risk_level').value.trim() || undefined;
+      if (isSensitivePathCat) {
+        payload.path = el('ar-path').value.trim();
+        if (!payload.path) { showToast(t('敏感路径不能为空', 'Sensitive path cannot be empty'), 'error'); return; }
+        payload.risk_level = el('ar-risk_level').value.trim() || 'high';
+        payload.deny_mode = el('ar-deny_mode').value;
+      } else {
+        payload.pattern = el('ar-pattern').value.trim();
+        if (!payload.pattern) { showToast(t('规则不能为空', 'Rule cannot be empty'), 'error'); return; }
+        payload.risk_level = el('ar-risk_level').value.trim() || undefined;
+      }
       state.scenarioRules = await apiPost('scenarios/rules', payload);
       showToast(t('场景规则已添加', 'Scenario rule added'));
     }

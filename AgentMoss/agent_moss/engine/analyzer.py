@@ -134,6 +134,8 @@ def analyze(
             res.setdefault("l3_outcome", l3_outcome)
             if judgment.degraded:
                 res.setdefault("degraded", list(judgment.degraded))
+            if getattr(judgment, "evidence", None):
+                res.setdefault("evidence", list(judgment.evidence))
             if judgment.ask_recommended:
                 res.setdefault("ask_recommended", True)
                 res.setdefault("ask_reason", judgment.ask_reason)
