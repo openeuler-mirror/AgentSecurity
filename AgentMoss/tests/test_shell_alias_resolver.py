@@ -1,6 +1,8 @@
 """别名/函数解析：分析时让 shell 自己解析，查不到就放行（与脚本文件一致）。"""
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from agent_moss.engine.coordinator import judge_security
@@ -58,6 +60,44 @@ def test_function_body_scanned(alias_home):
     assert res is not None and res.kind == "function"
     assert "rm -rf" in res.expansion
     assert not _judge("ff -la /opt").allowed
+
+
+def _locale_available(name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["locale", "-a"], capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return name in result.stdout
+
+
+@pytest.mark.skipif(
+    not _locale_available("zh_CN.utf8"), reason="zh_CN locale is not installed"
+)
+def test_function_body_scanned_under_non_c_locale(alias_home, monkeypatch):
+    # Regression: `type -a` localizes "is a function" (zh_CN prints 是函数),
+    # so matching English output silently disabled function scanning.
+    monkeypatch.setenv("LANG", "zh_CN.UTF-8")
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    clear_alias_cache()
+    res = resolve_command_prefix("ff -la /opt", "/tmp")
+    assert res is not None and res.kind == "function"
+    assert "rm -rf" in res.expansion
+
+
+def test_function_body_scanned_with_startup_noise(alias_home):
+    # Ubuntu/WSL .bashrc often prints a banner before our marker; parsing
+    # must not assume the marker is the first line.
+    bashrc = alias_home / ".bashrc"
+    bashrc.write_text(
+        bashrc.read_text(encoding="utf-8") + "echo 'welcome to bash'\n",
+        encoding="utf-8",
+    )
+    clear_alias_cache()
+    res = resolve_command_prefix("ff -la /opt", "/tmp")
+    assert res is not None and res.kind == "function"
+    assert "rm -rf" in res.expansion
 
 
 def test_non_bash_action_not_probed(alias_home):
