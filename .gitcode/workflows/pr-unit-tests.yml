@@ -1,0 +1,59 @@
+name: pr-unit-tests
+
+on:
+  pull_request_target:
+    types:
+      - open
+      - reopen
+      - update
+    branches:
+      - master
+  pull_request_comment:
+    types:
+      - created
+    comments:
+      - '^/retest$'
+    branches:
+      - master
+
+env:
+  PR_ID: ${{ atomgit.event.pull_request.number }}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  enable: true
+  max: 3
+  exceed-action: QUEUE
+  preemption:
+    enable: true
+    events: [mr_id]
+
+jobs:
+  unit-tests:
+    name: AgentMoss unit tests
+    runs-on: [ubuntu-latest, x64, small]
+    timeout-minutes: 30
+    permissions:
+      repository: read
+      pr: read
+    steps:
+      - name: Checkout PR merge code
+        uses: checkout
+        with:
+          ref: refs/merge-requests/${{ env.PR_ID }}/merge
+          allow-unsafe-pr-checkout: true
+
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -m pip install --target "$PWD/.ci-deps" \
+            -r AgentMoss/requirements.txt pytest
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh
