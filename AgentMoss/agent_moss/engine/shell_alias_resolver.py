@@ -102,24 +102,41 @@ def resolve_command_prefix(command: str, cwd: str = "") -> AliasResolution | Non
     if cached and cached[0] == sig:
         return cached[1]
 
+    # `type -t` prints a machine-readable kind (alias/function/file/...)
+    # instead of the localized `type -a` sentence, so detection does not depend
+    # on the caller's locale (zh_CN prints "ff 是函数", not "ff is a function").
     probe = (
-        'alias -- "$1" 2>/dev/null; type -a -- "$1" 2>/dev/null'
+        'kind=$(type -t -- "$1" 2>/dev/null); '
+        'case "$kind" in '
+        'alias) printf "ALIAS\\n"; alias -- "$1" 2>/dev/null ;; '
+        'function) printf "FUNCTION\\n"; declare -f -- "$1" 2>/dev/null ;; '
+        'esac'
     )
     out = _run(shell, probe, word, cwd)
     resolution: AliasResolution | None = None
     if out:
-        for line in out.splitlines():
-            line = line.strip()
-            m = re.match(r"^alias\s+\S+=(.*)$", line)
+        # Interactive shells may print rc-file banners to stdout before our
+        # marker (Ubuntu/WSL motd, echo in .bashrc), so scan for the marker
+        # instead of assuming it is the first line.
+        lines = out.splitlines()
+        kind = ""
+        body_lines: list[str] = []
+        for index, line in enumerate(lines):
+            marker = line.strip()
+            if marker in ("ALIAS", "FUNCTION"):
+                kind = marker
+                body_lines = lines[index + 1:]
+                break
+        body = "\n".join(body_lines).strip()
+        if kind == "ALIAS":
+            m = re.match(r"^alias\s+\S+=(.*)$", body, re.S)
             if m:
                 value = m.group(1).strip().strip("'\"")
-                resolution = AliasResolution(word, "alias", f"{value} {command.strip()[len(word):].strip()}".strip())
-                break
-            if re.search(rf"\b{re.escape(word)}\s+is\s+a\s+(?:shell\s+)?function\b", line):
-                body = _run(shell, 'declare -f -- "$1" 2>/dev/null', word, cwd).strip()
-                if body:
-                    resolution = AliasResolution(word, "function", f"{body}\n{command}")
-                break
+                resolution = AliasResolution(
+                    word, "alias", f"{value} {command.strip()[len(word):].strip()}".strip()
+                )
+        elif kind == "FUNCTION" and body:
+            resolution = AliasResolution(word, "function", f"{body}\n{command}")
     if resolution is None:
         # 查不到也缓存，避免每条请求重复起 shell；rc 变化会失效。
         _cache[key] = (sig, None)
