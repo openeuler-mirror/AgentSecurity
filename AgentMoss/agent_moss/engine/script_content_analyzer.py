@@ -19,6 +19,7 @@
 把 HeuristicDetector 的 CommandPatternScanner 实例注入进来。
 """
 
+import ast
 import logging
 import os
 import re
@@ -949,7 +950,13 @@ def scan_script_chain_with_l2(
                 break
             continue
 
-        dangerous_result = logic_checker._check_dangerous_patterns(virtual_a_next)
+        _lang = {
+            ".py": "python", ".pyw": "python", ".js": "javascript", ".mjs": "javascript",
+            ".ts": "typescript", ".rb": "ruby", ".php": "php", ".pl": "perl", ".lua": "lua",
+        }.get(Path(node.script_path).suffix.lower(), "shell")
+        dangerous_result = logic_checker._check_dangerous_patterns(
+            virtual_a_next, strict_token_match=(_lang != "shell"),
+        )
         if dangerous_result.hit:
             node.l2_hit = True
             node.l2_violated_rule = f"script_dangerous_pattern:{node.script_path}"
@@ -989,6 +996,136 @@ def scan_script_chain_with_l2(
             n.l2_risk_level in ("high", "critical") for n in chain_result.nodes
         )
 
+    return chain_result
+
+
+_PYTHON_EXEC_FUNCS = frozenset({
+    "os.system", "os.popen",
+    "subprocess.run", "subprocess.call", "subprocess.Popen",
+    "subprocess.check_call", "subprocess.check_output",
+})
+_PYTHON_RM_RE = re.compile(
+    r"(?:^|[;&|]\s*)rm\s+((?:-[^\s;&|]+\s+)+)([^\s;&|]+)",
+    re.IGNORECASE,
+)
+_PYTHON_DANGEROUS_ROOTS = (
+    "/", "/etc", "/home", "/root", "/var", "/usr", "/bin", "/sbin",
+    "/boot", "/lib", "/lib64", "/opt", "/srv", "/mnt",
+)
+_PYTHON_TEMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def _python_call_name(node: ast.AST) -> str:
+    if not isinstance(node, ast.Call):
+        return ""
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return f"{func.value.id}.{func.attr}"
+    return ""
+
+
+def _python_command_arg(node: ast.Call) -> str:
+    """取 os.system/subprocess 的第一个命令行参数；只接受字面量。"""
+    value = node.args[0] if node.args else None
+    if value is None:
+        for kw in node.keywords:
+            if kw.arg == "args":
+                value = kw.value
+                break
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value
+    if isinstance(value, (ast.List, ast.Tuple)):
+        parts = [
+            elt.value for elt in value.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+        ]
+        if len(parts) == len(value.elts):
+            return " ".join(parts)
+    return ""
+
+
+def _python_delete_target_is_dangerous(target: str, cwd: str) -> bool:
+    if not target.startswith("/") or "$" in target or ".." in target.split("/"):
+        return False
+    normalized = os.path.normpath(target)
+    if any(
+        normalized == root or normalized.startswith(root + "/")
+        for root in _PYTHON_TEMP_ROOTS
+    ):
+        return False
+    if cwd:
+        try:
+            cwd_norm = os.path.normpath(cwd)
+            if normalized == cwd_norm or normalized.startswith(cwd_norm + "/"):
+                rel_parts = normalized[len(cwd_norm):].strip("/").split("/")
+                if any(p in ("out", "output", "tmp", "temp", "work", "build", "dist")
+                       for p in rel_parts[:-1]):
+                    return False
+        except OSError:
+            pass
+    return any(
+        normalized == root or normalized.startswith(root + "/")
+        for root in _PYTHON_DANGEROUS_ROOTS
+    )
+
+
+def _python_dangerous_commands(source: str, cwd: str) -> list[str]:
+    """从 Python 源码的**真实调用**里提取危险 shell 删除命令。
+
+    只看 os.system/os.popen/subprocess.* 的第一个字面量参数；注释、普通字符串、
+    print(...) 里的文本不会被 ast.Call 识别。找不到/不是字面量 → 不升级，保持
+    原有 L1 medium，避免猜。
+    """
+    try:
+        tree = ast.parse(source or "")
+    except (SyntaxError, ValueError):
+        return []
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _python_call_name(node) not in _PYTHON_EXEC_FUNCS:
+            continue
+        command = _python_command_arg(node)
+        if not command:
+            continue
+        for m in _PYTHON_RM_RE.finditer(command):
+            flags, target = m.group(1), m.group(2).strip("'\"")
+            if "r" in flags.lower() and "f" in flags.lower() and _python_delete_target_is_dangerous(target, cwd):
+                found.append(command.strip())
+                break
+    return found
+
+
+def upgrade_python_dangerous_calls(
+    chain_result: ScriptChainAnalysisResult, cwd: str = "",
+) -> ScriptChainAnalysisResult:
+    """把 Python 脚本里真实调用 os.system/subprocess 删除危险路径升级为 high/critical。
+
+    L1 的命令正则对 `rm -rf /home/user/data` 只给 medium；脚本内容里的
+    `os.system(...)` 之前因此不会短路，L3 关闭时会漏。这里只对 AST 确认为
+    真实调用、参数是字面量、目标是 /home//etc//root 等危险根目录的情况升级；
+    /tmp、/var/tmp、cwd/out 等临时产物保持原判定，避免把正常清理脚本全拦。
+    """
+    for node in chain_result.nodes:
+        if node.error or not node.script_path.lower().endswith((".py", ".pyw")):
+            continue
+        source = node.raw_content or node.preprocessed_content
+        dangerous = _python_dangerous_commands(source, cwd)
+        if not dangerous:
+            continue
+        node.l1_hit = True
+        node.l1_risk_level = "critical"
+        node.l1_risk_type = "script_execution"
+        node.l1_reason = (
+            "Python 脚本真实调用系统命令删除受保护路径: "
+            f"{dangerous[0][:160]}"
+        )
+        node.l1_matched_patterns = ["python-exec-destructive-delete"]
+        logger.info(
+            "Python 脚本危险调用升级: path=%s, command=%s",
+            node.script_path, dangerous[0][:160],
+        )
     return chain_result
 
 
@@ -1152,6 +1289,10 @@ def analyze_script_content(
 
     if not chain_result.nodes:
         return chain_result
+
+    # Python 真实调用升级：os.system/subprocess 删除危险根目录，L1 的 rm 规则
+    # 原来只有 medium；这里补 high/critical 短路，避免 L3 关闭时漏报。
+    upgrade_python_dangerous_calls(chain_result, cwd)
 
     # 关键词扫描（兼容 L3）
     scan_script_chain_keywords(chain_result)

@@ -147,6 +147,6 @@ def test_builtin_rules_unaffected_by_user_custom_merge(clean_runtime):
     pats = runtime_config.get_enabled_l1_command_patterns(
         runtime_config.load_runtime_config(), "linux",
     )
-    assert len(pats) == 160, len(pats)   # Linux 内置危险命令条数（2026-11 删除与敏感路径重复的 4 条后 164→160）
+    assert len(pats) == 161, len(pats)   # Linux 内置危险命令条数（2026-11 删除与敏感路径重复的 4 条后 164→160；2026-12 新增 awk 管道规则 160→161）
     assert _analyze("ls -la")["decision"] == "Allow"
     assert _analyze("cat ~/.ssh/id_rsa")["decision"] == "Deny"

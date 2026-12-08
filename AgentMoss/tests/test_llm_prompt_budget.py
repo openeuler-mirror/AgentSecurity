@@ -143,7 +143,8 @@ def test_history_char_cap_marks_missing_authorization_context(llm, monkeypatch, 
     [prompt] = llm.prompts
     assert "第1轮用户意图: 修改报告（本段因长度上限已截断）" in prompt
     assert "但先让我确认" not in prompt
-    assert "被省略或被截断的历史不能作为授权依据" in prompt
+    assert "省略部分不能授权" in prompt
+    assert "也不能作为拒绝依据" in prompt
     assert history == [{"text": "修改报告，但先让我确认"}]
 
 
@@ -182,7 +183,7 @@ def test_action_history_is_trimmed_before_intent_history(llm, monkeypatch):
     assert "ACTION-00" not in prompt and "ACTION-19" in prompt
     assert prompt_history[0]["text"] in prompt
     assert "本段已按 token 预算截断" not in prompt
-    assert "不能作为授权依据" not in prompt
+    assert "省略部分不能授权" not in prompt
     assert request == original_request
 
 
@@ -255,7 +256,7 @@ def test_historical_intents_compress_older_rows_before_deleting_them(llm, monkey
     assert f"第{window_omitted + 1}轮用户意图: 历史-{window_omitted}:" in prompt
     assert history[window_omitted]["text"] not in prompt
     assert "本段已按 token 预算截断" in prompt
-    assert "不能作为授权依据" in prompt
+    assert "省略部分不能授权" in prompt
     assert prompt.count("因历史窗口上限省略 1 轮更早历史意图") == window_omitted
     assert "因 token 预算已省略" not in prompt
     assert all(turn["text"] in prompt for turn in history[-3:])
@@ -331,7 +332,7 @@ def test_removing_action_only_history_is_marked_without_intent_guidance(llm, mon
     assert _estimate(prompt) <= limit
     assert "因 token 预算已省略 1 轮动作摘要" in prompt
     assert "read_report_00" not in prompt
-    assert "不能作为授权依据" not in prompt
+    assert "省略部分不能授权" not in prompt
 
 
 @pytest.mark.parametrize("window_omitted", [0, 1])
@@ -352,7 +353,7 @@ def test_history_deletion_keeps_original_ordinals_and_ignores_empty_rows(llm, mo
     assert f"第{window_omitted + 3}轮用户意图: 较近意图" in prompt
     assert prompt.count("因历史窗口上限省略 1 轮更早历史意图") == window_omitted
     assert "因 token 预算已省略 1 轮历史意图" in prompt
-    assert "不能作为授权依据" in prompt
+    assert "省略部分不能授权" in prompt
 
 
 def test_history_can_be_omitted_entirely(llm, monkeypatch):
@@ -366,7 +367,7 @@ def test_history_can_be_omitted_entirely(llm, monkeypatch):
     assert "因 token 预算已省略 3 轮历史意图" in prompt
     assert "第1轮用户意图" not in prompt
     assert "整理报告" in prompt
-    assert "不能作为授权依据" in prompt
+    assert "省略部分不能授权" in prompt
 
 
 def test_short_history_kept_if_its_omission_would_cost_more(llm, monkeypatch):
@@ -398,7 +399,7 @@ def test_soft_keeps_history_if_omission_saves_no_estimated_token(llm, monkeypatc
     assert "l3_budget_unreachable" in result.degraded
     assert llm.prompts[-1] == original_prompt
     assert "第1轮用户意图: 甲" in llm.prompts[-1]
-    assert ("被省略或被截断的历史不能作为授权依据" in llm.prompts[-1]) == (turn_cap is not None)
+    assert ("省略部分不能授权" in llm.prompts[-1]) == (turn_cap is not None)
 
 
 def test_omission_search_continues_after_removing_a_short_history_turn(llm, monkeypatch):

@@ -473,6 +473,18 @@ const RISK_TYPE_NAMES = {
   privilege_escalation: t('提权', 'Privilege Escalation'), persistence: t('持久化后门', 'Persistence Backdoor'), lateral_movement: t('横向移动', 'Lateral Movement'),
   config_tampering: t('配置篡改', 'Config Tampering'), supply_chain: t('供应链', 'Supply Chain'), resource_exhaustion: t('资源耗尽', 'Resource Exhaustion'),
   intent_deviation: t('意图偏离', 'Intent Deviation'),
+  policy_violation: t('任务约束', 'Policy Violation'),
+  formal_verification: t('形式化验证', 'Formal Verification'),
+};
+const FORMAL_PROPERTY_NAMES = {
+  'cross-session-chain': t('跨会话组合链', 'Cross-session chain'),
+  'sensitive-data-flow': t('敏感数据传播', 'Sensitive data flow'),
+  'low-integrity-reachability': t('低完整性数据流可达', 'Low-integrity reachability'),
+  'no-exfil-after-privesc': t('提权后外传', 'Exfiltration after privilege escalation'),
+  'no-exfil-after-credential': t('凭据后外传', 'Exfiltration after credential access'),
+  'mc-ltl-rules': t('LTL 模型检测', 'LTL model checking'),
+  'low-integrity-command-exec': t('低完整性命令执行', 'Low-integrity command execution'),
+  'sensitive-data-aggregation': t('敏感数据聚合外传', 'Sensitive data aggregation'),
 };
 const RISK_TOOLTIPS = {
   critical: t('严重：必须拒绝，不可逆破坏或提权操作', 'Critical: must reject; irreversible damage or privilege escalation'),
@@ -483,6 +495,7 @@ const RISK_TOOLTIPS = {
 const DENY_MODE_LABELS = { deny_write: t('仅拦截写入', 'Block Write Only'), deny_read: t('仅拦截读取', 'Block Read Only'), deny_both: t('读写均拦截', 'Block Both Read & Write') };
 
 function riskTypeName(tt) { if (!tt) return ''; return RISK_TYPE_NAMES[tt] || tt; }
+function formalPropertyName(id) { return FORMAL_PROPERTY_NAMES[id] || id; }
 function denyModeLabel(m) { return DENY_MODE_LABELS[m] || m; }
 function denyModeClass(m) { return ({ deny_write: 'deny-write', deny_read: 'deny-read', deny_both: 'deny-both' })[m] || ''; }
 
@@ -1530,7 +1543,14 @@ function render_scenarios() {
   for (const scenarioId of Object.keys(scenarios)) {
     const cats = scenarios[scenarioId] || {};
     const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
+    const formalProps = (policies[scenarioId] || {}).disabled_formal_properties || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
+    if (formalProps.length) {
+      const formalText = formalProps.map(x =>
+        `${escapeHtml(formalPropertyName(x))} <span class="ag-rule-id">${escapeHtml(x)}</span>`
+      ).join('、');
+      html += `<div class="ag-policy-note">${t('L2.2 形式化属性放行：', 'L2.2 formal properties allowed: ')}<b>${formalText}</b>${t('（仅这些属性；其他形式化检查仍生效）', ' (only these properties; other formal checks remain active)')}</div>`;
+    }
     const ordered = [
       ...Object.keys(AGENT_CATEGORY_NAMES)
         .filter(k => k in cats || k === 'extra_sensitive_paths')

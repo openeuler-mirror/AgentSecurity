@@ -25,9 +25,9 @@ def recording_scanner(monkeypatch):
     calls = []
     original = scanner.scan
 
-    def record(text):
+    def record(text, **kwargs):
         calls.append(text)
-        return original(text)
+        return original(text, **kwargs)
 
     monkeypatch.setattr(scanner, "scan", record)
     return scanner, calls
@@ -134,7 +134,7 @@ def test_scan_failure_propagates_instead_of_using_a_partial_result(
     scanner, _ = recording_scanner
     _write(tmp_path, "parent.sh", "echo safe\n")
 
-    def fail(text):
+    def fail(text, **kwargs):
         raise RuntimeError("scanner failed")
 
     monkeypatch.setattr(scanner, "scan", fail)

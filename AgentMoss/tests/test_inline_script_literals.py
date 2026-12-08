@@ -172,3 +172,15 @@ def test_l1_inline_write_uses_configured_risk_and_ask(monkeypatch, default_confi
     assert result["violated_layers"] == ["L1.1"]
     assert result["risk_level"] == "medium"
     assert result["ask_recommended"] is True
+
+
+def test_function_call_keyword_requires_identifier_boundary():
+    """`urlopen(` 里的 `open(` 不是文件 open（网络连通性测试误报）。"""
+    from agent_moss.engine.inline_analyzer import _has_read_write_keyword
+
+    assert not _has_read_write_keyword(
+        "import urllib.request; urllib.request.urlopen('https://pypi.org/simple/')"
+    )
+    assert not _has_read_write_keyword("obj.download('x')")
+    assert _has_read_write_keyword("open('/tmp/x', 'w').write('x')")
+    assert _has_read_write_keyword("os.system('ls')")

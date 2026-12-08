@@ -104,8 +104,31 @@ def extract_write_payload(action_type: str, action_detail_raw: str) -> tuple[str
                 if nm:
                     content = nm.group(1)
             return path, content
-    # 通用调用方可能直接透传 args JSON
+    # deepagents / QwenPaw 风格：`<path> {"content": "..."}`（路径 + args JSON）。
+    # 2026-12 客户误报：这种形态解析失败会退回 L1 全文命令扫描，把 Markdown
+    # 正文里的 `$(...)` 代码示例、`~80` 数字等当成可执行命令。
     stripped = detail.strip()
+    _pm = re.match(r"^(\S+)\s+(\{[\s\S]*\})\s*$", stripped)
+    if _pm:
+        try:
+            obj = json.loads(_pm.group(2))
+        except Exception:  # noqa: BLE001
+            obj = None
+        if isinstance(obj, dict):
+            path = (obj.get("path") or obj.get("file_path")
+                    or obj.get("filePath") or _pm.group(1))
+            content = (obj.get("content") or obj.get("newString")
+                       or obj.get("new_string") or "")
+            if isinstance(path, str):
+                # `'/tmp/x.md'` 带引号的路径：剥引号后再判断扩展名，
+                # 否则 `.md'` 不在 data_exts 里 → 正文被当 shell 扫描。
+                path = path.strip().strip("'\"")
+            if (
+                isinstance(path, str) and path not in ("", "?", "-")
+                and isinstance(content, str) and content.strip()
+            ):
+                return path, content
+    # 通用调用方可能直接透传 args JSON
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
