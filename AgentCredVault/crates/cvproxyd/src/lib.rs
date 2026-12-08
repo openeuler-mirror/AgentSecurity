@@ -7,7 +7,7 @@
 //! * `credential` — credential model, runtime snapshot, CRUD, vault client.
 //! * `proxy`      — downstream/upstream TLS, discovery, rewriting, forwarding.
 //! * `trust`      — local CA and per-target leaf issuance.
-//! * `config`     — process bootstrap parameters and the daemon's own config.
+//! * `config`     — process bootstrap parameters.
 //! * `capture`    — netfilter capture rule lifecycle.
 //! * `log`        — audit records and operational logging.
 //!

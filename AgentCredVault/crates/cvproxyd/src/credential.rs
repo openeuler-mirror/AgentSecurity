@@ -11,6 +11,7 @@
 //! the items below are the only names reachable from outside the crate. Items
 //! marked `pub(crate)` are internal to the daemon.
 
+mod bootstrap;
 mod model;
 mod ops;
 mod placeholder;
@@ -21,6 +22,7 @@ mod store_client;
 
 // ---- public interface ----
 
+pub use bootstrap::apply_bootstrap_credentials;
 pub use model::{
     parse_credential, valid_ident, valid_user_field, validate_credential, validate_real_cred,
     Credential, CredentialSet, CredentialType, SCHEMA_VERSION,

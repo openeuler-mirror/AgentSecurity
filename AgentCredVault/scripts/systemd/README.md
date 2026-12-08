@@ -1,0 +1,215 @@
+# systemd units for cvstore / cvproxyd
+
+Two units:
+
+| Unit | Binary | Backend / role |
+|---|---|---|
+| `cvstore.service` | `/opt/credsvault/bin/cvstore` | **security_gateway backend** (`vault-sg`) |
+| `cvproxyd.service` | `/opt/credsvault/bin/cvproxyd` | transparent credential proxy |
+
+They assume the following path layout:
+
+| Path | Purpose |
+|---|---|
+| `/opt/credsvault/bin/` | binaries |
+| `/var/lib/cvstore/vault-sg/` | SG-backend encrypted Vault |
+| `/var/lib/cvstore/data/` | legacy file-backend records, not used by SG |
+| `/run/cvstore/store.sock` | cvstore CSIP socket |
+| `/etc/credsvault/cvproxyd.json` | cvproxyd bootstrap config |
+| `/etc/credsvault/cvstore.json` | cvstore backend config (`sg`) |
+| `/etc/credsvault/tls/ca.crt`, `ca.key` | MITM CA |
+| `/run/credsvault/`, `/var/log/credsvault/` | cvproxyd sockets and audit log |
+
+The backend is selected at **runtime** by `/etc/credsvault/cvstore.json`.
+All backends are compiled into the same `cvstore` binary; there are no
+backend feature flags. `cvstore.service` is configured for SG and allows
+`AF_UNIX AF_INET AF_INET6` so the SG child can reach etcd.
+
+## 1. Build and install (SG backend)
+
+```bash
+cargo build --release
+sudo install -d -o root -g root -m 0755 /opt/credsvault/bin
+sudo install -m 0755 target/release/cvstore  /opt/credsvault/bin/cvstore
+sudo install -m 0755 target/release/cvproxyd /opt/credsvault/bin/cvproxyd
+sudo install -d -o root -g root -m 0700 /var/lib/cvstore/vault-sg
+```
+
+SG also needs the Python bridge and etcd; see section 4.
+
+### Generate the MITM CA (if you do not have one)
+
+```bash
+sudo ./scripts/generate-ca.sh --out /root/credsvault-ca
+sudo install -d -m 0700 /etc/credsvault/tls
+sudo install -o root -g root -m 0644 /root/credsvault-ca/ca.crt /etc/credsvault/tls/ca.crt
+sudo install -o root -g root -m 0600 /root/credsvault-ca/ca.key /etc/credsvault/tls/ca.key
+sudo install -o root -g root -m 0644 /root/credsvault-ca/ca.pem /etc/credsvault/ca.pem
+sudo rm -rf /root/credsvault-ca
+```
+
+Defaults: ECDSA P-256 / SHA-256, 10-year validity, CN
+`AgentCredsVault MITM CA`; `--cn`, `--days`, `--curve P-256|P-384` and
+`--force` are available. `ca.pem` is the certificate to distribute to
+agents/guests; the private key stays at 0600.
+
+`cvproxyd` needs `/etc/credsvault/cvproxyd.json` and the CA files. Create the
+config from `scripts/cvproxyd.deploy.json` and provision the CA files yourself.
+
+## 2. Install and start
+
+```bash
+sudo install -m 0644 scripts/systemd/cvstore.service  /etc/systemd/system/cvstore.service
+sudo install -m 0644 scripts/systemd/cvproxyd.service /etc/systemd/system/cvproxyd.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now cvstore.service
+sudo systemctl enable --now cvproxyd.service
+```
+
+`cvproxyd.service` has `Wants=cvstore.service` and `After=cvstore.service`, so
+starting both from boot orders cvstore first. If cvstore crashes at runtime,
+`cvproxyd` keeps serving the credentials already loaded in memory; only the
+management/write path fails.
+
+## 3. Verify
+
+```bash
+systemctl status cvstore.service cvproxyd.service
+journalctl -u cvstore.service -f
+journalctl -u cvproxyd.service -f
+test -S /run/cvstore/store.sock && echo store-ok
+test -S /run/credsvault/mgmt.sock && echo mgmt-ok
+```
+
+Expected cvstore log:
+
+```text
+cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend ready)
+```
+
+## 4. SG backend setup (formal deployment)
+
+1. Install the Python bridge and pin its dependencies:
+
+   ```bash
+   sudo python3 -m venv /opt/cvstore/venv
+   sudo /opt/cvstore/venv/bin/pip install 'security-gateway==<pinned>'
+   sudo /opt/cvstore/venv/bin/pip install 'protobuf==3.20.3' etcd3==0.12.0
+   sudo install -d -m 0755 /opt/cvstore/lib
+   sudo install -m 0644 crates/cvstore/scripts/sgvaultd.py /opt/cvstore/lib/sgvaultd.py
+   ```
+
+   The `sg` child currently runs as root. A dedicated uid/gid can be set with
+   `backend_config.uid` / `backend_config.gid`; omitted values keep the child
+   at cvstore's uid.
+
+2. Install the SG config and its etcd node identity:
+
+   ```bash
+   sudo install -m 0600 scripts/cvstore.sg.example.json /etc/credsvault/cvstore.json
+   sudo install -d -o root -g root -m 0700 /etc/credsvault/etcd
+   # /etc/credsvault/etcd/node.crt, node.key, node-ca.pem: ECDSA P-256
+   ```
+
+   `security_gateway` rejects RSA node identities; use an ECDSA P-256 key.
+   The namespace must be dedicated to this vault (`credsvault-sg` here):
+   reusing a namespace that still holds mint/handover state can make
+   `Vault.open` hang.
+
+3. Install `scripts/cvstore.sg.example.json` as
+   `/etc/credsvault/cvstore.json` (mode 0600) and adjust the paths and etcd
+   settings. The unit expects this file to exist; a missing config makes
+   `cvstore` fail closed.
+
+   The two backends use different data sets (`data/` vs `vault-sg/`) and
+   switching does not migrate automatically; there is no migration tool.
+   Recreate credentials after a switch (seed file or
+   `cvclient credential add`).
+
+## 5. Credential seed file (optional)
+
+`cvproxyd` can import a subset of credentials at startup. Add one path to
+`/etc/credsvault/cvproxyd.json`:
+
+```json
+"bootstrap_credentials_file": "/etc/credsvault/credentials.seed.json"
+```
+
+The seed file is a separate 0600 root-owned document (a template lives at
+`scripts/credentials.seed.example.json`):
+
+```json
+{
+  "schema_version": 1,
+  "credentials": [
+    {
+      "name": "openai-prod",
+      "type": "https",
+      "user_id": "deploy",
+      "user_name": "deploy",
+      "real_cred": "<real-secret>",
+      "allowed_hosts": ["api.openai.com"],
+      "fake_cred": "fcred-0198a7c4d2f37a8e9b1c5d6e7f8a9b0c"
+    }
+  ]
+}
+```
+
+Semantics:
+
+- add missing credentials by `name` on every startup; an existing name is
+  skipped, so the admin remains authoritative. Deleting a seeded credential
+  via admin while the seed file still lists it will re-create it on the next
+  restart; remove it from the seed file first;
+- `fake_cred` is optional; when omitted it is generated and can be read with
+  `cvclient dump` (or `GET /v1/credentials/list`);
+- `user_id` / `user_name` default to `bootstrap`;
+- only creation: the seed never updates or deletes;
+- a missing seed file is a warning; invalid content or wrong permissions fail
+  startup;
+- the file is kept at 0600.
+
+Install the seed file and point the bootstrap config at it:
+
+```bash
+sudo install -o root -g root -m 0600 /path/to/credentials.seed.json \
+    /etc/credsvault/credentials.seed.json
+```
+
+Then add `"bootstrap_credentials_file": "/etc/credsvault/credentials.seed.json"`
+to `/etc/credsvault/cvproxyd.json`. Under systemd, `ProtectSystem=strict` still
+allows reading it from `/etc`.
+
+## 6. Notes and caveats
+
+- **One process manager.** The units are the supported deployment path; do not
+  also launch `cvproxyd` by hand while systemd owns it.
+- **No daemon state file.** `cvproxyd` no longer reads or writes
+  `/var/lib/credsvault/daemon.json`; the MITM CA must be provisioned at
+  `ca_cert_file` / `ca_key_file`. The legacy inline-CA fallback has been
+  removed.
+- **Capture cleanup.** `cvproxyd` removes its netfilter rules on normal exit,
+  but a SIGKILL/OOM bypasses that; `ExecStopPost=-... uninstall-capture` is the
+  safety net. The leading `-` prevents a cleanup failure from marking a
+  successful stop as failed.
+- **Root is required in V1.** `cvstore` needs root because `FsApi::open`
+  requires the data root to be owned by the service uid; `cvproxyd` needs root
+  for the transparent listener and iptables.
+- **The legacy file backend stores credentials in plaintext** under
+  `/var/lib/cvstore/data/`. The formal deployment is SG; if file mode is used,
+  protect the directory and backups accordingly.
+- **Backups**: SG backend = `/var/lib/cvstore/vault-sg/` (`vault.db` +
+  `secrets/`, stop cvstore first or include the SQLite WAL); file backend =
+  `/var/lib/cvstore/data/`.
+- **`RestrictAddressFamilies`** for cvproxyd includes `AF_NETLINK` because it
+  drives iptables; if you switch away from capture, it can be reduced.
+  `cvstore.service` needs `AF_UNIX AF_INET AF_INET6`: the SG child reaches
+  etcd over TCP, while file mode only needs `AF_UNIX`.
+- **Upgrades**: replace the binaries, then
+  `systemctl restart cvstore.service cvproxyd.service`. The backend is chosen
+  by `cvstore.json`; there are no backend build flags.
+- Unit syntax can be checked with:
+
+  ```bash
+  systemd-analyze verify scripts/systemd/cvstore.service scripts/systemd/cvproxyd.service
+  ```

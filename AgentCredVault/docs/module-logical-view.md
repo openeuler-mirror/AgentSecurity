@@ -25,7 +25,7 @@ flowchart TB
     ingress["ingress<br/>accept + SO_ORIGINAL_DST"]
     proxy["proxy<br/>MITM + HTTP 转发"]
     credential["credential<br/>CredentialSet · Registry<br/>Ctx · execute · Runtime · StoreClient"]
-    config["config<br/>Settings / CaptureConfig / DaemonConfig"]
+    config["config<br/>Settings / CaptureConfig"]
     trust["trust<br/>CaPem / CaState<br/>Mitm + 每 host 缓存 leaf"]
     cvclient["cvclient"]
     cvstore["cvstore"]
@@ -41,7 +41,6 @@ flowchart TB
     proxy -->|"snapshot(Shared)<br/>读取 Runtime / Registry"| credential
     proxy -->|"mitm.acceptor(orig.ip())"| trust
 
-    credential -->|"daemon_config_read<br/>validate_daemon_config"| config
     credential -->|"CSIP over store.sock"| cvstore
 
     capture -.->|"CaptureConfig (type)"| config
@@ -58,7 +57,6 @@ flowchart TB
 | `ingress → proxy` | `DataPlane::handle(stream, peer, orig)` | 每个已接受连接交给数据面；`ingress` 不持有 `Shared`/`Mitm` | 每个连接 |
 | `proxy → credential` | `snapshot(&Shared) -> Arc<Runtime>`；读 `Runtime` 字段；`matches_any`、`contains_anchor`、`DISCOVERY_ANCHORS` | 读取快照做凭据发现、Host 校验 | 每连接 / 每次上游发送 |
 | `proxy → trust` | `Mitm::acceptor(Option<IpAddr>)` | 按目标取缓存或签发 leaf（进程级固定 leaf key），返回 `TlsAcceptor` | 每次客户端 TLS 握手 |
-| `credential → config` | `daemon_config_read`, `validate_daemon_config`, `DaemonConfig` | 读取并校验自身持久配置 | `health` / `validate` 等管理操作 |
 | `credential → cvstore` | `StoreClient`（CSIP over `store.sock`） | 枚举、读取、写入、删除 `data` 对象 | 启动装载 + 每次变更 |
 | `capture → config` | `CaptureConfig`（类型） | 只消费已校验的捕获参数 | 编译期依赖 |
 
@@ -79,8 +77,10 @@ sequenceDiagram
 
     M->>Cfg: load + Settings::resolve
     M->>S: connect_with_retry(store.sock)
-    M->>Cfg: daemon_config_load_or_create
     M->>K: load_credentials(store)
+    opt bootstrap_credentials_file is set
+        M->>K: apply_bootstrap_credentials(store, seed_file)
+    end
     M->>T: load_ca(cert, key)
     M->>T: Mitm::new(&CaPem)
     M->>K: Runtime::build(credentials, upstream_ca)
@@ -193,7 +193,7 @@ sequenceDiagram
 | 接口 | 功能 | 使用模块 |
 |---|---|---|
 | `execute(ctx: &Ctx, op: &str, args: Value) -> CtlResult` | 执行 `health`、`credentials.list`、`credential.get/add/update/remove`、`validate`、`dump` | `admin` |
-| `Ctx::new(shared, store, state_path, bound_transparent) -> Arc<Ctx>` | 管理面上下文：快照、存储客户端、daemon 配置路径、监听地址 | `main` |
+| `Ctx::new(shared, store, bound_transparent) -> Arc<Ctx>` | 管理面上下文：快照、存储客户端、监听地址 | `main` |
 | `Ctx` 公开字段 | `shared`、`store`、`bound_transparent`、`started` | `admin`、`credential::ops` |
 | `CtlError`, `CtlResult` | 管理用例错误码与结果 | `admin` |
 
@@ -214,7 +214,8 @@ sequenceDiagram
 
 | 接口 | 功能 | 使用模块 |
 |---|---|---|
-| `load_credentials(&StoreClient) -> Result<CredentialSet>` | 启动时枚举并解析 `data/keystore.*` 对象 | `main` |
+| `load_credentials(&StoreClient) -> Result<CredentialSet>` | 启动时枚举并解析 `data/<fake_cred>` 对象 | `main` |
+| `apply_bootstrap_credentials(&StoreClient, &mut CredentialSet, &Path) -> Result<()>` | 启动时读取 seed 文件，只补充缺失的凭据 | `main` |
 | `StoreClient::connect(path)`, `connect_with_retry(path, total)` | 连接 `cvstore` 的 `store.sock` | `main` |
 | `StoreClient::data_put/get/delete/list` | `data` 命名空间读写 | `credential::ops`、tests |
 | `credential_object(fake_cred) -> String`, `credential_from_object(name) -> Option<&str>` | 凭据对象名编码/解码 | `credential::ops`、tests |
@@ -258,27 +259,22 @@ sequenceDiagram
 | `Settings::resolve(FileConfig) -> Result<Settings>` | 合并默认值、校验 CA 文件对、解析监听地址、校验 capture 参数 | `main` |
 | `Settings` | 进程启动参数：store/mgmt socket、CA 路径、监听地址、capture、`upstream_ca` | `main`、`admin`（`MgmtConfig`） |
 | `CaptureConfig`, `CaptureFileConfig` | 网络捕获参数及文件形态 | `main`、`capture`（类型） |
-| `DaemonConfig`, `CaMaterial`, `DAEMON_SCHEMA_VERSION` | daemon 自身持久配置与 legacy inline CA | `main`、`credential::ops` |
-| `daemon_config_load_or_create(path) -> Result<DaemonConfig>` | 读取/创建/迁移 `daemon.json` | `main` |
-| `daemon_config_read(path) -> Result<Option<DaemonConfig>>` | 只读加载 | `credential::ops`（`health`/`validate`） |
-| `validate_daemon_config(&DaemonConfig) -> Result<()>` | schema 与字段校验 | `credential::ops`、config 内部 |
-| `daemon_config_save(path, &DaemonConfig) -> Result<()>` | 原子写入并设置权限 | 当前仅 `config` 内部调用 |
 | `parse_listen`, `DEFAULT_*` | 地址解析与默认值 | `config` 内部；`main` 直接使用 `Settings` |
 
 #### 1.6.7 `capture`：netfilter 规则
 
 | 接口 | 功能 | 使用模块 |
 |---|---|---|
-| `install(&CaptureConfig, fw: &dyn Firewall) -> Result<()>` | 探测 iptables、创建链、写入/校验规则；幂等 | `main` |
-| `uninstall(fw: &dyn Firewall) -> Result<()>` | 删除 daemon 管理的链与规则 | `main`、`CaptureGuard` |
+| `install(&CaptureConfig, fw: &dyn Firewall) -> Result<()>` | 探测 iptables、创建 `CREDSVAULT_PREROUTING`、写入/校验规则；幂等 | `main` |
+| `uninstall(fw: &dyn Firewall) -> Result<()>` | 只删除 `install` 创建的 `CREDSVAULT_PREROUTING` 链及其跳转 | `main`、`CaptureGuard` |
 | `Iptables` | `Firewall` 的宿主机实现 | `main` |
-| `Firewall` | 规则操作抽象（probe/exec/has_rule/has_chain） | 当前未使用，预留给替代实现 |
-| `Plan`, `Rule`, `Jump`, `CHAIN_*` | 规则规划模型与链名 | 当前仅 `capture` 内部 |
+| `Firewall` | 规则操作抽象（probe/exec/has_rule/has_chain） | `install`/`uninstall`；测试用 `FakeFirewall` |
+| `Plan`, `Rule`, `Jump`, `CHAIN_PREROUTING` | 规则规划模型与当前链名 | 当前仅 `capture` 内部 |
 
 ### 1.7 当前实现的使用关系
 
 ```text
-main ──► config      load / Settings::resolve / daemon_config_load_or_create
+main ──► config      load / Settings::resolve
 main ──► credential  StoreClient / load_credentials / Runtime::build / shared / Ctx::new
 main ──► trust       load_ca / Mitm::new / CaState
 main ──► admin       spawn_management_plane(Settings, Ctx, CaState)
@@ -295,7 +291,6 @@ ingress ──► proxy     DataPlane::handle
 proxy ──► credential  snapshot / Runtime / Registry / Entry / policy helpers
 proxy ──► trust       mitm.acceptor(...)   （mitm 由 DataPlane/Transparent 携带）
 
-credential ──► config    daemon_config_read / validate_daemon_config
 credential ──► cvstore   StoreClient（CSIP over store.sock）
 ```
 
@@ -324,7 +319,7 @@ flowchart TB
     client["cvproxyd::StoreClient<br/>独立 CSIP 客户端"]
     server["server<br/>AF_UNIX + SO_PEERCRED<br/>CSIP 编解码 / 超时 / dispatch"]
     store["store<br/>Request / Response / Status<br/>data 校验 + Store::execute"]
-    backend["backend.rs<br/>Backend trait / StoragePath<br/>backend::get_backend(root)"]
+    backend["backend.rs<br/>Backend trait / StoragePath<br/>backend::get_backend(name, config)"]
     file["backend/file.rs<br/>FileBackend（私有实现）"]
     fs["/var/lib/cvstore/data"]
 
@@ -351,9 +346,8 @@ flowchart TB
 |---|---|---|
 | `backend` | `crates/cvstore/src/backend.rs` | 存储契约：`StoragePath`、`Backend` trait、`BackendError`、`DeleteOutcome` |
 | `backend/fs` | `crates/cvstore/src/backend/fs.rs` | 两个后端共用的文件系统 API：路径、权限、原子写、list |
-| `backend/file` | `crates/cvstore/src/backend/file.rs` | 私有明文文件实现（`feature = "backend-file"`）：`FileBackend` |
-| `backend/sdf_encrypted` | `crates/cvstore/src/backend/sdf_encrypted.rs` | 私有 SDF 加密实现（`feature = "backend-sdf"`） |
-| `backend/sdf` | `crates/cvstore/src/backend/sdf/` | SDF 动态加载、会话、KEK、SDFE 格式 |
+| `backend/file` | `crates/cvstore/src/backend/file.rs` | 私有明文文件实现 `FileBackend` |
+| `backend/sdf` | `crates/cvstore/src/backend/sdf.rs` 与 `sdf/` | 私有 SDF 加密后端 `SdfEncryptedBackend`，以及动态加载、会话、KEK、SDFE 格式 |
 | `store` | `crates/cvstore/src/store.rs` | 逻辑请求/响应/状态类型、`data` 名称/内容校验、`data` 命名空间逻辑、写序列化、错误映射 |
 | `server` | `crates/cvstore/src/server.rs` | AF_UNIX accept、`SO_PEERCRED`、CSIP 帧编解码、超时、dispatch |
 
@@ -370,7 +364,7 @@ flowchart TB
 **函数接口**
 
 ```rust
-get_backend(root: impl Into<PathBuf>) -> std::io::Result<Box<dyn Backend>>;
+get_backend(name: &str, config: Value) -> anyhow::Result<Box<dyn Backend>>;
 
 StoragePath::new(segments: Vec<Vec<u8>>) -> Result<StoragePath, BackendError>;
 StoragePath::segments(&self) -> &[Vec<u8>];
@@ -381,31 +375,26 @@ Backend::delete(&self, path: &StoragePath) -> Result<DeleteOutcome, BackendError
 Backend::list(&self, dir: &StoragePath) -> Result<Vec<Vec<u8>>, BackendError>;
 ```
 
-`get_backend(root)` 是唯一的构造入口，返回 `Box<dyn Backend>`。
-具体实现在编译期由 Cargo feature 选择：
+`get_backend(name, config)` 是唯一的构造入口，返回 `Box<dyn Backend>`。
+后端由 `--config` 的 `backend` 字段在运行时选择：
 
 ```text
-backend-file → FileBackend
+file → FileBackend
+sdf  → SdfEncryptedBackend
+sg   → SgBackend
 ```
 
-当前 `Cargo.toml`：
+当前 `Cargo.toml` 不再定义 backend feature，所有后端都编入同一个 `cvstore` 二进制。
 
-```toml
-[features]
-default = ["backend-file"]
-backend-file = []
-```
-
-- 默认构建使用文件后端；
-- 关闭所有后端 feature 会触发 `compile_error!`；
-- 未启用的后端代码和依赖不会进入构建产物；
-- 运行时不再有 `--backend` 选择参数。
+- 所有后端编入同一个 `cvstore` 二进制；
+- 运行时由 `--config` 的 `backend` 字段选择 `file` / `sdf` / `sg`；
+- 每个后端的 `backend_config` 由该后端自己解析；
+- 旧的 `--sg-*` CLI 仅作为过渡兼容路径保留。
 
 构建方式：
 
 ```text
 cargo build -p cvstore
-cargo build -p cvstore --no-default-features --features backend-file
 ```
 
 具体实现由 `backend.rs` 决定，`store` 和启动装配都不感知 `FileBackend`。
@@ -435,7 +424,7 @@ cargo build -p cvstore --no-default-features --features backend-file
 FileBackend::open(root: impl Into<PathBuf>) -> std::io::Result<FileBackend>;
 ```
 
-仅在 `backend-file` feature 下编译，并由 `backend::get_backend(root)` 调用；
+编译进同一个 `cvstore` 二进制，并由 `backend::get_backend(name, config)` 调用；
 `FileBackend` 不在 `backend` 模块外暴露。
 并实现 `Backend` 的 `read` / `write` / `delete` / `list`。
 
@@ -450,7 +439,7 @@ FileBackend::open(root: impl Into<PathBuf>) -> std::io::Result<FileBackend>;
 
 **使用方**
 
-- 仅 `backend::get_backend(root)`；对上层只暴露 `Box<dyn Backend>`。
+- 仅 `backend::get_backend(name, config)`；对上层只暴露 `Box<dyn Backend>`。
 
 ---
 
@@ -661,24 +650,19 @@ cvproxyd::credential::store_client  ──CSIP──►  cvstore server
 - 生产路径是**两个进程、一个 socket**，没有 crate 依赖；
 - cvstore 现在是 binary-only crate，不再导出 Rust 库 API；
 - `cvproxyd` / `cvclient` 中曾依赖 `cvstore` 库启动进程内 store 的测试已删除；
-  当前项目不再包含 Rust 测试。
+  `cvstore` 仍有独立的 Rust 单元测试和 SG 集成测试。
 - 当前 cvstore 对外的唯一稳定接口是 `store.sock` + CSIP 线协议。
 
 ### 2.9 SDF 加密后端
 
-编译期选择：
-
-```toml
-[features]
-default = ["backend-file"]
-backend-file = []
-backend-sdf = []
-```
+运行时选择：
 
 ```text
-backend-file → FileBackend
-backend-sdf  → SdfEncryptedBackend
+file → FileBackend
+sdf  → SdfEncryptedBackend
 ```
+
+`Cargo.toml` 不再定义 backend feature；所有后端编入同一二进制。
 
 目录：
 
@@ -686,8 +670,7 @@ backend-sdf  → SdfEncryptedBackend
 backend/
   fs.rs                  FsApi（两个后端共用）
   file.rs                FileBackend
-  sdf_encrypted.rs       SdfEncryptedBackend
-  sdf.rs                 façade
+  sdf.rs                 模块根 + SdfEncryptedBackend
   sdf/
     api.rs               dlopen/dlsym 函数表
     ffi.rs               SDF 类型/常量
@@ -714,7 +697,7 @@ kek_index   ← systemd-ask-password
 password    ← systemd-ask-password
 ```
 
-`get_backend(root)` 签名不变；SDF 后端在 `open` 内完成两次询问。
+`get_backend(name, config)` 的运行时选择不变；SDF 后端在 `open` 内完成两次询问。
 
 #### 2.9.1 密钥
 

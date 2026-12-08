@@ -275,6 +275,18 @@ async fn transparent_dispatch(
     path: String,
     ingress: &'static str,
 ) -> Result<Response<ResBody>, ProxyError> {
+    // ACLs deny private/reserved destinations before the proxy in a normal
+    // path, but the transparent DNAT rewrites the packet to the proxy address
+    // before that check. Re-check the original destination here so the proxy
+    // cannot become a route into the host/private network.
+    if !destination_allowed(orig.ip()) {
+        eprintln!("{ingress}: reject private/reserved destination {orig}");
+        return Err(ProxyError::Reject(
+            StatusCode::FORBIDDEN,
+            "destination address is not allowed",
+        ));
+    }
+
     // The inner Host must agree with the handshake target. HTTP/1.0 may omit
     // it. Exactly one Host is accepted; duplicates are a smuggling shape.
     let host_values: Vec<_> = req.headers().get_all(HOST).iter().collect();
@@ -680,6 +692,37 @@ async fn send_origin(
         .send_request(outbound)
         .await
         .map_err(|e| anyhow!("origin request failed: {e}"))
+}
+
+fn destination_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            !(o[0] == 0
+                || o[0] == 10
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (o[1] & 0xf0) == 16)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 224)
+        }
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return destination_allowed(IpAddr::V4(v4));
+            }
+            let o = ip.octets();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (o[0] & 0xfe) == 0xfc
+                || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80))
+        }
+    }
 }
 
 fn host_header_matches(value: &str, target: &Target, orig_port: u16) -> bool {

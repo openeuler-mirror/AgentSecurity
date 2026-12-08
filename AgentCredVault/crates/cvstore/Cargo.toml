@@ -15,9 +15,3 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "fs", "time", "sync"] }
-
-[features]
-default = ["backend-file"]
-backend-file = []
-backend-sdf = []
-backend-sg = []

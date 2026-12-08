@@ -278,7 +278,7 @@ socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可�
 | POST | `/v1/credential/add` | 创建一条 credential（目标 + 认证方式 + real_cred 一起写入）；`name` 同名拒绝，`fake_cred` 由 daemon 生成 | `name`（body）<br>`type`（body，只允许 `https`）<br>`user_id`（body）<br>`user_name`（body）<br>`real_cred`（body）<br>`allowed_hosts`（body，非空）<br>`rules`（body，可选，v1 只接受空） | credential 投影（含 `fake_cred`） |
 | POST | `/v1/credential/update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `fake_cred`（query）<br>`name`（body，可选，同名拒绝）<br>`user_id`（body，可选）<br>`user_name`（body，可选）<br>`allowed_hosts`（body，可选）<br>`rules`（body，可选，v1 只接受空） | credential 投影 |
 | POST | `/v1/credential/remove` | 按 `fake_cred` 删除该 credential 及其 `real_cred` | `fake_cred`（query） | `fake_cred` |
-| GET | `/v1/validate` | 重读 daemon 自身配置与全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]` |
+| GET | `/v1/validate` | 重读全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]` |
 | GET | `/v1/dump` | 结构快照；默认打码 `real_cred`，`secrets=true` 输出真值；CA 私钥永不输出，`redacted=true` 裁剪 | `secrets`（query，可选，bool）<br>`redacted`（query，可选，bool） | `config`<br>`credentials` |
 
 credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cred`、`allowed_hosts`、`rules`，
@@ -326,11 +326,12 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 | `credential add` | 创建一条 credential：目标 + 认证方式 + `real_cred`；`name` 同名拒绝，`fake_cred` 由 daemon 生成 | `--name`<br>`--type`（只允许 `https`）<br>`--user-id`<br>`--user-name`<br>`--allow-host`（可重复，非空）<br>`--value-file` 或 `--value-stdin`（`real_cred`，不经 argv）<br>`--rule`（可重复，JSON，v1 只接受空） | credential 投影（含 `fake_cred`） | `POST /v1/credential/add` |
 | `credential update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `--fake-cred`<br>`--name`（可选，同名拒绝）<br>`--user-id`（可选）<br>`--user-name`（可选）<br>`--allow-host`（可选，可重复）<br>`--rule`（可选，可重复，v1 只接受空） | credential 投影 | `POST /v1/credential/update?fake_cred=` |
 | `credential remove` | 按 `fake_cred` 删除 credential 及其 `real_cred`（轮换的前半程） | `--fake-cred` | `fake_cred` | `POST /v1/credential/remove?fake_cred=` |
-| `validate` | 重读 daemon 自身配置与全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]`；有违规退出码 3 | `GET /v1/validate` |
+| `validate` | 重读全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]`；有违规退出码 3 | `GET /v1/validate` |
 | `dump` | 结构快照；默认打码 `real_cred`，CA 私钥永不输出 | `--secrets`<br>`--redacted`<br>`--format json` | `config`、`credentials` | `GET /v1/dump` |
 
 CA 不通过管理面生成或轮换：证书与私钥由部署方预置，daemon 启动时从
-`ca_cert_file` / `ca_key_file` 加载；`cvproxyd` 不再生成 CA，部署方可用 openssl
+`ca_cert_file` / `ca_key_file` 加载；`cvproxyd` 不再生成 CA。仓库提供
+`scripts/generate-ca.sh`（ECDSA P-256、0600 私钥、带 CA 扩展），也可用 openssl
 或企业 PKI 离线生成并保证私钥 `0600`。
 
 
@@ -351,31 +352,30 @@ flowchart TB
   subgraph HOST["宿主机"]
     BR["net bridge"]
     NF["netfilter捕获"]
-    D["cvproxyd<br/>10.77.0.1:4100"]
+    D["cvproxyd<br/>0.0.0.0:4100"]
     DNS["DHCP / DNS"]
   end
   UP["网络 HTTPS 服务"]
 
   AG --IP--> BR
   BR --> NF
-  NF -->|"DNAT到4100端口"| D
+  NF -->|"REDIRECT / DNAT 到 4100"| D
   D -->|"转发或透传"| UP
   AG -.->|"DHCP / DNS"| DNS
 ```
 
-**涉及规则语义**
+**当前 capture 规则语义**
 
 | 钩子 / 链 | 规则语义 |
 |---|---|
-| `nat PREROUTING` | 入接口为 VM bridge、源地址属于 VM 子网、目标 TCP 443 的包，DNAT 到网关 `4100`；其余不动 |
-| `filter FORWARD` | 先丢弃伪造源（源不在 VM 子网）；再放行到网关的 DNS/853；其余转发出站放行，不做目的 allowlist |
-| `nat POSTROUTING` | 对非捕获出站做源 NAT，使上游有回程路由；被捕获的 443 已投递到本机，不走这条 |
-| `filter INPUT` | 放行 VM 子网到网关的 DHCP、DNS 与 `4100`；其余从 bridge 进入本机的流量丢弃 |
-| `filter OUTPUT` | 不向 VM 开放管理面；VM 只经 libvirt console/guest agent 管理 |
+| `nat PREROUTING -> CREDSVAULT_PREROUTING` | 按 `capture.rules` 匹配接口、子网和端口：bwrap 使用 `jwbH+` / `100.64.0.0/10` + REDIRECT；gVisor 使用 `sandbox0` / `10.88.0.0/22` + DNAT 到 `10.88.0.1:4100` |
+| `filter FORWARD` | 不由 cvproxyd 管理；继续由 jiuwenbox、sandboxd 或 CNI 负责 |
+| `nat POSTROUTING` | 不由 cvproxyd 管理；继续由既有网络组件负责源 NAT |
+| `filter INPUT` / `OUTPUT` | 不由 cvproxyd 管理；gVisor 的代理入口由 sandboxd ACL policy 放行 `10.88.0.1:4100` |
 
-规则由 `cvproxyd` 启动时安装到独立链（如 `CREDSVAULT`），先校验再安装，重复启动幂等；规则安装
-失败则 daemon 启动失败。正常退出时 daemon 自行删除规则；异常退出（崩溃、SIGKILL、`process::exit`）
-由进程回收者（部署脚本的 `cvproxyd-supervisor`，或 systemd 的 `ExecStopPost`）删除；
+cvproxyd 只创建自己的 `CREDSVAULT_PREROUTING` 链和 `PREROUTING` 跳转；`uninstall` 严格只删除这一组规则。
+先校验再安装，重复启动幂等；规则安装失败则 daemon 启动失败。正常退出时 daemon 自行删除规则；
+异常退出（崩溃、SIGKILL、`process::exit`）由 systemd `ExecStopPost` 或 supervisor 删除；
 `cvproxyd uninstall-capture` 作为手工兜底。该选择是 fail-open：daemon 不在时捕获流量会直连而不是
 被黑洞，部署方应尽快重启 daemon。
 
@@ -464,9 +464,53 @@ agent 侧看到的值。
 }
 ```
 
+**启动 seed 文件（可选）**
+
+凭据本体仍然只存在 cvstore 中；`cvproxyd.json` 只增加一个路径字段
+`bootstrap_credentials_file`，指向一个单独的 seed 文件。启动顺序是：
+`load_credentials` 读出已有对象 → 读取 seed 文件 → 只补缺失的凭据 → 构建 runtime。
+
+规则：
+
+- 只创建：按 `name` 判断，已存在则跳过，admin 的修改优先；
+- 每次启动执行 add-missing，不删除、不更新；
+- 因此删除某条 seed 凭据后，如果 seed 文件仍包含它，重启会重新创建；需要永久删除时先从 seed 文件移除；
+- `fake_cred` 可选：显式提供时校验格式与唯一性，否则按管理面相同规则生成；
+- `user_id`/`user_name` 省略时默认为 `bootstrap`；
+- 文件必须是普通文件、属主为 cvproxyd 的 uid、无 group/other 权限位（0600）；
+  文件缺失只告警；
+- 解析、校验或写入失败 → 启动失败（fail-closed）；已写入的部分下次启动会按
+  name 跳过；
+- seed 只是启动初始化输入；启动之后管理面仍是唯一写入口。
+
+示例：
+
+```json
+{
+  "schema_version": 1,
+  "credentials": [
+    {
+      "name": "openai-prod",
+      "type": "https",
+      "user_id": "deploy",
+      "user_name": "deploy",
+      "real_cred": "<real-secret>",
+      "allowed_hosts": ["api.openai.com"],
+      "fake_cred": "fcred-0198a7c4d2f37a8e9b1c5d6e7f8a9b0c"
+    }
+  ]
+}
+```
+
+`fake_cred` 可以省略；省略时由 cvproxyd 生成，部署方需要通过 `cvclient dump`
+或管理面 `GET /v1/credentials/list` 获取后交给 agent。
+
+两种凭据配置方式（启动 seed 与 admin 管理面）的完整说明见
+[`credential-management.md`](./credential-management.md)。
+
 #### 4.2.5 凭据存储
 
-`real_cred` 不能由 agent 直接读取，也不能散落在 cvproxyd 的配置里，所以额外实现了 cvstore 用于凭据信息的存储。
+`real_cred` 不能由 agent 直接读取，也不能散落在 cvproxyd 的**主配置**里，所以额外实现了 cvstore 用于凭据信息的存储。可选的启动 seed 文件是单独的、受权限保护的部署输入（见 §4.2.4），不是运行期配置。
 
 `cvstore` 进程作为独立服务，对外提供本机可访问的sock 接口，接口有身份鉴权。
 `cvstore` 只负责持久化与访问控制，与网络和业务逻辑无关，它不提供通用文件 API，只提供凭据相关的API。
@@ -623,23 +667,49 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 
 ### 5.1 AgentOS 场景分析
 
-- Jiuwen AgentOS场景，支持单个物理机上多用户，沙箱隔离；
-- 每个用户有两个沙箱：bwrap沙箱（进程级，用于运行agent）与 Conch沙箱（虚拟机，用于agent执行tool exec）；本需求中凭据指的是工具中使用的密码，key等，所以bwrap沙箱不在本需求范围内，主要针对Conch沙箱。
-- conch沙箱访问网络时，流量经tap传到host侧创建的子netns中；子netns连接到网桥上，从init netns中的一个虚拟网卡中访问网络，其中会经过NAT；
-- 每个conch沙箱都经过同一个网桥，处于同一个局域网中，每个沙箱IP不同。
+- Jiuwen AgentOS 场景，支持单物理机多用户和沙箱隔离；
+- 每个用户当前有两个沙箱：bwrap 沙箱（进程级，运行 agent）与 gVisor 工具沙箱（runsc/sandboxd，执行工具）；
+- 两类沙箱的出站 HTTPS 都在本方案范围内：bwrap 通过独立 netns + `jwbH*` veth，gVisor 通过 `sandbox0` 网桥 + tap；
+- bwrap 由 jiuwenbox 管理，gVisor 由 ADX/sandboxd 管理；cvproxyd 只负责把匹配的 443 流量交给代理，不接管两者的转发、过滤或源 NAT。
 
 ### 5.2 透明捕获机制适配
 
-Jiuwen场景中，所有conch沙箱都会通过网桥访问网络，此场景下可对网桥的数据包做过滤，把所有子网IP的流量都重定向到我们的监听端口。
+Jiuwen 场景中，cvproxyd 通过 `capture.rules` 同时覆盖 bwrap 与 gVisor。bwrap 使用 REDIRECT，gVisor 使用 DNAT 到 `sandbox0` 网关的代理端口：
 
-网桥子网为10.12.0.0网段，监听端口为4100时，示例如下：
-```
-iptables -t nat -I PREROUTING 1 \
-  -i cni-conch0 -s 10.12.0.0/20 -p tcp --dport 443 \
-  -j DNAT --to-destination 10.12.0.1:4100
+```json
+{
+  "capture": {
+    "rules": [
+      {
+        "name": "bwrap",
+        "interface": "jwbH+",
+        "subnet": "100.64.0.0/10",
+        "mode": "redirect",
+        "ports": [443]
+      },
+      {
+        "name": "gvisor",
+        "interface": "sandbox0",
+        "subnet": "10.88.0.0/22",
+        "mode": "dnat",
+        "gateway": "10.88.0.1",
+        "ports": [443]
+      }
+    ]
+  }
+}
 ```
 
-之后可考虑区分IP进行规则配置，可优化对未设置凭据保险的沙箱的网络访问。
+对应的 NAT 规则只存在于 `CREDSVAULT_PREROUTING`：
+
+```text
+-A CREDSVAULT_PREROUTING -s 100.64.0.0/10 -i jwbH+ -p tcp --dport 443 \
+  -j REDIRECT --to-ports 4100
+-A CREDSVAULT_PREROUTING -s 10.88.0.0/22 -i sandbox0 -p tcp --dport 443 \
+  -j DNAT --to-destination 10.88.0.1:4100
+```
+
+gVisor 的 DNAT 目标位于本机；sandboxd ACL 必须通过 policy 放行 `10.88.0.1:4100`。cvproxyd 不再安装 `CREDSVAULT_INPUT/OUTPUT`。
 
 ### 5.3 凭据管理和格式适配
 
@@ -658,8 +728,7 @@ iptables -t nat -I PREROUTING 1 \
 ## 6. 可拓展功能
 
 - Git over SSH协议支持；
-- host 与 bwrap 沙箱形式捕获；
-- 每用户/每沙箱的细粒度捕获
+- 每用户/每沙箱的细粒度捕获（bwrap 与 gVisor 的基础捕获已实现）；
 - TrustedZone 安全存储（V1 见 §4.2.6 基于鲲鹏内生国密的凭据加密方案）
 
 ## 7. 系统依赖

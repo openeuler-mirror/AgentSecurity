@@ -1,9 +1,8 @@
 //! cvstore binary: `cvstore run`.
 //!
 //! Defaults: `/run/cvstore/store.sock` and a data directory owned by the
-//! vault uid.
-//! The environment variables are test-only overrides; production hosts use the
-//! defaults from the systemd unit.
+//! vault uid. Runtime behavior comes from CLI flags and the `--config` file;
+//! cvstore does not consult environment variables.
 
 // cvstore is a binary-only crate now. Some backend/protocol items are part of
 // the CSIP contract or kept for symmetry even when no current call path
@@ -20,9 +19,18 @@ use std::sync::Arc;
 #[allow(unused_imports)]
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use serde::Deserialize;
+use serde_json::Value;
 
 use crate::server::ServerConfig;
 use crate::store::Store;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CvstoreConfig {
+    backend: String,
+    backend_config: Value,
+}
 
 #[derive(Parser)]
 #[command(
@@ -45,36 +53,15 @@ struct RunArgs {
     /// AF_UNIX socket to bind.
     #[arg(long, default_value = "/run/cvstore/store.sock")]
     socket: PathBuf,
-    /// Backend root/data directory (created 0700 if missing by the file backend).
-    #[arg(long, default_value = "/var/lib/cvstore")]
-    data: PathBuf,
     /// Peer uid accepted on the socket. Defaults to the uid running cvstore.
     #[arg(long)]
     allow_uid: Option<u32>,
     /// Maximum concurrent client connections.
     #[arg(long, default_value_t = server::MAX_CONNECTIONS)]
     max_connections: usize,
-    /// security_gateway backend: Python interpreter (backend-sg build only).
-    #[arg(long, default_value = "/usr/bin/python3")]
-    sg_python: PathBuf,
-    /// security_gateway backend: bridge script (backend-sg build only).
-    #[arg(long, default_value = "/opt/cvstore/lib/sgvaultd.py")]
-    sg_script: PathBuf,
-    /// security_gateway backend: Vault data directory (defaults to <data>/vault).
+    /// JSON backend configuration; selects the backend and passes its object.
     #[arg(long)]
-    sg_data_dir: Option<PathBuf>,
-    /// security_gateway backend: run the child as this uid.
-    #[arg(long)]
-    sg_uid: Option<u32>,
-    /// security_gateway backend: run the child as this gid.
-    #[arg(long)]
-    sg_gid: Option<u32>,
-    /// security_gateway backend: readiness timeout in milliseconds.
-    #[arg(long, default_value_t = 30000)]
-    sg_ready_timeout_ms: u64,
-    /// security_gateway backend: per-request timeout in milliseconds.
-    #[arg(long, default_value_t = 60000)]
-    sg_request_timeout_ms: u64,
+    config: PathBuf,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -85,37 +72,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run(args: RunArgs) -> anyhow::Result<()> {
-    #[cfg(all(
-        feature = "backend-sg",
-        not(any(feature = "backend-file", feature = "backend-sdf"))
-    ))]
-    let backend = {
-        if args.sg_uid.is_some() != args.sg_gid.is_some() {
-            anyhow::bail!("--sg-uid and --sg-gid must be set together");
-        }
-        let data_dir = args
-            .sg_data_dir
-            .clone()
-            .unwrap_or_else(|| args.data.join("vault"));
-        let cfg = backend::sg::SgConfig {
-            python: args.sg_python.clone(),
-            script: args.sg_script.clone(),
-            data_dir,
-            uid: args.sg_uid,
-            gid: args.sg_gid,
-            ready_timeout: std::time::Duration::from_millis(args.sg_ready_timeout_ms),
-            request_timeout: std::time::Duration::from_millis(args.sg_request_timeout_ms),
-        };
-        backend::get_sg_backend(cfg)
-            .map_err(|e| anyhow::anyhow!("open security_gateway backend: {e:?}"))?
-    };
-
-    #[cfg(not(all(
-        feature = "backend-sg",
-        not(any(feature = "backend-file", feature = "backend-sdf"))
-    )))]
-    let backend = backend::get_backend(&args.data)
-        .with_context(|| format!("open backend at {}", args.data.display()))?;
+    let bytes = std::fs::read(&args.config)
+        .with_context(|| format!("read cvstore config {}", args.config.display()))?;
+    let config: CvstoreConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse cvstore config {}", args.config.display()))?;
+    let backend = backend::get_backend(&config.backend, config.backend_config)?;
 
     let store = Arc::new(Store::new(backend));
     let allow_uid = args.allow_uid.or_else(|| Some(unsafe { libc::geteuid() }));

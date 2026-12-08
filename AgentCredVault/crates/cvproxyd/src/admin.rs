@@ -366,7 +366,15 @@ fn attach_ca_view(
     ca: Option<&CaState>,
     redacted: bool,
 ) -> Result<(), HttpError> {
-    let config = result
+    // The credential layer no longer persists a daemon config; `config` is
+    // kept as the dump's CA view container for output compatibility.
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| HttpError::new(500, "internal", "dump result shape"))?;
+    if !object.contains_key("config") {
+        object.insert("config".to_string(), json!({}));
+    }
+    let config = object
         .get_mut("config")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| HttpError::new(500, "internal", "dump result shape"))?;

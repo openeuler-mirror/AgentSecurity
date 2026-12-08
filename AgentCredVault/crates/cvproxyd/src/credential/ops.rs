@@ -6,20 +6,16 @@
 //! persistence and runtime swap happen in this module.
 //!
 //! Every mutating operation holds the admin mutex, validates the complete
-//! credential set, writes exactly one object (a credential in `cvstore`, or
-//! the daemon's own configuration file), builds a new runtime snapshot and
-//! swaps it in. A failed write leaves both the persisted and the in-memory
-//! state as they were.
+//! credential set, writes exactly one object (a credential in `cvstore`),
+//! builds a new runtime snapshot and swaps it in. A failed write leaves both
+//! the persisted and the in-memory state as they were.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
-
-use crate::config::{self, DaemonConfig};
 
 use super::model::{self, Credential, CredentialSet, CredentialType, SCHEMA_VERSION};
 use super::placeholder;
@@ -32,8 +28,6 @@ pub struct Ctx {
     pub shared: Shared,
     pub store: Arc<StoreClient>,
     admin: AsyncMutex<()>,
-    /// The daemon's own configuration file (legacy inline CA, schema checks).
-    state_path: PathBuf,
     /// Listener address actually bound at startup (from the bootstrap config);
     /// reported by `health`. Changing it is a bootstrap-config edit plus a
     /// restart, not a management operation.
@@ -42,24 +36,14 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub fn new(
-        shared: Shared,
-        store: Arc<StoreClient>,
-        state_path: PathBuf,
-        bound_transparent: String,
-    ) -> Arc<Ctx> {
+    pub fn new(shared: Shared, store: Arc<StoreClient>, bound_transparent: String) -> Arc<Ctx> {
         Arc::new(Ctx {
             shared,
             store,
             admin: AsyncMutex::new(()),
-            state_path,
             bound_transparent,
             started: Instant::now(),
         })
-    }
-
-    pub fn state_path(&self) -> &Path {
-        &self.state_path
     }
 }
 
@@ -205,22 +189,6 @@ fn reject_unknown_keys(args: &Value, accepted: &[&str]) -> Result<(), CtlError> 
 async fn current_credentials(ctx: &Ctx) -> CredentialSet {
     let rt = runtime::snapshot(&ctx.shared).await;
     rt.credentials.clone()
-}
-
-fn current_daemon_config(ctx: &Ctx) -> Result<DaemonConfig, CtlError> {
-    config::daemon_config_read(&ctx.state_path)
-        .map_err(|e| {
-            CtlError::internal(format!(
-                "read daemon config {}: {e:#}",
-                ctx.state_path.display()
-            ))
-        })?
-        .ok_or_else(|| {
-            CtlError::internal(format!(
-                "daemon config {} is missing",
-                ctx.state_path.display()
-            ))
-        })
 }
 
 /// Validates and installs a new snapshot. The caller has already written the
@@ -468,24 +436,10 @@ async fn health(ctx: &Ctx) -> CtlResult {
     }))
 }
 
-/// Reloads the daemon configuration and every `data/<fake_cred>` from disk and
-/// reports every violation instead of stopping at the first one.
+/// Reloads every `data/<fake_cred>` from disk and reports every violation
+/// instead of stopping at the first one.
 async fn validate(ctx: &Ctx) -> CtlResult {
     let mut violations = Vec::new();
-    let config = match config::daemon_config_read(&ctx.state_path) {
-        Ok(Some(config)) => Some(config),
-        Ok(None) => {
-            violations.push(format!(
-                "daemon config {}: missing",
-                ctx.state_path.display()
-            ));
-            None
-        }
-        Err(e) => {
-            violations.push(format!("daemon config {}: {e:#}", ctx.state_path.display()));
-            None
-        }
-    };
 
     let mut credentials = CredentialSet::new();
     for name in ctx.store.data_list().await.map_err(CtlError::from_store)? {
@@ -504,11 +458,6 @@ async fn validate(ctx: &Ctx) -> CtlResult {
             Err(e) => violations.push(format!("data/{name}: {e}")),
         }
     }
-    if let Some(config) = &config {
-        if let Err(e) = config::validate_daemon_config(config) {
-            violations.push(format!("config: {e:#}"));
-        }
-    }
     if let Err(e) = credentials.validate() {
         violations.push(format!("credentials: {e:#}"));
     }
@@ -524,9 +473,7 @@ async fn dump(ctx: &Ctx, args: &Value) -> CtlResult {
             "secrets and redacted are mutually exclusive",
         ));
     }
-    let daemon_config = current_daemon_config(ctx)?;
     let credentials = current_credentials(ctx).await;
-    let config_json = serde_json::to_value(&daemon_config).map_err(CtlError::internal)?;
     let mut credentials_json =
         serde_json::to_value(credentials.as_map()).map_err(CtlError::internal)?;
 
@@ -558,7 +505,6 @@ async fn dump(ctx: &Ctx, args: &Value) -> CtlResult {
     }
 
     Ok(json!({
-        "config": config_json,
         "credentials": credentials_json,
     }))
 }

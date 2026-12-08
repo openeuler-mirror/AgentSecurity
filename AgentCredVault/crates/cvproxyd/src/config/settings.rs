@@ -8,11 +8,14 @@
 //!
 //! Scope is deliberately limited to bootstrap. The transparent listen address
 //! and the provisioned CA file paths are deployment inputs and live here;
-//! credentials live in the vault (`data/<fake_cred>`) and are not accepted
-//! here: `deny_unknown_fields` makes such a key a hard error instead of a
-//! silently ignored second source of truth. `capture` is accepted because
-//! deployment-specific netfilter parameters (bridge, subnet, gateway) are
-//! inputs to the rules the daemon installs and owns at startup.
+//! credentials are not inlined: they live in the vault (`data/<fake_cred>`),
+//! and `deny_unknown_fields` keeps a misspelt `credentials` key from becoming
+//! a silently ignored second source of truth. The optional
+//! `bootstrap_credentials_file` names a separate seed file imported at startup;
+//! cvstore remains the source of truth afterwards.
+//! `capture` is accepted because deployment-specific netfilter parameters
+//! (bridge, subnet, gateway) are inputs to the rules the daemon installs and
+//! owns at startup.
 //!
 //! Precedence: bootstrap file > built-in default. The only command-line input
 //! is `--config` (which file to read); no program reads environment variables.
@@ -58,6 +61,11 @@ pub struct FileConfig {
     /// omitting this section leaves netfilter untouched (the listener then
     /// accepts only explicitly redirected connections).
     pub capture: Option<CaptureFileConfig>,
+    /// Optional JSON seed file of credentials imported at startup. The file
+    /// must be regular, owned by the daemon uid, and have no group/other bits.
+    /// Missing files are skipped with a warning; cvstore remains the source of
+    /// truth after the import.
+    pub bootstrap_credentials_file: Option<PathBuf>,
 }
 
 /// Fully resolved bootstrap settings, with defaults already applied.
@@ -73,6 +81,7 @@ pub struct Settings {
     pub mgmt_max_body: usize,
     pub listen_transparent: SocketAddr,
     pub capture: Option<CaptureConfig>,
+    pub bootstrap_credentials_file: Option<PathBuf>,
 }
 
 impl Settings {
@@ -91,13 +100,8 @@ impl Settings {
         // so a bad interface/subnet/gateway fails before any socket is bound.
         let capture = match file.capture {
             Some(capture) => Some(
-                CaptureConfig::from_parts(
-                    &capture.interface,
-                    &capture.subnet,
-                    &capture.gateway,
-                    listen_transparent,
-                )
-                .context("capture configuration")?,
+                CaptureConfig::from_file(capture, listen_transparent)
+                    .context("capture configuration")?,
             ),
             None => None,
         };
@@ -115,6 +119,7 @@ impl Settings {
             mgmt_max_body: file.mgmt_max_body.unwrap_or(DEFAULT_MGMT_MAX_BODY),
             listen_transparent,
             capture,
+            bootstrap_credentials_file: file.bootstrap_credentials_file,
         })
     }
 }
@@ -148,4 +153,51 @@ pub fn load(explicit: Option<&Path>, default_path: &Path) -> Result<(FileConfig,
     let file = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse config file {}", path.display()))?;
     Ok((file, Some(path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn bootstrap_credentials_file_is_part_of_bootstrap_config() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{"bootstrap_credentials_file": "/etc/credsvault/credentials.seed.json"}"#,
+        )
+        .expect("parse");
+        let settings = Settings::resolve(file).expect("resolve");
+        assert_eq!(
+            settings.bootstrap_credentials_file.as_deref(),
+            Some(Path::new("/etc/credsvault/credentials.seed.json"))
+        );
+    }
+
+    #[test]
+    fn inline_credentials_are_still_rejected() {
+        let err = serde_json::from_str::<FileConfig>(r#"{"credentials": [{"name": "x"}]}"#)
+            .expect_err("inline credentials must be rejected");
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn capture_rules_in_bootstrap_config_resolve() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{
+                "listen_transparent": "0.0.0.0:4100",
+                "capture": {"rules": [
+                    {"name": "bwrap", "interface": "jwbH+", "subnet": "100.64.0.0/10",
+                     "mode": "redirect", "ports": [443]},
+                    {"name": "gvisor", "interface": "sandbox0", "subnet": "10.88.0.0/22",
+                     "mode": "dnat", "gateway": "10.88.0.1"}
+                ]}
+            }"#,
+        )
+        .expect("parse");
+        let settings = Settings::resolve(file).expect("resolve");
+        let capture = settings.capture.expect("capture");
+        assert_eq!(capture.rules().len(), 2);
+        assert_eq!(capture.rules()[0].name(), "bwrap");
+        assert_eq!(capture.rules()[1].name(), "gvisor");
+    }
 }

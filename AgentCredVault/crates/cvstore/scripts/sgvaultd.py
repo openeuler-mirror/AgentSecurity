@@ -2,9 +2,9 @@
 """cvstore <-> security_gateway bridge (SGIP v1).
 
 The process is started by cvstore, which passes one end of a socketpair as an
-inherited file descriptor. It opens exactly one `Vault`, serves the four
-storage primitives over SGIP, and exits when the parent closes the socket or
-sends SIGTERM.
+inherited file descriptor. It reads the etcd-only Vault configuration from
+stdin, opens exactly one `Vault`, serves the four storage primitives over
+SGIP, and exits when the parent closes the socket or sends SIGTERM.
 
 Wire format (little endian, 15-byte header):
 
@@ -51,6 +51,8 @@ SCHEMA = Schema(
 MAGIC = b"SGV1"
 HEADER = struct.Struct("<4sBBBII")
 PROTOCOL_VERSION = 1
+#: cvstore always hands the socketpair over as fd 3 (see backend/sg.rs).
+PROTOCOL_FD = 3
 MAX_PAYLOAD = 8 * 1024 * 1024
 MAX_CONTENT = 4 * 1024 * 1024
 MAX_SEGMENT = 128
@@ -169,6 +171,20 @@ def parse_ns_name(cur: Cursor) -> tuple[str, str]:
     return ns, name
 
 
+def record_id(ns: str, name: str) -> str:
+    """Build a slash-free Vault record id from an SGIP namespace and name.
+
+    etcd-backed stores reject ``/`` in a record id because the id is one
+    etcd key segment. The length prefix keeps the mapping unambiguous even
+    when the namespace or name contains ``:``.
+    """
+    return f"{len(ns)}:{ns}{name}"
+
+
+def record_prefix(ns: str) -> str:
+    return f"{len(ns)}:{ns}"
+
+
 def hello_payload(vault: Vault) -> bytes:
     state = vault.status()
     return json.dumps(
@@ -200,6 +216,110 @@ def status_payload(vault: Vault) -> bytes:
     ).encode()
 
 
+def _cfg_str(raw: dict, key: str, default: str = "") -> str:
+    value = raw.get(key, default)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"etcd.{key} must be a string")
+    return value
+
+
+def _cfg_float(raw: dict, key: str, default: float) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"etcd.{key} must be a number")
+    return float(value)
+
+
+def _cfg_str_list(raw: dict, key: str) -> list[str]:
+    value = raw.get(key, [])
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item for item in value
+    ):
+        raise ValueError(f"etcd.{key} must be a list of non-empty strings")
+    return list(value)
+
+
+def build_etcd_config(raw: object, data_dir: str) -> Config:
+    """Build the etcd-only Vault configuration from the inline JSON object."""
+    if not isinstance(raw, dict):
+        raise ValueError("sg config must be a mapping")
+
+    section = raw.get("etcd")
+    if not isinstance(section, dict):
+        raise ValueError("etcd section is required")
+
+    endpoints = _cfg_str_list(section, "endpoints")
+    if not endpoints:
+        raise ValueError("etcd.endpoints must not be empty")
+
+    node_id = _cfg_str(section, "node_id")
+    if not node_id.strip():
+        raise ValueError("etcd.node_id must not be empty")
+
+    identity_cert = _cfg_str(section, "identity_cert_file")
+    identity_key = _cfg_str(section, "identity_key_file")
+    if not identity_cert or not identity_key:
+        raise ValueError(
+            "etcd.identity_cert_file and etcd.identity_key_file are required"
+        )
+
+    identity_ca = _cfg_str(section, "identity_ca_file")
+    trusted = _cfg_str_list(section, "trusted_cert_sha256")
+    if not identity_ca and not trusted:
+        raise ValueError(
+            "etcd.identity_ca_file or etcd.trusted_cert_sha256 is required"
+        )
+
+    fetch_timeout = _cfg_float(section, "fetch_timeout", 30.0)
+    if fetch_timeout <= 0:
+        raise ValueError("etcd.fetch_timeout must be positive")
+    dial_timeout = _cfg_float(section, "dial_timeout", 0.0)
+    if dial_timeout < 0:
+        raise ValueError("etcd.dial_timeout must not be negative")
+
+    tls = None
+    tls_raw = section.get("tls")
+    if tls_raw is not None:
+        if not isinstance(tls_raw, dict):
+            raise ValueError("etcd.tls must be a mapping")
+        ca_file = _cfg_str(tls_raw, "ca_file")
+        cert_file = _cfg_str(tls_raw, "cert_file")
+        key_file = _cfg_str(tls_raw, "key_file")
+        if any((ca_file, cert_file, key_file)) and not all(
+            (ca_file, cert_file, key_file)
+        ):
+            raise ValueError(
+                "etcd.tls requires ca_file, cert_file and key_file together"
+            )
+        from security_gateway.vault.etcd import EtcdTLSConfig
+
+        tls = EtcdTLSConfig(
+            ca_file=ca_file,
+            cert_file=cert_file,
+            key_file=key_file,
+        )
+
+    from security_gateway.vault.etcd import EtcdConfig
+
+    etcd = EtcdConfig(
+        endpoints=tuple(endpoints),
+        namespace=_cfg_str(section, "namespace"),
+        tls=tls,
+        dial_timeout=dial_timeout,
+        node_id=node_id,
+        identity_cert_file=identity_cert,
+        identity_key_file=identity_key,
+        identity_ca_file=identity_ca,
+        trusted_cert_sha256=tuple(trusted),
+        fetch_timeout=fetch_timeout,
+    )
+    return Config(data_dir=data_dir, rotation_period=0.0, etcd=etcd)
+
+
 # -- dispatch --------------------------------------------------------------
 
 
@@ -218,7 +338,7 @@ def dispatch(vault: Vault, op: int, payload: bytes) -> tuple[Status, bytes]:
             return Status.TOO_LARGE, b""
         content = cur.take(length)
         cur.finish()
-        record = Record(id=f"{ns}/{name}")
+        record = Record(id=record_id(ns, name))
         record.set("blob", Value.new_bytes(content))
         vault.put(record)
         return Status.OK, b""
@@ -228,7 +348,7 @@ def dispatch(vault: Vault, op: int, payload: bytes) -> tuple[Status, bytes]:
         ns, name = parse_ns_name(cur)
         cur.finish()
         try:
-            content = vault.get(f"{ns}/{name}").get_bytes("blob")
+            content = vault.get(record_id(ns, name)).get_bytes("blob")
         except NotFoundError:
             return Status.NOT_FOUND, b""
         return Status.OK, len(content).to_bytes(4, "little") + content
@@ -238,7 +358,7 @@ def dispatch(vault: Vault, op: int, payload: bytes) -> tuple[Status, bytes]:
         ns, name = parse_ns_name(cur)
         cur.finish()
         try:
-            vault.delete(f"{ns}/{name}")
+            vault.delete(record_id(ns, name))
         except NotFoundError:
             return Status.NOT_FOUND, b""
         return Status.OK, b""
@@ -247,7 +367,7 @@ def dispatch(vault: Vault, op: int, payload: bytes) -> tuple[Status, bytes]:
         cur = Cursor(payload)
         ns = segment(cur.take(cur.u16()))
         cur.finish()
-        prefix = f"{ns}/"
+        prefix = record_prefix(ns)
         names: list[bytes] = []
         total = 4
         for entry in vault.list(prefix):
@@ -304,27 +424,29 @@ def _stop(_signum, _frame):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="security_gateway bridge for cvstore")
     parser.add_argument("--data-dir", required=True)
-    parser.add_argument("--fd", type=int, default=3)
-    parser.add_argument("--durability", choices=("normal", "full"), default="full")
-    parser.add_argument("--log-level", default="INFO")
+    parser.add_argument(
+        "--config-stdin",
+        action="store_true",
+        help="read the inline JSON config from stdin (required)",
+    )
     args = parser.parse_args(argv)
+    if not args.config_stdin:
+        parser.error("--config-stdin is required")
 
     logging.basicConfig(
         stream=sys.stderr,
-        level=args.log_level,
+        level=logging.INFO,
         format="sgvaultd: %(levelname)s %(message)s",
     )
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    sock = socket.socket(fileno=args.fd)
+    sock = socket.socket(fileno=PROTOCOL_FD)
     vault: Vault | None = None
     try:
         try:
-            vault = Vault.open(
-                Config(data_dir=args.data_dir, rotation_period=0.0),
-                SCHEMA,
-            )
+            vault_config = build_etcd_config(json.load(sys.stdin), args.data_dir)
+            vault = Vault.open(vault_config, SCHEMA)
         except Exception as exc:  # noqa: BLE001 - reported to the parent
             log.exception("Vault.open failed")
             try:
@@ -339,11 +461,10 @@ def main(argv=None) -> int:
                 pass
             return 1
 
-        if args.durability == "full":
-            # Vault.open uses WAL + synchronous=NORMAL. The cvstore Backend
-            # contract promises that a successful write is durable, so make
-            # every commit fsync the WAL.
-            vault.db.execute("PRAGMA synchronous=FULL")
+        # Vault.open uses WAL + synchronous=NORMAL. The cvstore Backend
+        # contract promises that a successful write is durable, so make every
+        # commit fsync the WAL. This is fixed, not a knob.
+        vault.db.execute("PRAGMA synchronous=FULL")
 
         send_frame(sock, Op.HELLO, 0, Status.OK, hello_payload(vault))
 
@@ -360,6 +481,10 @@ def main(argv=None) -> int:
         log.exception("protocol error")
         return 1
     finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
         if vault is not None:
             try:
                 vault.close()

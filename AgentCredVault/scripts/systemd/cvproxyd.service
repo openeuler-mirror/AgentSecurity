@@ -1,0 +1,43 @@
+[Unit]
+Description=CredsVault transparent credential proxy (cvproxyd)
+After=local-fs.target cvstore.service
+# Weak dependency: cvstore is started first when both are enabled, but a
+# runtime cvstore crash does not stop the data plane (it keeps serving the
+# credentials already loaded in memory).
+Wants=cvstore.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/
+UMask=0077
+
+ExecStart=/opt/credsvault/bin/cvproxyd run --config /etc/credsvault/cvproxyd.json
+# A SIGKILL/OOM bypasses the in-process capture cleanup. This is the safety
+# net the design calls for; the leading '-' keeps a cleanup failure from
+# marking a successfully stopped daemon as failed.
+ExecStopPost=-/opt/credsvault/bin/cvproxyd uninstall-capture
+
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+
+RuntimeDirectory=credsvault
+RuntimeDirectoryMode=0750
+LogsDirectory=credsvault
+LogsDirectoryMode=0700
+
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/credsvault
+# AF_NETLINK is required because cvproxyd drives iptables for capture.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -5,82 +5,80 @@
 //! invalid interface/subnet/gateway/listen combination fails before any socket
 //! is bound. The `capture` module consumes the validated type to build and
 //! apply iptables rules; it does not validate deployment strings itself.
+//!
+//! The bootstrap shape is:
+//!
+//! * rules: `{ rules: [ { name, interface, subnet, mode, gateway?, ports? },
+//!   ... ] }`.
+//!
+//! The rules form is what bwrap (`redirect`) and gVisor (`dnat`) use. The
+//! previous single-object form (`interface/subnet/gateway`) is not accepted;
+//! a deployment upgrading to this build must move to `rules`.
+//!
+//! Proxy-path ACL exceptions are intentionally not part of cvproxyd anymore:
+//! the formal deployment lets sandboxd's network policy allow the proxy
+//! address/port, and cvproxyd only installs the NAT redirection rules.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 /// Deployment parameters for capture, as they appear in the bootstrap file.
-///
-/// `subnet` is the address range seen on the bridge (the VM/sandbox side) and
-/// `gateway` is the host address on that bridge. The DNAT target is
-/// `gateway:<listen port>`: the transparent listener may bind `0.0.0.0` or the
-/// gateway address itself.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureFileConfig {
+    #[serde(default)]
+    pub rules: Vec<CaptureRuleConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureRuleConfig {
+    pub name: String,
     pub interface: String,
     pub subnet: String,
-    pub gateway: String,
+    pub mode: CaptureModeFile,
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[serde(default = "default_ports")]
+    pub ports: Vec<u16>,
 }
 
-/// Validated capture configuration bound to one listen address.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureModeFile {
+    Redirect,
+    Dnat,
+}
+
+fn default_ports() -> Vec<u16> {
+    vec![443]
+}
+
+/// Validated capture mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    Redirect,
+    Dnat,
+}
+
+/// A validated capture rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaptureConfig {
+pub struct CaptureRule {
+    name: String,
     interface: String,
     subnet: String,
-    gateway: Ipv4Addr,
-    listen: SocketAddr,
+    network: Ipv4Cidr,
+    mode: CaptureMode,
+    gateway: Option<Ipv4Addr>,
+    ports: Vec<u16>,
 }
 
-impl CaptureConfig {
-    /// Validates the three deployment inputs parsed from the bootstrap file
-    /// (`interface`, `subnet`, `gateway`) against the listen address. Called
-    /// while the configuration is resolved; it is not part of the external
-    /// module API.
-    pub(crate) fn from_parts(
-        interface: &str,
-        subnet: &str,
-        gateway: &str,
-        listen: SocketAddr,
-    ) -> Result<CaptureConfig> {
-        let interface = interface.trim();
-        validate_interface(interface)?;
-
-        let (subnet_addr, prefix) = parse_subnet(subnet)?;
-        let gateway: Ipv4Addr = gateway
-            .trim()
-            .parse()
-            .with_context(|| format!("capture.gateway {gateway:?}: expected an IPv4 address"))?;
-        if !in_subnet(subnet_addr, prefix, gateway) {
-            bail!(
-                "capture.gateway {gateway} is outside capture.subnet {}/{}",
-                subnet_addr,
-                prefix
-            );
-        }
-
-        let listen_ip = match listen.ip() {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(_) => bail!("capture requires an IPv4 listener, got {listen}"),
-        };
-        if listen.port() == 0 {
-            bail!("capture requires a non-zero listener port, got {listen}");
-        }
-        if !listen_ip.is_unspecified() && listen_ip != gateway {
-            bail!(
-                "capture listener {listen} must bind 0.0.0.0 or the capture gateway {gateway} \
-                 (DNAT sends captured traffic to {gateway})"
-            );
-        }
-
-        Ok(CaptureConfig {
-            interface: interface.to_string(),
-            subnet: format!("{subnet_addr}/{prefix}"),
-            gateway,
-            listen,
-        })
+impl CaptureRule {
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn interface(&self) -> &str {
@@ -91,72 +89,363 @@ impl CaptureConfig {
         &self.subnet
     }
 
-    pub fn gateway(&self) -> Ipv4Addr {
+    pub fn mode(&self) -> CaptureMode {
+        self.mode
+    }
+
+    pub fn gateway(&self) -> Option<Ipv4Addr> {
         self.gateway
+    }
+
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+}
+
+/// Validated capture configuration bound to one listen address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureConfig {
+    listen: SocketAddr,
+    rules: Vec<CaptureRule>,
+}
+
+impl CaptureConfig {
+    /// Validate the bootstrap `capture` section against the transparent
+    /// listener. Called while the configuration is resolved.
+    pub(crate) fn from_file(file: CaptureFileConfig, listen: SocketAddr) -> Result<CaptureConfig> {
+        if file.rules.is_empty() {
+            bail!("capture.rules must not be empty");
+        }
+        let rules = file
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| CaptureRule::from_config(index, rule))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut names = HashSet::new();
+        let mut shapes = HashSet::new();
+        for rule in &rules {
+            if !names.insert(rule.name.clone()) {
+                bail!("capture rule name {:?} is duplicated", rule.name);
+            }
+            if !shapes.insert((
+                rule.interface.clone(),
+                rule.subnet.clone(),
+                rule.ports.clone(),
+            )) {
+                bail!(
+                    "capture rule {:?} duplicates another rule's interface/subnet/ports",
+                    rule.name
+                );
+            }
+        }
+
+        validate_listen(listen, &rules)?;
+
+        Ok(CaptureConfig { listen, rules })
     }
 
     pub fn listen(&self) -> SocketAddr {
         self.listen
     }
 
-    /// DNAT destination: the gateway address and the transparent listener port.
-    pub fn dnat_target(&self) -> String {
-        format!("{}:{}", self.gateway, self.listen.port())
+    pub fn rules(&self) -> &[CaptureRule] {
+        &self.rules
     }
 }
 
-fn validate_interface(interface: &str) -> Result<()> {
-    if interface.is_empty() || interface.len() > 15 {
-        bail!("capture.interface {interface:?}: expected 1-15 characters (Linux IFNAMSIZ)");
+impl CaptureRule {
+    fn from_config(index: usize, config: &CaptureRuleConfig) -> Result<CaptureRule> {
+        let context = |field: &str, value: &str| {
+            if config.name.trim().is_empty() {
+                format!("capture.rules[{index}].{field} {value:?}")
+            } else {
+                format!("capture.rules[{index}] ({}): {field} {value:?}", config.name)
+            }
+        };
+
+        let name = validate_name(&config.name)
+            .with_context(|| format!("capture.rules[{index}].name {:?}", config.name))?;
+        let interface = validate_interface(&config.interface)
+            .with_context(|| context("interface", &config.interface))?;
+        let (subnet, network) =
+            parse_subnet(&config.subnet).with_context(|| context("subnet", &config.subnet))?;
+
+        let (mode, gateway) = match config.mode {
+            CaptureModeFile::Redirect => {
+                if config.gateway.is_some() {
+                    bail!(
+                        "{}: gateway is not allowed for mode=redirect",
+                        context("gateway", config.gateway.as_deref().unwrap_or(""))
+                    );
+                }
+                (CaptureMode::Redirect, None)
+            }
+            CaptureModeFile::Dnat => {
+                let raw = config
+                    .gateway
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("{}: gateway is required for mode=dnat", context("gateway", "")))?;
+                let gateway: Ipv4Addr = raw
+                    .trim()
+                    .parse()
+                    .with_context(|| context("gateway", raw))?;
+                if !network.contains(gateway) {
+                    bail!(
+                        "{}: gateway {gateway} is outside subnet {subnet}",
+                        context("gateway", raw)
+                    );
+                }
+                (CaptureMode::Dnat, Some(gateway))
+            }
+        };
+
+        let mut ports = config.ports.clone();
+        if ports.is_empty() {
+            bail!("{}: ports must not be empty", context("ports", ""));
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        if ports.iter().any(|port| *port == 0) {
+            bail!("{}: ports must be 1..=65535", context("ports", ""));
+        }
+
+        Ok(CaptureRule {
+            name,
+            interface,
+            subnet,
+            network,
+            mode,
+            gateway,
+            ports,
+        })
     }
-    // Anything that could be read as an iptables option, a negation or a path
-    // is rejected; iptables receives these values as separate argv entries,
-    // but a leading '-' or a bare '!' would still change the rule's meaning.
-    if interface.starts_with('-')
-        || interface.contains('/')
-        || interface.contains(char::is_whitespace)
-        || !interface
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn validate_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 {
+        bail!("expected 1-64 characters");
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
-        bail!("capture.interface {interface:?}: not a valid interface name");
+        bail!("expected only ASCII letters, digits, '_' or '-'");
+    }
+    Ok(name.to_string())
+}
+
+fn validate_interface(interface: &str) -> Result<String> {
+    let interface = interface.trim();
+    if interface.is_empty() || interface.len() > 15 {
+        bail!("expected 1-15 characters (Linux IFNAMSIZ)");
+    }
+    // iptables accepts a trailing '+' as an interface wildcard. Keep it only
+    // as the final character; reject anything else that could be read as an
+    // option, a negation or a path.
+    let base = interface.strip_suffix('+').unwrap_or(interface);
+    if base.is_empty() || base.contains('+') {
+        bail!("'+' is only allowed once, as the final character");
+    }
+    if base.starts_with('-')
+        || base.contains('/')
+        || base.contains(char::is_whitespace)
+        || !base
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        bail!("not a valid interface name");
+    }
+    Ok(interface.to_string())
+}
+
+fn parse_subnet(value: &str) -> Result<(String, Ipv4Cidr)> {
+    let (addr, prefix) = value
+        .split_once('/')
+        .with_context(|| format!("{value:?}: expected address/prefix"))?;
+    let addr: Ipv4Addr = addr
+        .parse()
+        .with_context(|| format!("{value:?}: invalid IPv4 address"))?;
+    let prefix: u8 = prefix
+        .parse()
+        .with_context(|| format!("{value:?}: invalid prefix length"))?;
+    if !(8..=32).contains(&prefix) {
+        bail!("{value:?}: prefix length must be 8..=32");
+    }
+    let mask = prefix_mask(prefix);
+    let bits = u32::from(addr);
+    if bits & !mask != 0 {
+        bail!(
+            "{value:?}: host bits set; use {}/{prefix}",
+            Ipv4Addr::from(bits & mask)
+        );
+    }
+    let network = Ipv4Cidr { addr, prefix };
+    Ok((format!("{}/{}", Ipv4Addr::from(bits & mask), prefix), network))
+}
+
+fn validate_listen(listen: SocketAddr, rules: &[CaptureRule]) -> Result<()> {
+    let listen_ip = match listen.ip() {
+        IpAddr::V4(ip) => ip,
+        IpAddr::V6(_) => bail!("capture requires an IPv4 listener, got {listen}"),
+    };
+    if listen.port() == 0 {
+        bail!("capture requires a non-zero listener port, got {listen}");
+    }
+
+    let has_redirect = rules.iter().any(|rule| rule.mode == CaptureMode::Redirect);
+    if has_redirect {
+        if !listen_ip.is_unspecified() {
+            bail!(
+                "capture listener {listen} must bind 0.0.0.0 when a redirect rule exists \
+                 (REDIRECT targets each sandbox's veth gateway)"
+            );
+        }
+        return Ok(());
+    }
+
+    let mut gateways: Vec<Ipv4Addr> = rules.iter().filter_map(|rule| rule.gateway).collect();
+    gateways.sort_unstable();
+    gateways.dedup();
+    if !listen_ip.is_unspecified() && !gateways.contains(&listen_ip) {
+        bail!(
+            "capture listener {listen} must bind 0.0.0.0 or a rule gateway"
+        );
+    }
+    if !listen_ip.is_unspecified() && gateways.len() > 1 {
+        bail!(
+            "capture listener {listen} cannot serve multiple DNAT gateways; bind 0.0.0.0"
+        );
     }
     Ok(())
 }
 
-fn parse_subnet(value: &str) -> Result<(Ipv4Addr, u8)> {
-    let (addr, prefix) = value
-        .split_once('/')
-        .with_context(|| format!("capture.subnet {value:?}: expected address/prefix"))?;
-    let addr: Ipv4Addr = addr
-        .parse()
-        .with_context(|| format!("capture.subnet {value:?}: invalid IPv4 address"))?;
-    let prefix: u8 = prefix
-        .parse()
-        .with_context(|| format!("capture.subnet {value:?}: invalid prefix length"))?;
-    if !(8..=32).contains(&prefix) {
-        bail!("capture.subnet {value:?}: prefix length must be 8..=32");
-    }
-    let mask = if prefix == 32 {
-        u32::MAX
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    let bits = u32::from(addr);
-    if bits & !mask != 0 {
-        bail!(
-            "capture.subnet {value:?}: host bits set; use {}/{prefix}",
-            Ipv4Addr::from(bits & mask)
-        );
-    }
-    Ok((addr, prefix))
+/// Minimal IPv4 CIDR used for validation. Keeping it local avoids a dependency
+/// for the single `contains` operation the capture configuration needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv4Cidr {
+    addr: Ipv4Addr,
+    prefix: u8,
 }
 
-fn in_subnet(network: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
-    let mask = if prefix == 32 {
+impl Ipv4Cidr {
+    fn contains(self, ip: Ipv4Addr) -> bool {
+        let mask = prefix_mask(self.prefix);
+        u32::from(self.addr) & mask == u32::from(ip) & mask
+    }
+}
+
+fn prefix_mask(prefix: u8) -> u32 {
+    if prefix == 32 {
         u32::MAX
     } else {
         u32::MAX << (32 - prefix)
-    };
-    u32::from(network) & mask == u32::from(ip) & mask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listen() -> SocketAddr {
+        "0.0.0.0:4100".parse().unwrap()
+    }
+
+    fn rules(json: &str) -> CaptureFileConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn old_single_object_shape_is_rejected() {
+        let err = serde_json::from_str::<CaptureFileConfig>(
+            r#"{"interface":"cni-conch0","subnet":"10.12.0.0/20","gateway":"10.12.0.1"}"#,
+        )
+        .expect_err("the pre-rules shape must not be accepted");
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn bwrap_and_gvisor_rules_validate() {
+        let config = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"bwrap","interface":"jwbH+","subnet":"100.64.0.0/10","mode":"redirect","ports":[443]},
+                    {"name":"gvisor","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","ports":[443]}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap();
+        assert_eq!(config.rules().len(), 2);
+        assert_eq!(config.rules()[0].interface(), "jwbH+");
+        assert_eq!(config.rules()[1].gateway(), Some("10.88.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn redirect_rejects_gateway() {
+        let err = CaptureConfig::from_file(
+            rules(r#"{"rules":[{"name":"b","interface":"jwbH+","subnet":"100.64.0.0/10","mode":"redirect","gateway":"100.64.0.1"}]}"#),
+            listen(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("gateway is not allowed"));
+    }
+
+    #[test]
+    fn dnat_requires_gateway_inside_subnet() {
+        let err = CaptureConfig::from_file(
+            rules(r#"{"rules":[{"name":"g","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.99.0.1"}]}"#),
+            listen(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("outside subnet"));
+    }
+
+    #[test]
+    fn redirect_requires_unspecified_listen() {
+        let err = CaptureConfig::from_file(
+            rules(r#"{"rules":[{"name":"b","interface":"jwbH+","subnet":"100.64.0.0/10","mode":"redirect"}]}"#),
+            "10.88.0.1:4100".parse().unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must bind 0.0.0.0"));
+    }
+
+    #[test]
+    fn empty_rules_are_rejected() {
+        let err = CaptureConfig::from_file(rules(r#"{"rules":[]}"#), listen()).unwrap_err();
+        assert!(err.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected() {
+        let err = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"same","interface":"a","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1"},
+                    {"name":"same","interface":"b","subnet":"10.89.0.0/22","mode":"dnat","gateway":"10.89.0.1"}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicated"));
+    }
+
+    #[test]
+    fn duplicate_interface_subnet_ports_are_rejected() {
+        let err = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"one","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","ports":[443]},
+                    {"name":"two","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"redirect","ports":[443]}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicates another rule"));
+    }
 }

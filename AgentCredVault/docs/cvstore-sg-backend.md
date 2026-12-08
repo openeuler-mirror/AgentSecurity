@@ -10,12 +10,14 @@
 
 - cvstore 的 CSIP、UID 校验、`data` 命名空间和 4 个原语不变；
 - 子进程只 `Vault.open` 一次，负责字段加密、SQLite 持久化；
-- 启动 fail-closed，运行期子进程崩溃可自动恢复；
-- 存量 `data/*` 支持一次性迁移。
+- 启动 fail-closed，运行期子进程崩溃可自动恢复。
 
 非目标：
 
-- 不支持多节点 / etcd；
+- `sg` 后端只支持 etcd 模式；不再支持 `local` / `multi_process`；
+- 旧 local `vault/` 数据不迁移、不复用；切换时使用新的数据目录；
+- `etcd` 模式需要额外安装 Python `etcd3` 客户端，并准备 etcd、TLS 和节点身份材料；
+- 不提供运行时切换模式；模式变更必须在停机后按迁移流程处理；
 - 不提供 TEE / 国密合规（SDF 后端仍用于该场景）；
 - 不支持运行时切换后端；
 - v1 不启用 DEK 轮换（`rotation_period=0`）；
@@ -44,7 +46,8 @@ cvproxyd --CSIP--> cvstore
 | cvstore | root（V1） | 保持原有 CSIP 服务 |
 | sgvaultd | 专用 uid/gid（可选，基于 `setgroups/setgid/setuid`） | 由 cvstore 拉起，继承 fd 3 |
 
-后端在编译期选择：`--no-default-features --features backend-sg`，一个 binary 只含一个后端。
+所有后端编入同一个 `cvstore` 二进制；运行时由 `--config` 的 `backend`
+字段选择。`backend: "sg"` 时使用本文描述的 security_gateway 实现。
 
 ## 3. SGIP v1
 
@@ -93,11 +96,14 @@ cvproxyd --CSIP--> cvstore
 
 | cvstore `StoragePath` | Vault |
 |---|---|
-| `[ns]` | `list(f"{ns}/")` |
-| `[ns, name]` | record id `f"{ns}/{name}"` |
+| `[ns]` | `list(f"{len(ns)}:{ns}")` |
+| `[ns, name]` | record id `f"{len(ns)}:{ns}{name}"` |
 | `read` | `get(id).get_bytes("blob")` |
 | `write` | `put(Record(id, blob=v))` |
 | `delete` | `delete(id)` |
+
+记录 id 不能包含 `/`，因为 etcd 后端把 record id 当作一个 etcd key segment。
+长度前缀保证了 `ns` / `name` 含 `:` 时映射仍然无歧义。
 
 业务 JSON 仍作为不透明 content 存放在 `blob` 中，Vault 不解析。
 
@@ -146,41 +152,103 @@ cvproxyd --CSIP--> cvstore
 ```bash
 python3 -m venv /opt/cvstore/venv
 /opt/cvstore/venv/bin/pip install 'security-gateway==<pinned>'
+/opt/cvstore/venv/bin/pip install etcd3
 install -m 0644 crates/cvstore/scripts/sgvaultd.py /opt/cvstore/lib/sgvaultd.py
-cargo build --release --no-default-features --features backend-sg
+cargo build --release
 ```
 
 运行参数：
 
 ```text
---sg-python /opt/cvstore/venv/bin/python
---sg-script /opt/cvstore/lib/sgvaultd.py
---sg-data-dir /var/lib/cvstore/vault
---sg-uid <uid> --sg-gid <gid>
---sg-ready-timeout-ms 30000
---sg-request-timeout-ms 60000
+--config /etc/credsvault/cvstore.json
+--socket /run/cvstore/store.sock
+--allow-uid <uid>
 ```
+
+`cvstore.json` 选择后端并把 `backend_config` 交给对应后端：
+
+```json
+{
+  "backend": "sg",
+  "backend_config": {
+    "python": "/opt/cvstore/venv/bin/python",
+    "script": "/opt/cvstore/lib/sgvaultd.py",
+    "data_dir": "/var/lib/cvstore/vault",
+    "vault_config": {
+      "etcd": {
+        "endpoints": ["https://10.0.0.10:2379"],
+        "namespace": "credsvault",
+        "node_id": "node-a",
+        "identity_cert_file": "/etc/credsvault/etcd/node.crt",
+        "identity_key_file": "/etc/credsvault/etcd/node.key",
+        "identity_ca_file": "/etc/credsvault/etcd/node-ca.pem",
+        "fetch_timeout": 30,
+        "tls": {
+          "ca_file": "/etc/credsvault/etcd/ca.pem",
+          "cert_file": "/etc/credsvault/etcd/client.crt",
+          "key_file": "/etc/credsvault/etcd/client.key"
+        }
+      }
+    }
+  }
+}
+```
+
+`vault_config` 内联传给 `sgvaultd.py`，不需要额外配置文件。
+
+仓库中归档了一份完整示例：
+
+```text
+scripts/cvstore.etcd.example.json
+```
+
+当前示例对应本机明文 etcd：`http://127.0.0.1:32379`，不配置 `tls`。
+生产若启用 etcd mTLS，增加：
+
+```json
+"tls": {
+  "ca_file": "/etc/credsvault/etcd/ca.pem",
+  "cert_file": "/etc/credsvault/etcd/client.crt",
+  "key_file": "/etc/credsvault/etcd/client.key"
+}
+```
+
+并把 endpoint 改为 `https://...`。
+
+`sgvaultd.py` 接收 `--data-dir` 和 `--config-stdin`：通信 fd 固定为 3，
+`PRAGMA synchronous=FULL` 与日志级别也固定，不提供 CLI 旋钮。
+
+`etcd` 模式需要：
+
+```text
+etcd server
+etcd3 Python 客户端
+identity_cert_file / identity_key_file
+identity_ca_file 或 trusted_cert_sha256
+```
+
+没有 `etcd3` 时 `Vault.open` 会 fail-closed，cvstore 不会启动。
+
+`.vault_mode` 记录 etcd 模式和配置指纹；修改 etcd 配置必须先停止
+cvstore/sgvaultd，不能在线改配置。
 
 ## 10. 迁移
 
-```text
-停 cvproxyd / cvstore
-  → 备份旧 data/（静态）
-  → 以专用 uid 运行 migrate_old_data.py --apply
-  → 校验数量与读回
-  → 启动新后端
-  → 观察期后归档/删除旧 data/
-```
+`sg` 后端不再支持 local 模式，也不迁移旧 local `vault/` 数据。
+etcd 部署应使用新的 `--sg-data-dir` 和新的 etcd namespace。
+旧 local 数据目录不能直接复用，`.vault_mode` 会拒绝模式变化。
 
-迁移脚本默认 dry-run；跳过 `_` 开头的文件；逐条读回校验；不删除旧文件。
-全新部署跳过此步骤。
+从 `file` 后端切到 `sg` 时，两者使用不同的数据目录（`data/` vs `vault/`），
+不提供迁移工具，也不自动迁移。需在切换后通过 seed 文件或
+`cvclient credential add` 重新创建凭据；旧的明文 `data/` 目录不再被读取，
+应归档或安全删除。
 
 ## 11. 测试
 
 - Rust 单元测试：帧编解码、路径映射、payload 编解码；
 - Rust 集成测试（`CVSTORE_SG_PYTHON` / `CVSTORE_SG_SCRIPT` 时启用）：
-  spawn → put/get/list/delete → shutdown；
-- Python 端到端：`scripts/test_sgvaultd.py`（socketpair + 4 原语 + STATUS）；
+  spawn → put/get/list/delete → shutdown；使用真实 etcd；
+- Python 测试：`scripts/test_sgvaultd.py`（etcd 配置解析与必填字段校验）；
 - 手工验证：cvstore CSIP → SgBackend → sgvaultd → Vault 全链路；
   kill 子进程后自动重启并恢复读写；SIGTERM 无残留进程；
 - 安全验证：落盘文件中不出现明文 content。
@@ -191,4 +259,4 @@ cargo build --release --no-default-features --features backend-sg
 - 启动加载 N 条凭据 = N 次 `get`（v1 可接受，后续可加批量 op）；
 - 无轮换、无多节点、无 TEE；
 - `security_gateway` 版本需固定并随 venv 部署；
-- 旧 `data/` 的明文归档必须在迁移后安全处理。
+- 从 `file` 后端切换时不迁移旧 `data/`；切换后该目录不再被读取，需归档或安全删除。

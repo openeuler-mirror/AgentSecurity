@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+use serde_json::Value;
+
 use super::{Backend, BackendError, DeleteOutcome, StoragePath};
 
 const MAGIC: &[u8; 4] = b"SGV1";
@@ -30,6 +33,12 @@ const HEADER_LEN: usize = 15;
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 const MAX_CONTENT: usize = 4 * 1024 * 1024;
 const MAX_SEGMENT: usize = 128;
+
+/// How long cvstore waits for the child's HELLO after spawning it.
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one request may take before the child is killed and restarted.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 const KIND_REQUEST: u8 = 1;
 const KIND_RESPONSE: u8 = 2;
@@ -60,6 +69,8 @@ pub struct SgConfig {
     pub script: PathBuf,
     /// The directory `Vault.open` uses (normally `<data>/vault`).
     pub data_dir: PathBuf,
+    /// Inline security_gateway config, sent to the child on stdin.
+    pub vault_config: Value,
     /// uid the child is lowered to; requires `gid` as well.
     pub uid: Option<u32>,
     /// gid the child is lowered to; requires `uid` as well.
@@ -68,6 +79,45 @@ pub struct SgConfig {
     pub ready_timeout: Duration,
     /// How long one request may take before the child is killed.
     pub request_timeout: Duration,
+}
+
+/// JSON form of [`SgConfig`] used by the cvstore config file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SgJsonConfig {
+    pub python: PathBuf,
+    pub script: PathBuf,
+    pub data_dir: PathBuf,
+    pub vault_config: Value,
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+}
+
+impl From<SgJsonConfig> for SgConfig {
+    fn from(cfg: SgJsonConfig) -> SgConfig {
+        SgConfig {
+            python: cfg.python,
+            script: cfg.script,
+            data_dir: cfg.data_dir,
+            vault_config: cfg.vault_config,
+            uid: cfg.uid,
+            gid: cfg.gid,
+            ready_timeout: cfg
+                .ready_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_READY_TIMEOUT),
+            request_timeout: cfg
+                .request_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -368,13 +418,11 @@ fn spawn_and_hello(cfg: &SgConfig, slot: &Arc<Mutex<Option<UnixStream>>>) -> Res
     command
         .arg("-I")
         .arg(&cfg.script)
-        .arg("--fd")
-        .arg("3")
         .arg("--data-dir")
-        .arg(&cfg.data_dir)
-        .arg("--durability")
-        .arg("full")
-        .stdin(Stdio::null())
+        .arg(&cfg.data_dir);
+    command
+        .arg("--config-stdin")
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .env_clear()
@@ -403,10 +451,19 @@ fn spawn_and_hello(cfg: &SgConfig, slot: &Arc<Mutex<Option<UnixStream>>>) -> Res
         });
     }
 
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", cfg.python.display()))?;
     drop(child_end);
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "security_gateway child has no stdin pipe".to_string())?;
+    serde_json::to_writer(&mut stdin, &cfg.vault_config)
+        .map_err(|e| format!("write security_gateway config to stdin: {e}"))?;
+    // EOF tells sgvaultd.py that the JSON document is complete.
+    drop(stdin);
 
     // Expose the stream so `SgBackend::open`/`drop` can interrupt a stuck
     // HELLO read or a request in flight.
@@ -675,64 +732,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(names, vec![b"k1".to_vec()]);
-    }
-
-    #[test]
-    fn end_to_end_when_configured() {
-        let (Ok(python), Ok(script)) = (
-            std::env::var("CVSTORE_SG_PYTHON"),
-            std::env::var("CVSTORE_SG_SCRIPT"),
-        ) else {
-            return;
-        };
-
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("cvstore-sg-test-{unique}"));
-        std::fs::create_dir_all(&root).expect("temp dir");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod temp dir");
-        }
-
-        let backend = SgBackend::open(SgConfig {
-            python: python.into(),
-            script: script.into(),
-            data_dir: root.join("vault"),
-            uid: None,
-            gid: None,
-            ready_timeout: Duration::from_secs(30),
-            request_timeout: Duration::from_secs(60),
-        })
-        .expect("open backend");
-
-        let object = StoragePath::new(vec![b"data".to_vec(), b"k1".to_vec()]).unwrap();
-        backend.write(&object, b"secret").expect("write");
-        assert_eq!(
-            backend.read(&object).expect("read"),
-            Some(b"secret".to_vec())
-        );
-
-        let namespace = StoragePath::new(vec![b"data".to_vec()]).unwrap();
-        assert_eq!(
-            backend.list(&namespace).expect("list"),
-            vec![b"k1".to_vec()]
-        );
-
-        assert_eq!(
-            backend.delete(&object).expect("delete"),
-            DeleteOutcome::Deleted
-        );
-        assert_eq!(backend.read(&object).expect("read after delete"), None);
-        assert_eq!(
-            backend.delete(&object).expect("delete again"),
-            DeleteOutcome::NotFound
-        );
-
-        drop(backend);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

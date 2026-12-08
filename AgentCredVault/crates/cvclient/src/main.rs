@@ -105,7 +105,7 @@ struct CredentialUpdateArgs {
 
 #[derive(Args)]
 struct DumpArgs {
-    /// Include real secret values and the CA private key (operator only).
+    /// Include real secret values (the CA private key stays redacted; operator only).
     #[arg(long)]
     secrets: bool,
     /// Drop sensitive fields entirely (CA material, credential definitions).

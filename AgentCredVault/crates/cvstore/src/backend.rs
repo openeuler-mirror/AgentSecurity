@@ -7,8 +7,11 @@
 //! `StoragePath` is a logical path: 1–2 single-component segments, non-empty,
 //! not `.`/`..`, no NUL, no `/`. Backends decide how to map it to their medium.
 
-#[cfg(any(feature = "backend-file", feature = "backend-sdf"))]
 use std::path::PathBuf;
+
+use anyhow::anyhow;
+use serde::Deserialize;
+use serde_json::Value;
 
 pub const MAX_VALUE: usize = 8 * 1024 * 1024;
 
@@ -68,68 +71,102 @@ pub trait Backend: Send + Sync {
     fn list(&self, dir: &StoragePath) -> Result<Vec<Vec<u8>>, BackendError>;
 }
 
-mod fs;
-
-#[cfg(all(
-    feature = "backend-file",
-    not(any(feature = "backend-sdf", feature = "backend-sg"))
-))]
 mod file;
-#[cfg(all(
-    feature = "backend-sdf",
-    not(any(feature = "backend-file", feature = "backend-sg"))
-))]
+mod fs;
 mod sdf;
-#[cfg(all(
-    feature = "backend-sdf",
-    not(any(feature = "backend-file", feature = "backend-sg"))
-))]
-mod sdf_encrypted;
-#[cfg(all(
-    feature = "backend-sg",
-    not(any(feature = "backend-file", feature = "backend-sdf"))
-))]
 pub mod sg;
 
-/// Opens the storage backend selected at compile time.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootConfig {
+    root: PathBuf,
+}
+
+/// Opens one backend selected by a runtime configuration.
 ///
-/// The concrete implementation is deliberately hidden: callers only receive
-/// the `Backend` contract and must not depend on whether it is local files,
-/// memory, object storage, or something else.
-#[cfg(all(
-    feature = "backend-file",
-    not(any(feature = "backend-sdf", feature = "backend-sg"))
-))]
-pub fn get_backend(root: impl Into<PathBuf>) -> std::io::Result<Box<dyn Backend>> {
-    Ok(Box::new(file::FileBackend::open(root)?))
+/// Every backend is compiled into this binary. The `backend` string selects
+/// the implementation and `backend_config` is handed to that implementation
+/// unchanged; each backend owns its own schema.
+pub fn get_backend(name: &str, config: Value) -> anyhow::Result<Box<dyn Backend>> {
+    match name {
+        "file" => {
+            let cfg: RootConfig =
+                serde_json::from_value(config).map_err(|e| anyhow!("backend file config: {e}"))?;
+            Ok(Box::new(
+                file::FileBackend::open(cfg.root).map_err(|e| anyhow!("open file backend: {e}"))?,
+            ))
+        }
+        "sdf" => {
+            let cfg: RootConfig =
+                serde_json::from_value(config).map_err(|e| anyhow!("backend sdf config: {e}"))?;
+            Ok(Box::new(
+                sdf::SdfEncryptedBackend::open(cfg.root)
+                    .map_err(|e| anyhow!("open sdf backend: {e}"))?,
+            ))
+        }
+        "sg" => {
+            let cfg: sg::SgJsonConfig =
+                serde_json::from_value(config).map_err(|e| anyhow!("backend sg config: {e}"))?;
+            if cfg.vault_config.get("etcd").is_none() {
+                return Err(anyhow!("backend sg config requires vault_config.etcd"));
+            }
+            Ok(Box::new(sg::SgBackend::open(cfg.into()).map_err(|e| {
+                anyhow!("open security_gateway backend: {e:?}")
+            })?))
+        }
+        other => Err(anyhow!(
+            "unknown backend {other:?}; expected file, sdf or sg"
+        )),
+    }
 }
 
-#[cfg(all(
-    feature = "backend-sdf",
-    not(any(feature = "backend-file", feature = "backend-sg"))
-))]
-pub fn get_backend(root: impl Into<PathBuf>) -> std::io::Result<Box<dyn Backend>> {
-    Ok(Box::new(sdf_encrypted::SdfEncryptedBackend::open(root)?))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root() -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cvstore-backend-config-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).expect("create temp root");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod temp root");
+        }
+        root
+    }
+
+    #[test]
+    fn file_backend_is_selected_from_json() {
+        let root = temp_root();
+        let backend =
+            get_backend("file", serde_json::json!({ "root": root })).expect("open file backend");
+        let path = StoragePath::new(vec![b"data".to_vec(), b"k1".to_vec()]).unwrap();
+        backend.write(&path, b"value").expect("write");
+        assert_eq!(backend.read(&path).expect("read"), Some(b"value".to_vec()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unknown_backend_is_rejected() {
+        let err = get_backend("nope", serde_json::json!({}))
+            .err()
+            .expect("unknown backend must fail");
+        assert!(err.to_string().contains("unknown backend"));
+    }
+
+    #[test]
+    fn sg_backend_requires_its_object() {
+        let err = get_backend("sg", serde_json::json!({}))
+            .err()
+            .expect("incomplete sg config must fail");
+        assert!(err.to_string().contains("backend sg config"));
+    }
 }
-
-#[cfg(all(
-    feature = "backend-sg",
-    not(any(feature = "backend-file", feature = "backend-sdf"))
-))]
-pub fn get_sg_backend(cfg: sg::SgConfig) -> Result<Box<dyn Backend>, BackendError> {
-    Ok(Box::new(sg::SgBackend::open(cfg)?))
-}
-
-#[cfg(any(
-    all(feature = "backend-file", feature = "backend-sdf"),
-    all(feature = "backend-file", feature = "backend-sg"),
-    all(feature = "backend-sdf", feature = "backend-sg"),
-))]
-compile_error!("select only one storage backend feature");
-
-#[cfg(not(any(
-    feature = "backend-file",
-    feature = "backend-sdf",
-    feature = "backend-sg"
-)))]
-compile_error!("select a storage backend feature, e.g. --features backend-file");
