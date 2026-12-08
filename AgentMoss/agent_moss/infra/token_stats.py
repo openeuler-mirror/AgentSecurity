@@ -331,11 +331,15 @@ def get_recent_records(limit: int = 20, offset: int = 0) -> list[dict]:
     """获取最近的 N 条记录（支持 offset 分页）
 
     记录按时间升序存储，取"最近"需从末尾往前 offset 条再取 limit 条。
+    ``offset`` 到达或越过末尾时返回空页；负数偏移和非法页大小同样返回空，
+    不能让 Python 的负索引切片把「越界」翻回成「开头若干条」。
     """
+    if limit <= 0 or offset < 0:
+        return []
     stats_path = get_stats_path()
     records = _load_all_records(stats_path)
-    start = max(0, len(records) - offset - limit)
-    end = len(records) - offset
+    end = max(0, len(records) - offset)
+    start = max(0, end - limit)
     return records[start:end]
 
 
