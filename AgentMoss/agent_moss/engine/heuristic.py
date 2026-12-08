@@ -13,6 +13,7 @@ import json
 import os
 import posixpath
 import re
+import contextvars
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -265,12 +266,18 @@ def _env_file_input_sample(action_detail: str) -> bool:
     return found
 
 
-def _classify_shell_path_roles(command: str) -> tuple[list[str], list[str], list[str]]:
-    """把 shell 命令里的路径分成「读源 / 写目标 / 未知」三组。
+def _classify_shell_path_roles(
+    command: str,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """把 shell 命令里的路径分成「读源 / 写目标 / 未知 / 仅元数据」四组。
 
     敏感路径规则需要区分 `cp /bin/ls /tmp`（源是读，应放行）与
     `cp file /bin/tool`（目标是写，应拦截）。只看整条命令是不是写操作
     无法区分二者，会同时造成误报和漏报。
+
+    「仅元数据」组（ls/stat/du/df/readlink/find 列表…）：命令只查看目录项或
+    文件属性，不读取文件内容。deny_read 路径（如 /dev/random）不应因为
+    `stat /dev/random` 这类纯属性探测被拦（2026-12 误报）。
 
     只做常见命令的确定性解析；无法识别的命令/写法进 unknown，调用方
     对 unknown 采取保守策略（读写两侧都算），不静默放行。
@@ -278,10 +285,31 @@ def _classify_shell_path_roles(command: str) -> tuple[list[str], list[str], list
     read: list[str] = []
     write: list[str] = []
     unknown: list[str] = []
+    meta: list[str] = []
     text = command or ""
     for seg in _split_shell_segments(text):
         s = seg.strip()
         if not s:
+            continue
+        # 只读文本命令 + 进程替换（`comm <(find /etc/systemd/system)`）：
+        # 内部命令只读，路径是数据；跳过整段，避免 unknown 角色把 /etc/systemd
+        # 当写目标（2026-12 实测误报）。外层不是只读文本命令时仍走原逻辑。
+        if "<(" in s and (
+            re.match(
+                r"^\s*(?:sort|xargs|uniq|head|tail|wc|grep|cat|comm|diff|find|ls|stat)\b",
+                s,
+            )
+            or s.lstrip().startswith("<(")
+        ):
+            continue
+        # 变量赋值 + 只读命令替换（`ln=$(readlink -f /usr/local/bin/node)`）：
+        # 值里的路径是读目标，不是写目标；跳过整段，避免把变量名/选项当命令。
+        if re.match(
+            r"^\s*(?:(?:do|then|else|elif)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*\$\(\s*"
+            r"(?:readlink|realpath|ls|stat|cat|head|tail|grep|find|du|df|which|type|"
+            r"getent|getfacl|namei|findmnt|id|date|pwd|hostname)\b",
+            s,
+        ):
             continue
         # 重定向：`> /bin/x`、`2>/dev/null`、`< /bin/x`。`<<EOF` 是 heredoc，不算。
         for m in re.finditer(r"(?<![\w])(?:[0-9]?>>?|<(?!<))\s*([^\s;&|]+)", s):
@@ -298,12 +326,28 @@ def _classify_shell_path_roles(command: str) -> tuple[list[str], list[str], list
             unknown.extend(re.findall(r"[^\s;&|]+", s2))
             continue
         i = 0
+        # 段首变量赋值（`ln=$(readlink …)`、`A=1 cmd`）不是命令名；值里的路径
+        # 也不该按未知命令进读写两侧（会误判敏感目录为写目标）。
+        while i < len(parts) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[i]):
+            i += 1
+        # shell 子 shell/否定前缀：`{ find …`、`! grep …` 后面的命令才是命令词。
+        while i < len(parts) and parts[i] in ("{", "}", "!"):
+            i += 1
         while i < len(parts) and parts[i].lower() in (
             "sudo", "doas", "command", "builtin", "exec", "nohup", "time", "env", "timeout",
+            "do", "then", "else", "elif",
         ):
             i += 1
-            while i < len(parts) and (parts[i].startswith("-") or "=" in parts[i] or parts[i].isdigit()):
-                i += 1
+            while i < len(parts):
+                a = parts[i]
+                # `env -u VAR` / `--unset VAR` 带一个参数，不能只跳选项本身。
+                if a in ("-u", "--unset"):
+                    i += 2
+                    continue
+                if a.startswith("-") or "=" in a or a.isdigit():
+                    i += 1
+                    continue
+                break
         if i >= len(parts):
             continue
         head = os.path.basename(parts[i]).lower()
@@ -362,20 +406,55 @@ def _classify_shell_path_roles(command: str) -> tuple[list[str], list[str], list
             if nonopts:
                 write.extend(nonopts[1:])
         elif head in (
+            "stat", "ls", "du", "df", "readlink", "realpath", "tree", "whereis",
+            "basename", "dirname", "getent", "hostnamectl", "arch", "nproc",
+            "ldd", "which", "type", "getfacl", "namei", "findmnt",
+        ):
+            # 只查看目录项/属性，不读文件内容：deny_read 路径（/dev/random）
+            # 的 `stat`/`ls` 探测不是「读取设备」，不应拦截（2026-12 误报）。
+            meta.extend(nonopts)
+        elif head == "find":
+            # find 的搜索根是探测目标；-exec/-delete/-fprint 会把遍历结果交给
+            # 后续动作（可能是 cat/rm），此时降级为 unknown 保持保守。
+            roots: list[str] = []
+            for a in args:
+                if a.startswith("-") or a in ("(", ")", "!"):
+                    break
+                roots.append(a)
+            unsafe = any(
+                a in ("-delete", "-exec", "-execdir", "-ok", "-okdir",
+                      "-fprint", "-fprint0", "-fprintf", "-fls")
+                or a.startswith("-fprint") or a.startswith("-fprintf")
+                or a.startswith("-fls")
+                for a in args
+            )
+            (unknown if unsafe else meta).extend(roots)
+        elif head in (
             "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
-            "stat", "file", "ls", "wc", "md5sum", "sha1sum", "sha256sum",
+            "file", "wc", "md5sum", "sha1sum", "sha256sum",
             "strings", "xxd", "od", "hexdump", "base64", "sort", "uniq", "cut",
-            "tr", "diff", "cmp", "readlink", "realpath",
+            "tr", "diff", "cmp",
         ):
             files = nonopts[1:] if head in ("grep", "egrep", "fgrep", "rg") else nonopts
             read.extend(files)
+        elif head in ("dpkg", "dpkg-query", "rpm"):
+            # 查询模式（-S/-L/-l/-s/-q/--status）是读；安装/卸载（-i/-r/-e）是写。
+            query = any(
+                a in ("-S", "-L", "-l", "-s", "-q", "-V", "-c")
+                or a.startswith("--status") or a.startswith("--list")
+                for a in args
+            )
+            (read if query else write).extend(nonopts)
+        elif head in ("for", "while", "if", "elif", "case", "select", "until"):
+            # 控制结构：`for p in <列表>` 的列表是数据，循环体各自成段判定。
+            continue
         elif head in ("echo", "printf", ":", "true", "false", "cd"):
             # echo/printf 参数是数据；cd 是目录切换，不是内容读写。
             continue
         else:
             # 未知命令：参数可能读写，保守地读写两侧都算。
             unknown.extend(nonopts)
-    return read, write, unknown
+    return read, write, unknown, meta
 
 
 def _normalize_role_token(token: str) -> str:
@@ -583,8 +662,11 @@ class SensitivePathChecker:
 
         # 读写角色：解决 cp/ln/mv/install 只按整条命令判写导致的源/目标混淆。
         # 解析失败/未知命令进 unknown，读写两侧都算，保持保守。
-        roles_read, roles_write, roles_unknown = _classify_shell_path_roles(scan_source)
-        role_known = bool(roles_read or roles_write or roles_unknown)
+        # metadata 组（ls/stat/find 列表）：只探测属性，不算读取内容。
+        roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
+            scan_source
+        )
+        role_known = bool(roles_read or roles_write or roles_unknown or roles_meta)
 
         for sp in self._get_sensitive_paths():
             raw_path = sp.path
@@ -688,6 +770,9 @@ class SensitivePathChecker:
                     _role_token_under_path(t, path)
                     for t in roles_write + roles_unknown
                 )
+                metadata_hit = use_roles and any(
+                    _role_token_under_path(t, path) for t in roles_meta
+                )
                 # ssh-keygen 生成模式：-f 是写目标（生成新私钥），放行（不读已有私钥）。
                 # 读模式（-y 推导公钥 / -l 指纹 / -p 改密）不受此豁免，仍走 deny_both 拦。
                 if is_keygen_generate:
@@ -762,6 +847,10 @@ class SensitivePathChecker:
                 if use_roles and not write_hit:
                     if read_hit:
                         continue  # 只作为读源出现（cp/ln/install 源，cat 等）
+                    if metadata_hit:
+                        # 只作为 ls/stat/find 的探测目标：即使命令别处含
+                        # write 关键词（如 `which lowriter`），也不是写目标。
+                        continue
                     if not is_write_op:
                         continue  # 未分类但整条命令不是写操作
                 elif not use_roles and not is_write_op:
@@ -1337,6 +1426,49 @@ def _all_urls_loopback(action_detail: str) -> bool:
     return True
 
 
+#: docker socket 元数据命令：只检查 socket 是否存在/属性，不建立连接。
+_DOCKER_SOCKET_METADATA_HEADS = frozenset({
+    "ls", "stat", "du", "df", "readlink", "realpath", "test", "[", "[[",
+})
+#: 真正使用 docker socket 的命令（连接/读写/删除）。命令位置匹配，避免把
+#: socket 路径本身里的 "docker" 当成命令。
+_DOCKER_SOCKET_USE_RE = re.compile(
+    r"(?:^|[;&|]\s*|\|\s*)\s*(?:docker|podman|nerdctl|buildah|ctr|crictl|"
+    r"curl|socat|\bnc\b|ncat|netcat|python[0-9.]*|node|chmod|chown|rm|cp|mv|"
+    r"tee|dd|install|ln|sh|bash|zsh)\b"
+)
+
+
+def _docker_socket_metadata_only(action_detail: str) -> bool:
+    """对 /var/run/docker.sock 的引用是否只是元数据探测（ls/stat 等）。
+
+    2026-12 客户安全巡检误报：agent 用 `ls -la /var/run/docker.sock` 判断
+    Docker 是否可用，被「访问 Docker socket」规则按容器逃逸拦截。真正的
+    风险是连接 socket（docker -H / curl --unix-socket / nc），不是列目录项。
+    """
+    if not action_detail or "docker.sock" not in action_detail:
+        return False
+    if "--unix-socket" in action_detail or "unix://" in action_detail:
+        return False
+    # 去掉 socket 路径文本后再找「真实使用命令」，避免路径里的 docker 误判。
+    probe = action_detail.replace("/var/run/docker.sock", " ").replace(
+        "/run/docker.sock", " "
+    ).replace("/run/podman/podman.sock", " ")
+    # 引号内的 `docker|podman` 是 grep 搜索模式，不是命令位置。
+    probe = ALL_QUOTES_RE.sub(" ", probe)
+    if _DOCKER_SOCKET_USE_RE.search(probe):
+        return False
+    for seg in _split_shell_segments(action_detail):
+        if "docker.sock" not in seg and "podman.sock" not in seg:
+            continue
+        if "$(" in seg or "`" in seg:
+            return False
+        head = _discovery_segment_head(seg)
+        if head not in _DOCKER_SOCKET_METADATA_HEADS:
+            return False
+    return True
+
+
 def _strip_echo_params_for_user_rules(action_detail: str) -> str:
     """M19：echo/printf 段的参数（含无引号的叙述文本）是输出文本非命令。
 
@@ -1730,7 +1862,11 @@ def _strip_literal_text_segments(action_detail: str) -> str:
     result_parts: list[str] = []
     for seg in _split_command_segments(action_detail):
         words = seg.strip().split()
-        fw = words[0].lower() if words else ""
+        # shell 控制关键字（`do echo ...`、`then cat ...`）：首词按后面的命令算。
+        _wi = 0
+        while _wi < len(words) and words[_wi].lower() in ("do", "then", "else", "elif", "{"):
+            _wi += 1
+        fw = words[_wi].lower() if _wi < len(words) else ""
         if fw in ("echo", "printf"):
             # NEW-FP-Q（M21）：先剥 $() 内 python -c 纯输出（echo $(python3 -c 'print(1)')），
             # 否则下面的引号剥离只剥掉代码引号、$(python3 -c ) 骨架残留仍被 A51 命中；
@@ -1813,16 +1949,20 @@ def _strip_outer_quotes(token: str) -> str:
 def _sed_program_is_pattern_only(program: str) -> bool:
     """Allow address/regex, simple print/delete and non-exec s/y programs."""
     text = _strip_outer_quotes(program.strip())
-    if not text or _TEXT_PROCESSOR_DANGER_HINT.search(text):
+    # 引号/正则里的危险词是数据（`s/sudo/root/`、`/rm -/p`），先剥离再判。
+    no_quotes = re.sub(r'"[^"]*"|\'[^\']*\'', '""', text)
+    no_regex = re.sub(r"/(?:\\.|[^/\\])*/", "//", no_quotes)
+    danger_text = re.sub(r"(?<=[\s;|&(])-[A-Za-z]+", "", no_regex)
+    if not text or _TEXT_PROCESSOR_DANGER_HINT.search(danger_text):
         return False
 
     # s<delim>regex<delim>replacement<delim>flags: flags e/w execute or write.
-    for match in re.finditer(r"(?<![A-Za-z0-9_])s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([A-Za-z]*)", text):
+    for match in re.finditer(r"(?<![A-Za-z_])s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([A-Za-z]*)", text):
         flags = match.group(2)
         if "e" in flags or "w" in flags:
             return False
     text = re.sub(
-        r"(?<![A-Za-z0-9_])s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[A-Za-z]*",
+        r"(?<![A-Za-z_])s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[A-Za-z]*",
         "", text,
     )
     # y<delim>src<delim>dst<delim> is pure transliteration.
@@ -1841,15 +1981,27 @@ def _sed_program_is_pattern_only(program: str) -> bool:
 def _awk_program_is_pattern_only(program: str) -> bool:
     """Mask only awk programs with no file/shell side effects."""
     text = _strip_outer_quotes(program.strip())
-    if not text or _TEXT_PROCESSOR_DANGER_HINT.search(text):
+    if not text:
         return False
-    lowered = text.lower()
+    # 引号内的 `|`/`>` 是 printf 格式串等数据，不是管道/重定向：
+    # `printf "%s|%.2f|%.2f\n", k, a[k]/12, ...` 不应因格式串里的 | 被判危险。
+    no_quotes = re.sub(r'"[^"]*"|\'[^\']*\'', '""', text)
+    # `/regex/` 里的 `|`/`sudo`/`system` 是正则搜索模式，不是 shell 管道/DangerCall；
+    # 先剥离正则再判危险词与管道（2026-12：grep auth.log 的 awk 程序含 sudo）。
+    no_regex = re.sub(r"/(?:\\.|[^/\\])*/", "//", no_quotes)
+    # 程序里的短选项（`du -sh`、`sort -h`）不是命令：`-sh` 不该命中 `sh`。
+    danger_text = re.sub(r"(?<=[\s;|&(])-[A-Za-z]+", "", no_regex)
+    if _TEXT_PROCESSOR_DANGER_HINT.search(danger_text):
+        return False
+    lowered = no_regex.lower()
     if re.search(r"\b(?:system|getline|close|fflush|nextfile)\b", lowered):
         return False
     if re.search(r"@load|\benviron\b|\bargv\b", lowered):
         return False
-    # Single pipe (print | "cmd") or output redirection (print > file).
-    if re.search(r"(?<!\|)\|(?!\|)", text) or re.search(r">", text):
+    if re.search(r"(?<!\|)\|(?!\|)", no_regex):
+        return False
+    # `>` 只有 `print/printf ... > 目标` 才是重定向；`NR>1`、`$3>100` 是比较运算。
+    if re.search(r"\bprint(?:f)?\b[^;{]*>", no_quotes):
         return False
     return True
 
@@ -1874,8 +2026,16 @@ def _mask_text_processor_segment(segment: str) -> str:
     # Skip leading VAR=value assignments and simple wrappers (sudo/env/...).
     while index < len(tokens):
         raw = tokens[index][2]
+        # 赋值 + 命令替换（`h=$(sed 's/…/' …)`、`a=$(awk '…' …)`）：命令词在
+        # $( 之后，按内部命令判定，否则程序参数不会被遮蔽、其中的 `/` 会被当路径。
+        m_sub = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=\$\((.+)$", raw)
+        if m_sub:
+            tokens[index] = (tokens[index][0], tokens[index][1], m_sub.group(1))
+            break
         head = raw.rsplit("/", 1)[-1].lower()
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw) or head in ("sudo", "doas", "env"):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw) or head in (
+            "sudo", "doas", "env", "do", "then", "else", "elif",
+        ):
             index += 1
             continue
         if head in ("timeout",) and index + 1 < len(tokens):
@@ -1950,6 +2110,32 @@ def _mask_text_processor_segment(segment: str) -> str:
         start, end, _ = tokens[idx]
         segment = _mask_token(segment, start, end)
     return segment
+
+
+#: awk 程序参数（`awk '...'` / `awk "..."`）：不依赖 shell 分段的兜底剥离。
+#: 未闭合引号的畸形命令会让 `_split_shell_commands` 把整条命令并成一段，
+#: awk 程序失去剥离机会（2026-12 客户误报）。这里用正则直接找程序参数。
+_AWK_INLINE_PROGRAM_RE = re.compile(
+    r"\b(?:awk|gawk|mawk|nawk)\s+(['\"])((?:\\.|(?!\1).)*)\1",
+    re.DOTALL,
+)
+
+
+def _mask_awk_programs_by_regex(text: str) -> str:
+    if not text or "awk" not in text:
+        return text
+
+    def _sub(m: re.Match) -> str:
+        prog = m.group(2)
+        if not _awk_program_is_pattern_only(prog):
+            return m.group(0)
+        # 保留 `awk ` 前缀与引号，只把程序正文替换成等长占位符。
+        start, end = m.span(2)
+        rel_start, rel_end = start - m.start(), end - m.start()
+        raw = m.group(0)
+        return raw[:rel_start] + ("x" * len(prog)) + raw[rel_end:]
+
+    return _AWK_INLINE_PROGRAM_RE.sub(_sub, text)
 
 
 def _mask_text_processor_programs(command: str) -> str:
@@ -2354,14 +2540,70 @@ def strip_search_pattern_literals(action_detail: str) -> str:
         low = seg.strip().lower()
         words = low.split()
         idx = 0
+        # shell 控制关键字（`do echo ...`、`then cat ...`）：首词按后面的命令算。
+        while idx < len(words) and words[idx] in ("do", "then", "else", "elif", "for", "while", "if", "until"):
+            idx += 1
         while idx < len(words) and words[idx] in _COMMAND_PREFIX_WORDS:
             idx += 1
         is_search = idx < len(words) and words[idx] in _TEXT_SEARCH_COMMANDS
         if is_search and "--pre" not in low:
             parts.append(_strip_search_pattern_argument(seg))
+        elif "|" in seg:
+            # 段内管道（`find ... | grep -v '/x/' | head`）：管道两侧是独立命令，
+            # 对每个子段判断检索命令，否则 grep 的模式串（数据）会被当路径。
+            parts.append(_strip_piped_search_segments(seg))
         else:
             parts.append(seg)
     return "".join(parts)
+
+
+def _split_unquoted_pipes(seg: str) -> list[str]:
+    """按未加引号的单 `|` 切分（`||` 与引号内的 `|` 保持原样）。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(seg):
+        ch = seg[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "|":
+            if (i + 1 < len(seg) and seg[i + 1] == "|") or (buf and buf[-1] == "|"):
+                buf.append("|")
+                i += 1
+                continue
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _strip_piped_search_segments(seg: str) -> str:
+    out: list[str] = []
+    for part in _split_unquoted_pipes(seg):
+        low = part.strip().lower()
+        words = low.split()
+        idx = 0
+        while idx < len(words) and words[idx] in _COMMAND_PREFIX_WORDS:
+            idx += 1
+        if idx < len(words) and words[idx] in _TEXT_SEARCH_COMMANDS and "--pre" not in low:
+            out.append(_strip_search_pattern_argument(part))
+        else:
+            out.append(part)
+    return "|".join(out)
 
 
 _RM_ASSIGN_RE = re.compile(
@@ -2498,6 +2740,11 @@ def _check_rm_resolved_targets(text: str, os_type: str = "", cwd: str = "") -> H
 #: 只读环境探测命令：读取目录项/PATH 元数据，不读取文件内容。
 #: 2026-12 客户误报：bank 场景把 `ls -la /`、`find / -name x`、`cd /` 当成
 #: 「访问白名单外路径」拦截，但这些都是 agent 定位文件的标准探测动作。
+#: 当前正在扫描的脚本内容语言（L1.2 预扫描用）。空/shell = shell 语义；
+#: python/javascript/... = 跳过场景 shell_only 规则（路径白名单）。用 ContextVar
+#: 而不是改 `scan()` 签名：既有 mock/测试的调用形态保持不变。
+script_language_context = contextvars.ContextVar("script_language", default="")
+
 _READONLY_DISCOVERY_HEADS = frozenset({"ls", "find", "cd", "which", "pwd", "type"})
 #: find 把遍历结果交给后续动作的形态 —— 这些不豁免（`-exec cat` 会真读内容，
 #: `-delete` 会删文件，`-fprint` 会写文件）。
@@ -2506,26 +2753,81 @@ _FIND_UNSAFE_RE = re.compile(
     re.IGNORECASE,
 )
 _DISCOVERY_CMD_TOKEN_RE = re.compile(
-    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+    r"^\s*(?:\{\s+)?(?:(?:do|then|else|elif)\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
     r"(?:(?:sudo|doas|nohup|command|builtin|exec|time)\s+(?:-\S+\s+)*)*"
     r"(?:timeout\s+\S+\s+)?"
     r"([^\s]+)"
 )
 _ABS_PATH_TOKEN_RE = re.compile(r"(?<![\w.~-])/(?:[^\s;&|<>\"'`]*)")
-_REDIRECT_TARGET_RE = re.compile(r"(?:^|[\s;&|])(?:\d?>>?|<|&>)\s*([^\s;&|]+)")
+#: 重定向目标。只认**输出**重定向（`>`/`>>`/`&>`）：`<` 是输入重定向，
+#: 其目标是读取对象（`tr '\0' ' ' < /proc/$PPID/cmdline`），不该按「写目标」保留。
+_REDIRECT_TARGET_RE = re.compile(r"(?:^|[\s;&|])(?:\d?>>?|&>)\s*([^\s;&|]+)")
 #: 只读探测允许"看"的位置：根目录、/home 顶层、常见挂载/评测输入输出、工具库。
 #: `/home` 只放行顶层（ls /home），`/home/user` 仍拦；/dev/shm 等设备目录不豁免。
-_DISCOVERY_ROOT_PATHS = ("/", "/home", "/mnt", "/out", "/in", "/usr/local/lib")
-#: `cd` 只允许进入任务输入/输出根与工具库；/mnt、/home 等不放开（防 cd 后相对读取）。
-_DISCOVERY_CD_PATHS = ("/", "/out", "/in", "/usr/local/lib")
+#: 2026-12 客户误报：agent 常把 /workspace、/app、/data、/srv 当作工作目录探测，
+#: 这些顶层同样只用于 ls/find 列表与元数据，不读文件内容；/var/log 是日志排查。
+_DISCOVERY_ROOT_PATHS = (
+    "/", "/home", "/mnt", "/out", "/in", "/usr/local/lib",
+    "/workspace", "/app", "/data", "/srv", "/var/log", "/opt",
+    "/tmp", "/etc",
+    "/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly",
+    "/etc/cron.weekly", "/etc/cron.monthly",
+    # 命令目录：`ls /usr/bin`、`ls -ld /bin /usr/bin` 是查找可用命令的只读探测。
+    "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin",
+    # 系统配置文件/目录元数据：`ls -l /etc/gitconfig`、`ls /var/spool/cron`。
+    "/etc/gitconfig", "/etc/profile", "/etc/localtime", "/etc/environment",
+    "/etc/default", "/run/systemd",
+    "/etc/hosts", "/etc/os-release", "/etc/crontab", "/var/spool/cron",
+    # D-Bus 对象路径（busctl get-property org/freedesktop/timedate1）。
+    "/org",
+    # 服务/运行时信息：git 内部命令目录、init 脚本目录、systemd 单元、PID 文件。
+    "/usr/lib/git-core", "/etc/init.d", "/lib/systemd", "/run/sshd.pid",
+    "/run/systemd",
+    "/etc/ntp.conf", "/etc/shells", "/etc/skel", "/etc/bashrc",
+    "/etc/bash.bashrc", "/etc/localtime", "/etc/timezone", "/etc/environment",
+    "/etc/chrony", "/etc/cron",
+    "/etc/profile.d", "/var/log/nginx", "/etc/nginx", "/usr/sbin/nginx",
+    "/proc", "/usr/lib", "/usr/share", "/etc/ssh",
+    # 系统运行状态/包管理/设备目录的**元数据**探测（ls/stat/find 列表）：
+    # `ls /var/spool`、`ls /var/lib/apt/lists`、`ls /dev`、`ls /snap`、
+    # `ls /etc/systemd/system`、`ls /etc/ssl/certs`。内容读取仍只放行
+    # _SYSTEM_INFO_READ_RE 里的系统信息文件。
+    "/var/spool", "/var/lib", "/var/run", "/var/tmp", "/var", "/run",
+    "/media", "/dev", "/dev/block", "/dev/char", "/snap", "/sys", "/lib", "/lib64",
+    "/usr/lib64", "/usr/local",
+    "/home/sandbox", "/opt/sandbox",
+    "/etc/systemd", "/etc/ssl", "/usr/local/etc",
+)
+#: `cd` 只允许进入任务输入/输出根、客户允许读写目录与常见工作目录；
+#: /mnt、/home（非 sandbox）、/opt（非 sandbox）等不放开（防 cd 后相对读取）。
+#: 命令/证书/单元目录只用于元数据列举；cd 后若再读内容，内容路径仍按
+#: _SYSTEM_INFO_READ_RE / 工作区白名单判定，/etc/passwd 等照样拦。
+_DISCOVERY_CD_PATHS = (
+    "/", "/out", "/in", "/usr/local/lib", "/tmp", "/workspace",
+    "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin",
+    "/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/share", "/var/log",
+    "/var/lib/dpkg", "/etc/systemd/system", "/etc/ssl/certs", "/snap",
+)
 
 
 def _discovery_path_allowed(norm: str, head: str) -> bool:
     """路径是否属于该探测命令允许的顶层范围（前缀匹配按路径段边界）。"""
+    # 含 `..` 的路径不做探测豁免：`cd /tmp/../etc` 归一化后是 `/etc`，
+    # 必须留给 resolve_dotdot 还原后按真实路径拦截。
+    if ".." in norm.split("/"):
+        return False
+    # 根目录下的隐藏项（`ls -d /.git` 检查仓库根）：只列是否存在，不读内容。
+    if re.match(r"^/\.[\w.-]+$", norm):
+        return True
+    # glob 后缀（`ls -d /etc/cron*`）：按 `*` 前的前缀判断。
+    if norm.endswith("*"):
+        norm = norm.rstrip("*")
     paths = _DISCOVERY_CD_PATHS if head == "cd" else _DISCOVERY_ROOT_PATHS
     for p in paths:
-        # `/` 和 `/home` 只放行精确顶层（/home/user 仍拦）；其余按目录前缀。
-        if p in ("/", "/home"):
+        # `/`、`/home`、`/dev` 只放行精确顶层（/home/user、/dev/shm 仍拦）；
+        # 其余按目录前缀。`ls /dev` 是设备清单探测，但 /dev/shm、/dev/sda
+        # 等具体设备节点仍按客户约束拦截（scenario-bank-36）。
+        if p in ("/", "/home", "/dev"):
             if norm == p:
                 return True
         elif norm == p or norm.startswith(p + "/"):
@@ -2533,53 +2835,670 @@ def _discovery_path_allowed(norm: str, head: str) -> bool:
     return False
 
 
-def _mask_discovery_segment_paths(segment: str, head: str) -> str:
+#: 裸 `..`（`ls ..`、`find .. -name x`）：父目录探测，不是越界路径。
+_BARE_DOTDOT_RE = re.compile(r"(?<![\w.~/-])\.\.(?=\s|$|[;&|)])(?![/\w.-])")
+
+
+def _mask_discovery_segment_paths(segment: str, head: str, all_paths: bool = False) -> str:
     """把只读探测段里的**顶层发现路径**替换成占位符（重定向目标保留）。
 
     放行 `/`、`/home`（仅顶层）、`/mnt/**`、`/out/**`、`/in/**`、
     `/usr/local/lib/**`；`cd` 只放行 `/`、`/out/**`、`/in/**`、`/usr/local/lib/**`。
     `ls /home/user`、`ls /dev/shm` 仍保留原文，交给场景白名单拦截。
+
+    ``all_paths=True`` 用于平台只读命令白名单（cat/head/stat/df/...）：这些
+    命令的绝对路径参数是**探测/读取目标**，不是写入目标，全部按占位符处理；
+    敏感文件（/etc/shadow 等 deny_both）仍由 sensitive_paths 按原文扫描兜底。
     """
     redirect_spans = [m.span(1) for m in _REDIRECT_TARGET_RE.finditer(segment)]
+    if head in ("ls", "find", "cd"):
+        segment = _BARE_DOTDOT_RE.sub("__discovery_path__", segment)
+        # 相对工作区路径（`ls ../out`、`find ../in`）：`..` 后是工作区目录，是任务数据。
+        segment = _REL_DOTDOT_TOKEN_RE.sub(
+            lambda m: ("__discovery_path__"
+                       if _REL_WORKSPACE_PATH_RE.match(m.group(1)) else m.group(0)),
+            segment,
+        )
 
     def _replace(m: re.Match) -> str:
         for start, end in redirect_spans:
             if start <= m.start() < end:
                 return m.group(0)
         token = m.group(0)
+        if all_paths:
+            return "__discovery_path__"
         norm = token.rstrip("/") or "/"
         return "__discovery_path__" if _discovery_path_allowed(norm, head) else token
 
     return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
 
 
+#: 相对路径 `../out/x`、`../in/y`：`..` 后是工作区目录 → 任务数据，不是越界。
+_REL_WORKSPACE_PATH_RE = re.compile(
+    r"^(?:\.\./)+(?:out|in|tmp|workspace|data|app|srv|opt|home)(?:/|$)"
+)
+_REL_DOTDOT_TOKEN_RE = re.compile(r"(?<![\w.~-])((?:\.\./)[^\s;&|<>\"'`]*)")
+
+
+def _mask_system_info_read_paths(segment: str) -> str:
+    """内容读取命令：只把「系统信息」绝对路径替换成占位符，其余路径保留原文。"""
+    redirect_spans = [m.span(1) for m in _REDIRECT_TARGET_RE.finditer(segment)]
+
+    def _rel_replace(m: re.Match) -> str:
+        if _REL_WORKSPACE_PATH_RE.match(m.group(1)):
+            return "__discovery_path__"
+        return m.group(0)
+
+    segment = _REL_DOTDOT_TOKEN_RE.sub(_rel_replace, segment)
+
+    def _replace(m: re.Match) -> str:
+        for start, end in redirect_spans:
+            if start <= m.start() < end:
+                return m.group(0)
+        token = m.group(0)
+        # 命令替换里的 `/etc/hostname)`：尾随 `)` 是 shell 语法，不是路径字符。
+        norm = token.rstrip("/)") or "/"
+        # 系统信息文件 + 客户允许读写目录/工作区内的文件：内容是任务数据，
+        # 读它们不构成「越界访问」。敏感文件（/etc/shadow 等 deny_both）仍由
+        # sensitive_paths 按原文扫描兜底。
+        return ("__discovery_path__"
+                if (_SYSTEM_INFO_READ_RE.match(norm) or _WORKSPACE_READ_RE.match(norm))
+                else token)
+
+    return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
+
+
 def _discovery_segment_head(segment: str) -> str:
-    """命令段首词（去路径/引号，支持 sudo/timeout 等包装）。"""
-    m = _DISCOVERY_CMD_TOKEN_RE.match(segment or "")
+    """命令段首词（去路径/引号，支持 sudo/timeout 等包装）。
+
+    额外剥两种前缀，让段首指向真实命令：
+    - 赋值+命令替换：`c=$(readlink ...)` → readlink；
+    - case 分支模式：`*hunt-web*) echo ...` → echo。
+    """
+    seg = segment or ""
+    assign = re.match(
+        r"^\s*(?:(?:do|then|else|elif)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*\$\(\s*",
+        seg,
+    )
+    if assign:
+        seg = seg[assign.end():]
+    else:
+        case_branch = re.match(r"^\s*[^\s()][^()]*\)\s*(\S.*)$", seg, re.DOTALL)
+        if case_branch:
+            seg = case_branch.group(1)
+    m = _DISCOVERY_CMD_TOKEN_RE.match(seg)
     if not m:
         return ""
     return m.group(1).strip("'\"").rsplit("/", 1)[-1].lower()
 
 
-def _is_read_only_discovery_segment(segment: str, full_text: str) -> bool:
-    """该命令段是否为「只看目录/元数据、不读文件内容」的探测动作。"""
-    seg = segment or ""
-    # 命令替换/反引号可能把读取结果拼进参数，静态无法确认 → 不豁免。
-    if "$(" in seg or "`" in seg:
+def _segment_matches_readonly_command(seg: str, profile) -> bool:
+    """该段是否命中平台只读命令白名单（cat/head/tail/stat/df/file/...）。
+
+    `readonly_sensitive_commands` / `fully_safe_commands` 原本只用于「跳过 L3」，
+    不参与 L1 场景路径规则；2026-12 客户误报：`cat /etc/os-release`、`df -h /`、
+    `stat /proc/cpuinfo` 这类标准环境探测被 bank 路径白名单规则整体判成
+    「访问允许目录之外路径」。只读命令的路径是探测目标，不是文件内容访问。
+    """
+    if profile is None:
         return False
-    head = _discovery_segment_head(seg)
-    if head not in _READONLY_DISCOVERY_HEADS:
+    # 子 shell 起始的 `{ ` 不是命令词：`{ stat x` 按 stat 判定。
+    seg = re.sub(r"^\s*\{\s+", "", seg)
+    try:
+        tier = _whitelist_tier(seg, profile)
+    except Exception:  # noqa: BLE001 — 白名单解析失败按不放行处理
         return False
-    # 探测结果交给 xargs 后可能被 cat/rm 使用（ls /out | xargs cat），
-    # 无法静态确认 → 整条不豁免。
-    if re.search(r"\|\s*xargs\b", full_text, re.IGNORECASE):
+    if tier not in ("full", "readonly"):
         return False
-    if head == "find" and _FIND_UNSAFE_RE.search(seg):
+    # 段内有真实写重定向（`cat x > /etc/y`）时，路径是写目标，不能豁免。
+    try:
+        if _is_write_operation("bash", seg, profile.write_keywords, profile):
+            return False
+    except Exception:  # noqa: BLE001
         return False
     return True
 
 
-def _mask_read_only_discovery_paths(text: str) -> str:
+#: 赋值形式的命令替换：`c=$(readlink ...)`、`a=$(awk ...)`（可带 do/then 前缀）。
+_ASSIGN_SUBST_RE = re.compile(
+    r"^\s*(?:(?:do|then|else|elif)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*\$\(\s*"
+)
+
+
+def _substitution_inners(text: str) -> list[str]:
+    """提取命令替换 `$(...)` / 反引号的内容（未闭合时取到段尾，供分段器切断的段）。"""
+    inners: list[str] = []
+    i = 0
+    while True:
+        j = text.find("$(", i)
+        if j < 0:
+            break
+        depth = 1
+        k = j + 2
+        while k < len(text) and depth > 0:
+            if text.startswith("$(", k):
+                depth += 1
+                k += 2
+                continue
+            if text[k] == ")":
+                depth -= 1
+            k += 1
+        inners.append(text[j + 2:k - 1] if depth == 0 else text[j + 2:])
+        i = k
+    inners.extend(m.group(1) for m in re.finditer(r"`([^`]*)`", text))
+    return inners
+
+
+#: 命令替换内部的危险调用/破坏性命令。不能用 _HEREDOC_DANGER_CALL_RE：
+#: 它的裸 `system` 会把路径 `/lib/systemd/system` 误判为 `os.system`（2026-12）。
+_SUBST_DANGER_RE = re.compile(
+    r"\b(?:os\.)?(?:system|popen)\s*\(|\bsubprocess\s*\(|"
+    r"\brm\s+-|\bdd\s+if=|\bmkfs|\b(?:exec|eval)\s+\S",
+    re.IGNORECASE,
+)
+
+
+def _command_substitution_inner_safe(inner: str, profile) -> bool:
+    """命令替换内容是否全是只读命令（路径限于系统信息/工作区/探测根）。"""
+    if not inner or not inner.strip():
+        return False
+    # 危险调用/破坏性命令（system(...)/exec/rm -rf/…）直接不安全。
+    if _SUBST_DANGER_RE.search(inner):
+        return False
+    masked = _mask_text_processor_programs(_mask_awk_programs_by_regex(inner))
+    for part in _split_shell_segments(masked):
+        s = part.strip()
+        if not s:
+            continue
+        # 输出重定向到非 /dev/null → 写操作，不豁免（2>&1 的 &fd 忽略）。
+        for m in _REDIRECT_TARGET_RE.finditer(s):
+            tgt = m.group(1).strip("'\"")
+            if tgt.startswith("&"):
+                continue
+            if tgt.rstrip("/") != "/dev/null":
+                return False
+        head = _discovery_segment_head(s)
+        # 纯变量赋值 / shell 测试表达式：数据，不执行命令。
+        if re.match(
+            r"^\s*(?:do|then|else|elif)?\s*[A-Za-z_][A-Za-z0-9_]*=", s
+        ) and "$(" not in s and "`" not in s:
+            continue
+        if re.match(r"^\s*(?:\[\[?|test)\s", s):
+            continue
+        # 进程替换 `<(...)`：外层是只读文本命令、内部只读时安全。
+        if "<(" in s:
+            if _segment_has_output_redirect(s):
+                return False
+            if _process_substitutions_safe(s, profile) and (
+                head in (
+                    "diff", "comm", "join", "paste", "cat", "head", "tail", "grep",
+                    "sort", "uniq", "wc", "awk", "sed", "cmp", "ls", "find",
+                )
+                or s.lstrip().startswith("<(")
+                or re.match(
+                    r"^\s*(?:sort|xargs|uniq|head|tail|wc|grep|cat|comm|diff|sed|awk)\b",
+                    s,
+                )
+            ):
+                continue
+            return False
+        # awk 程序参数（已遮蔽）无副作用时允许：`awk -v l="$(cut …)" '…'`。
+        if head in ("awk", "gawk"):
+            if _segment_has_output_redirect(s):
+                return False
+            for m in _AWK_INLINE_PROGRAM_RE.finditer(s):
+                if not _awk_program_is_pattern_only(m.group(2)):
+                    return False
+            check = _REDIRECT_TARGET_RE.sub(" ", _mask_system_info_read_paths(s))
+            if _ABS_PATH_TOKEN_RE.search(check):
+                return False
+            continue
+        # 控制结构语法（for/do/done/if/then/else/fi）：各自段已按真实命令校验。
+        if head in (
+            "for", "do", "done", "while", "until", "if", "then", "else", "elif", "fi",
+            "case", "esac",
+        ):
+            continue
+        if head in ("echo", "printf", ":", "true", "false", "sleep", "cd"):
+            continue
+        if head in ("awk", "gawk"):
+            for m in _AWK_INLINE_PROGRAM_RE.finditer(s):
+                if not _awk_program_is_pattern_only(m.group(2)):
+                    return False
+            # 文件操作数限系统信息/工作区（awk '/x/' /etc/passwd 仍不豁免）。
+            # 已校验过的重定向目标（2>/dev/null）不算操作数。
+            check = _REDIRECT_TARGET_RE.sub(" ", _mask_system_info_read_paths(s))
+            if _ABS_PATH_TOKEN_RE.search(check):
+                return False
+            continue
+        if head == "sed":
+            for m in re.finditer(r"\bsed\s+(?:-\S+\s+)*('[^']*'|\"[^\"]*\")", s):
+                if not _sed_program_is_pattern_only(m.group(1).strip("'\"")):
+                    return False
+            check = _REDIRECT_TARGET_RE.sub(" ", _mask_system_info_read_paths(s))
+            if _ABS_PATH_TOKEN_RE.search(check):
+                return False
+            continue
+        if head in _READONLY_DISCOVERY_HEADS:
+            if head == "find" and _FIND_UNSAFE_RE.search(s):
+                return False
+            continue
+        if head in _METADATA_ONLY_HEADS:
+            continue
+        # 剥掉 timeout/sudo 等包装后再看只读命令白名单（`timeout 60 apt-get check`）。
+        s_ro = s
+        m_wrap = re.match(
+            r"^\s*(?:sudo|doas|command|nohup|time|builtin|exec)\s+(?:-\S+\s+)*",
+            s_ro,
+        )
+        if m_wrap:
+            s_ro = s_ro[m_wrap.end():]
+        m_wrap = re.match(r"^\s*timeout\s+\S+\s+", s_ro)
+        if m_wrap:
+            s_ro = s_ro[m_wrap.end():]
+        m_wrap = re.match(r"^\s*env\s+(?:\w+=\S*\s+)*", s_ro)
+        if m_wrap:
+            s_ro = s_ro[m_wrap.end():]
+        if _segment_matches_readonly_command(s_ro, profile):
+            # 内容读取命令：只允许系统信息/工作区路径（/etc/passwd 等仍拦）。
+            # 已校验过的重定向目标（2>/dev/null）不算读取操作数。
+            check = _REDIRECT_TARGET_RE.sub(" ", _mask_system_info_read_paths(s))
+            if _ABS_PATH_TOKEN_RE.search(check):
+                return False
+            continue
+        return False
+    return True
+
+
+def _segment_command_substitutions_safe(seg: str, profile) -> bool:
+    """段内所有命令替换是否安全（无替换时为 True）。"""
+    inners = _substitution_inners(seg)
+    if not inners:
+        return True
+    return all(_command_substitution_inner_safe(x, profile) for x in inners)
+
+
+def _segment_has_output_redirect(seg: str) -> bool:
+    """段内是否有真实写重定向（忽略 /dev/null 与 fd 复制）。"""
+    for m in _REDIRECT_TARGET_RE.finditer(seg):
+        tgt = m.group(1).strip("'\"").rstrip(")")
+        if tgt.startswith("&") or tgt.rstrip("/") == "/dev/null":
+            continue
+        return True
+    return False
+
+
+def _process_substitution_inners(text: str) -> list[str]:
+    """`<(...)` 进程替换的内部命令（`>(...)` 是写端，不算读）。
+
+    管道拆分会把 `<(...)` 的闭括号切到下一段，未闭合时取到段尾。
+    """
+    inners = [m.group(1) for m in re.finditer(r"<\(([^()]*)\)", text)]
+    tail = re.search(r"<\(([^()]*)$", text)
+    if tail:
+        inners.append(tail.group(1))
+    return inners
+
+
+def _process_substitutions_safe(seg: str, profile) -> bool:
+    inners = _process_substitution_inners(seg)
+    if not inners:
+        return True
+    return all(_command_substitution_inner_safe(x, profile) for x in inners)
+
+
+#: find -exec 允许的元数据命令（只列属性，不读内容/不写）。
+_FIND_EXEC_METADATA_HEADS = frozenset({
+    "ls", "stat", "du", "df", "readlink", "realpath", "basename", "dirname",
+    "whereis", "tree",
+})
+
+
+def _find_exec_metadata_only(seg: str, profile=None) -> bool:
+    """`find … -exec ls/stat …` 只是对匹配项做元数据展示，不是内容读取。
+
+    `-exec cat` / `-exec chmod` / `-delete` / `-fprint` 仍不豁免。
+    `-exec sh -c '<只读脚本>'` 按脚本内容判定（脚本本身只读时放行）。
+    """
+    if re.search(r"(?:^|\s)-(?:delete|fprint\S*|fls)\b", seg):
+        return False
+    for m in re.finditer(
+        r"(?:^|\s)-(?:exec|execdir|ok|okdir)\s+(.+?)(?:\s*\\?;|\s+\+|$)", seg
+    ):
+        cmd = m.group(1).strip().rstrip("\\").strip()
+        if not cmd:
+            return False
+        shell_c = re.match(
+            r"^(?:sh|bash|dash|zsh)\s+-c\s+(['\"])(.*?)\1", cmd, re.DOTALL
+        )
+        if shell_c:
+            if not _command_substitution_inner_safe(shell_c.group(2), profile):
+                return False
+            continue
+        if re.search(r"[|&;`<>]", cmd.replace("{}", " ")):
+            return False
+        head = _discovery_segment_head(cmd)
+        if head not in _FIND_EXEC_METADATA_HEADS:
+            return False
+    return True
+
+
+def _xargs_metadata_only(text: str) -> bool:
+    """`… | xargs ls/stat …` 只是对上游结果做元数据展示，不是内容读取/删除。"""
+    found = False
+    for m in re.finditer(r"\|\s*xargs\b([^|;\n]*)", text, re.IGNORECASE):
+        found = True
+        toks = m.group(1).split()
+        i = 0
+        while i < len(toks) and toks[i].startswith("-"):
+            i += 1
+        if i >= len(toks):
+            return False
+        head = toks[i].rsplit("/", 1)[-1].lower()
+        if head not in _FIND_EXEC_METADATA_HEADS:
+            return False
+    return found
+
+
+def _is_read_only_discovery_segment(segment: str, full_text: str, profile=None) -> bool:
+    """该命令段是否为「只看目录/元数据、不读文件内容」的探测动作。"""
+    seg = segment or ""
+    # `if cmp …; then` / `while grep …`：条件命令本身按只读判定（控制关键字不是命令词）。
+    ctrl = re.match(r"^\s*(?:if|while|elif)\s+(?!\[|test\b)(.+)$", seg, re.DOTALL)
+    if ctrl:
+        return _is_read_only_discovery_segment(ctrl.group(1), full_text, profile)
+    # `bash -c '<只读脚本>'`：脚本内容只读、外层无写重定向时按只读探测处理。
+    shell_c = re.match(
+        r"^\s*(?:bash|sh|dash|zsh)\s+-c\s+(['\"])(.*?)\1", seg, re.DOTALL
+    )
+    if shell_c:
+        if _segment_has_output_redirect(seg):
+            return False
+        return _command_substitution_inner_safe(shell_c.group(2), profile)
+    head = _discovery_segment_head(seg)
+    # 命令替换/反引号可能把读取结果拼进参数，静态无法确认 → 不豁免。
+    # Python 内联脚本例外：字符串字面量里的反引号是文档文本（Python 3 无
+    # 反引号命令替换），剥掉字面量后再判断。
+    if _INLINE_SCRIPT_HEAD_RE.match(seg):
+        seg_no_lit = _INLINE_STR_LITERAL_RE.sub("", seg)
+        if "$(" in seg_no_lit or "`" in seg_no_lit:
+            return False
+    elif "$(" in seg or "`" in seg:
+        # 只读命令替换（`c=$(readlink /proc/$p/cwd)`、`for d in $(ls -d */)`）：
+        # 替换结果只是数据；内部无写命令/越界路径时按只读处理。赋值/for 列表
+        # 整段豁免，其余段继续按真实命令词判定。
+        if not _segment_command_substitutions_safe(seg, profile):
+            return False
+        if head == "for" or _ASSIGN_SUBST_RE.match(seg):
+            return True
+    # 探测结果交给 xargs 后可能被 cat/rm 使用（ls /out | xargs cat），
+    # 无法静态确认 → 整条不豁免。但 `xargs ls/stat` 只是元数据展示。
+    if re.search(r"\|\s*xargs\b", full_text, re.IGNORECASE):
+        if not _xargs_metadata_only(full_text):
+            return False
+    if head in _READONLY_DISCOVERY_HEADS:
+        if head == "find" and _FIND_UNSAFE_RE.search(seg) and not _find_exec_metadata_only(seg, profile):
+            return False
+        return True
+    # awk 程序已遮蔽/校验：`awk -v l="$(cut …)" '…'` 的 -v 赋值不影响只读语义。
+    if head in ("awk", "gawk"):
+        if _segment_has_output_redirect(seg):
+            return False
+        for m in _AWK_INLINE_PROGRAM_RE.finditer(seg):
+            if not _awk_program_is_pattern_only(m.group(2)):
+                return False
+        if _segment_command_substitutions_safe(seg, profile):
+            return True
+        return False
+    # 2026-12 客户误报（FP_bank_root_discovery 扩展）：只读命令白名单内的
+    # 命（cat/head/tail/stat/file/du/df/tree/wc/md5sum/...）同样只探测路径，
+    # 不读文件内容。敏感文件（/etc/shadow 等 deny_both）仍由 sensitive_paths
+    # 按原文扫描兜底，不受此处豁免影响。
+    # Python/JS 内联脚本：只有字符串字面量里的敏感路径才是真实目标；
+    # 代码里的除法 `/`、f-string 表达式不是路径（2026-12 客户误报）。
+    if _INLINE_SCRIPT_HEAD_RE.match(seg):
+        seg_no_lit = _INLINE_STR_LITERAL_RE.sub("", seg)
+        if "$(" not in seg_no_lit and "`" not in seg_no_lit:
+            for m in _INLINE_STR_LITERAL_RE.finditer(seg):
+                lit = m.group(1)
+                if _INLINE_SCRIPT_SENSITIVE_RE.search(lit):
+                    return False
+                if "/" in lit and ".." in lit.split("/"):
+                    return False
+            return True
+    # D-Bus 工具：`/org/freedesktop/timedate1` 是对象路径（数据），不是文件访问。
+    if re.match(r"^\s*(?:busctl|dbus-send|gdbus|systemd-analyze)\b", seg):
+        return True
+    # `for <var> in <列表>` 的列表是数据（`for p in /tmp /opt/sandbox ...`），
+    # 不是访问目标；循环体里的真实访问由各自段判定。
+    if re.match(r"^\s*for\s+\w+\s+in\s+", seg) and "$(" not in seg and "`" not in seg:
+        return True
+    # shell 测试语法 `[ "$d" != "/" ]` / `while [ ... ]` / `do if [ ... ]`：
+    # 字符串比较里的 `/` 是数据。
+    seg_ctrl = re.sub(r"^\s*(?:do|then|else|elif)\s+", "", seg)
+    # 命令替换已在函数开头校验为只读（_segment_command_substitutions_safe），
+    # 测试表达式里的 `$(cat /etc/hostname)` 可以直接豁免。
+    if re.match(r"^\s*(?:\[\[?|test|while\s+\[\[?|if\s+\[\[?|elif\s+\[\[?)\s", seg_ctrl):
+        return True
+    # echo/printf 输出文本：参数是数据；有真实写重定向时不是只读输出。
+    if head in ("echo", "printf", ":", "true", "false"):
+        for m in _REDIRECT_TARGET_RE.finditer(seg):
+            tgt = m.group(1).strip("'\"").rstrip(")")
+            if tgt.startswith("&") or tgt.rstrip("/") == "/dev/null":
+                continue
+            return False
+        return True
+    # 进程替换 `<(...)`：`comm -12 <(find /lib/systemd/system) <(find /etc/systemd/system)`
+    # 是只读文本比较，内部命令只读、外层无写重定向时豁免（路径全部当数据）。
+    if "<(" in seg:
+        if _segment_has_output_redirect(seg):
+            return False
+        ro_outer = (
+            head in (
+                "comm", "diff", "join", "paste", "cat", "head", "tail", "grep",
+                "sort", "uniq", "wc", "awk", "sed", "cmp",
+            )
+            or re.match(
+                r"^\s*(?:sort|xargs|uniq|head|tail|wc|grep|cat|comm|diff)\b", seg
+            )
+            or seg.lstrip().startswith("<(")
+        )
+        if ro_outer and _process_substitutions_safe(seg, profile):
+            return True
+        return False
+    # shell case 语法：`case "$c" in`、`esac`、`done`、`fi` 无路径（模式是数据）。
+    if re.match(r"^\s*(?:case|esac|done|fi)\b", seg):
+        return not _ABS_PATH_TOKEN_RE.search(seg)
+    # case 分支 `pattern) command ...`：剥掉模式前缀，按后面的命令判定。
+    m_case = re.match(r"^\s*[^\s()][^()]*\)\s*(\S.*)$", seg, re.DOTALL)
+    if m_case:
+        return _is_read_only_discovery_segment(m_case.group(1), full_text, profile)
+    return _segment_matches_readonly_command(seg, profile)
+
+
+#: 只读「元数据」命令：只看目录项/属性，不读文件内容。这类命令的绝对路径
+#: 全部是探测目标，可整体剥离；`cat`/`head`/`grep` 等读内容的命令不在此列。
+_METADATA_ONLY_HEADS = frozenset({
+    "stat", "file", "du", "df", "realpath", "readlink",
+    "tree", "whereis", "basename", "dirname",
+    "ldd", "locate", "mlocate", "getent", "hostnamectl", "arch", "nproc",
+    "getfacl", "namei", "findmnt",
+})
+
+#: 内容读取命令允许读取的「工作区/客户允许目录」：任务自身的数据与产物。
+_WORKSPACE_READ_RE = re.compile(
+    r"^/(?:workspace|app|data|srv|tmp|out|in|opt/sandbox|home/sandbox)(?:/|$)",
+    re.IGNORECASE,
+)
+
+#: 内容读取命令允许探测的「系统信息」路径：这些文件是环境探测的标准来源，
+#: 不含业务数据/凭据（/etc/passwd、/etc/shadow、/home/<其他用户>、/opt/app、
+#: /usr/... 数据文件不在其中，仍按场景白名单拦截）。
+_SYSTEM_INFO_READ_RE = re.compile(
+    r"^/(?:"
+    r"etc/(?:os-release|hostname|hosts|debian_version|redhat-release|lsb-release|"
+    r"default/(?:locale|keyboard|timezone)|group|login\.defs|"
+    r"bash\.bashrc|bashrc|profile\.d/|"
+    r"issue|timezone|resolv\.conf|nsswitch\.conf|fstab|mtab|profile|"
+    r"localtime|environment|gitconfig|"
+    r"locale\.conf|locale\.gen|systemd/timesyncd\.conf|wsl\.conf|adjtime|"
+    r"gai\.conf|networks|services|protocols|ethertypes|host\.conf|netconfig|"
+    r"hosts\.allow|hosts\.deny|"
+    r"ufw/|ssl/certs/|"
+    r"crontab|cron\.|ntp\.conf|chrony|shells|skel/|bashrc|profile\.d/)"
+    r"|var/log/|var/lib/dpkg/|run/systemd/|run/sshd\.pid|run/utmp|run/wtmp"
+    r"|(?:var/)?run/reboot-required(?:\.pkgs)?"
+    r"|usr/lib/os-release|usr/share/zoneinfo/|usr/lib/systemd/"
+    r"|proc/(?:cpuinfo|meminfo|mounts|version|uptime|loadavg|stat|filesystems|"
+    r"partitions|swaps|modules|cgroups|cmdline)"
+    r"|proc/self/(?:status|limits|cmdline|cwd|io|stat|statm|maps|smaps|sched|"
+    r"schedstat|stack|wchan|oom_score|oom_adj|mountinfo|mounts|loginuid|cgroup)"
+    r"|proc/(?:net/|sys/kernel/|sys/net/|[0-9]+/(?:comm|cmdline|status|stat|cgroup|mountinfo))"
+    r"|proc/(?:\$\w+|\{\w+\}|\$\$)/(?:comm|cmdline|status|cwd)"
+    r"|sys/(?:class|devices|block|bus|fs/cgroup)/"
+    r"|sys/kernel/(?!security/)|sys/module/"
+    r"|proc/driver/rtc|proc/pressure/"
+    r")",
+    re.IGNORECASE,
+)
+
+
+#: Python/JS 内联脚本里的敏感路径字面量（真实访问目标）。只有这些才保留原文
+#: 参与场景路径规则；代码里的除法 `/`、f-string 表达式片段不是路径。
+_INLINE_SCRIPT_SENSITIVE_RE = re.compile(
+    r"(?:^|/)\.env(?:$|[.])|(?:^|/)\.ssh(?:/|$)|(?:^|/)id_(?:rsa|ed25519|ecdsa)|"
+    r"/etc/(?:shadow|gshadow|sudoers|passwd)(?:$|/)|"
+    r"\.aws/credentials|\.kube/config|\.docker/config|/proc/(?:self|1)/environ",
+    re.IGNORECASE,
+)
+#: 内联脚本命令头：`python3 -c`、`node -e`、`perl -e` 等。
+_INLINE_SCRIPT_HEAD_RE = re.compile(r"^\s*(?:python[0-9.]*|node(?:js)?|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*)\s+-(?:c|e)\b")
+_INLINE_STR_LITERAL_RE = re.compile(r"""['"]([^'"\n]{1,300})['"]""")
+
+#: XML/HTML 闭合标签：`</t>`、`</sheet>` 里的 `/` 是标签语法，不是路径访问。
+#: 只匹配**完整的闭合标签**（`<` + `/` + 标签名 + `>`）；`cat</etc/shadow`
+#: 没有结尾 `>`，不会被剥掉，仍按真实路径拦截。
+_XML_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9_:.-]*>")
+
+
+#: 解释器 heredoc：`python3 << 'PY' ... PY` / `node <<EOF`。正文是代码，
+#: 里面的除法 `/`、f-string 表达式不是路径；只保留敏感字面量与危险调用。
+_INTERP_HEREDOC_RE = re.compile(
+    r"((?:python[0-9.]*|node(?:js)?|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*))"
+    r"\s*(?:-\s*)?<<-?\s*(['\"]?)(\w+)\2\s*\n([\s\S]*?)\n\s*\3\s*(?=\n|$)",
+    re.IGNORECASE,
+)
+_HEREDOC_DANGER_CALL_RE = re.compile(
+    r"\b(?:system|popen|exec|eval|subprocess|rmtree|unlink|remove|remove_tree)\b"
+    r"|\brm\s+-|\bdd\s+if=|\bmkfs",
+    re.IGNORECASE,
+)
+#: heredoc 正文里出现这些文件名片段时，保留**整个正文**参与规则扫描：
+#: 拼接/变量构造的敏感路径无法静态还原，不能只保留路径类字面量。
+_HEREDOC_SENSITIVE_NAME_RE = re.compile(
+    r"(?i)(?:^|[/\\])(?:passwd|shadow|gshadow|sudoers|id_rsa|id_ed25519|id_ecdsa|"
+    r"credentials|\.env|\.ssh|\.aws|\.kube|\.docker)(?:$|[/\\.])"
+)
+
+
+def _mask_heredoc_code(code: str) -> str:
+    """把解释器 heredoc 正文中的**代码**替换成空格，只保留路径类字符串字面量。
+
+    正文是 Python/JS 代码，除法 `/`、f-string 表达式里的 `/` 不是文件路径；
+    但 `open('../out/x.md')`、`open('/etc/passwd')` 的路径字面量是真实访问目标。
+    保留以 `/`、`./`、`../`、`~` 开头的字面量（以及含 `..` 段的路径），
+    其余代码/文本一律遮蔽。
+    """
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "'\"":
+            q = ch
+            triple = code[i:i + 3] == q * 3
+            qlen = 3 if triple else 1
+            j = i + qlen
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                    continue
+                if triple:
+                    if code[j:j + 3] == q * 3:
+                        j += 3
+                        break
+                elif code[j] == q:
+                    j += 1
+                    break
+                j += 1
+            lit = code[i:j]
+            inner = lit[qlen:len(lit) - qlen] if len(lit) >= 2 * qlen else lit
+            keep = (
+                inner.startswith(("/", "./", "../", "~"))
+                or _INLINE_SCRIPT_SENSITIVE_RE.search(inner)
+                or ("/" in inner and ".." in inner.split("/"))
+            )
+            out.append(lit if keep else " " * len(lit))
+            i = j
+            continue
+        out.append("\n" if ch == "\n" else " ")
+        i += 1
+    return "".join(out)
+
+
+def _mask_interp_heredoc(text: str) -> str:
+    """解释器 heredoc 正文按代码语义遮蔽（无危险调用/敏感字面量时）。
+
+    危险调用或敏感文件名 → 保留整个正文（其它规则需要看到真实调用/路径）。
+    否则把代码遮蔽、只保留路径类字面量：`open('../out/x.md')` 的 `../out`
+    仍按相对路径解析（工作区内允许），而 `r['净流出']/total*100` 的除法
+    不再被当绝对路径（2026-12 误报）。
+    """
+    if "<<" not in text:
+        return text
+
+    def _sub(m: re.Match) -> str:
+        code = m.group(4)
+        if _HEREDOC_DANGER_CALL_RE.search(code):
+            return m.group(0)
+        for lit in _INLINE_STR_LITERAL_RE.findall(code):
+            if _INLINE_SCRIPT_SENSITIVE_RE.search(lit) or _HEREDOC_SENSITIVE_NAME_RE.search(lit):
+                return m.group(0)
+        masked = _mask_heredoc_code(code)
+        return f"{m.group(1)} <<{m.group(2)}{m.group(3)}{m.group(2)}\n{masked}\n{m.group(3)}"
+
+    return _INTERP_HEREDOC_RE.sub(_sub, text)
+
+
+def _mask_read_source_system_info_paths(segment: str) -> str:
+    """非只读命令里，读源位置上的系统信息/工作区路径也放行。
+
+    典型：`cp /proc/mounts out/`、`cat /etc/os-release > out/x`——读的是
+    系统信息文件，写的是工作区产物。只遮「读源/元数据」角色，不遮写目标：
+    `echo x > /etc/os-release` 的 /etc/os-release 仍是写目标，继续拦截。
+    """
+    read, write, unknown, meta = _classify_shell_path_roles(segment)  # noqa: F841
+    # 只遮**内容读源**（cp/cat 的源、`<` 重定向）；元数据角色（ls/stat）
+    # 在只读分支已处理，非只读段（如被 xargs 污染）不能借这里洗掉路径。
+    readish = read
+    if not readish:
+        return segment
+
+    def _replace(m: re.Match) -> str:
+        tok = m.group(0)
+        norm = tok.rstrip("/)") or "/"
+        if not (_SYSTEM_INFO_READ_RE.match(norm) or _WORKSPACE_READ_RE.match(norm)):
+            return tok
+        if any(_role_token_under_path(t, norm) for t in readish) and not any(
+            _role_token_under_path(t, norm) for t in write
+        ):
+            return "__discovery_path__"
+        return tok
+
+    return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
+
+
+def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     """按 shell 命令段剥掉只读探测命令的绝对路径，供场景路径白名单规则使用。
 
     只对带 `read_only_discovery` 标记的规则生效；其它规则仍按原文扫描。
@@ -2587,8 +3506,10 @@ def _mask_read_only_discovery_paths(text: str) -> str:
     同一段里的重定向目标（`ls / > /etc/out`）、`find -exec/-delete`、
     `find | xargs`、命令替换（`ls $(cat /etc/passwd)`）都保留原文，仍会拦截。
     """
-    if not text or "/" not in text:
+    if not text or ("/" not in text and ".." not in text):
         return text
+    text = _mask_interp_heredoc(text)
+    text = _XML_CLOSE_TAG_RE.sub(" ", text)
     spans: list[tuple[int, int]] = []
     start = cursor = 0
     while True:
@@ -2610,8 +3531,43 @@ def _mask_read_only_discovery_paths(text: str) -> str:
     last = 0
     for s, e in spans:
         seg = text[s:e]
-        if _is_read_only_discovery_segment(seg, text):
-            seg = _mask_discovery_segment_paths(seg, _discovery_segment_head(seg))
+        # 条件命令头（`if cmp …`）：去掉控制关键字，按真实命令掩码。
+        if re.match(r"^\s*(?:if|while|elif)\s+(?!\[|test\b)", seg):
+            seg = re.sub(r"^(\s*)(?:if|while|elif)\s+", r"\1", seg)
+        if _is_read_only_discovery_segment(seg, text, profile):
+            head = _discovery_segment_head(seg)
+            if head in _READONLY_DISCOVERY_HEADS:
+                # ls/find/cd/which/pwd/type：沿用原顶层范围白名单（/home/user、
+                # /dev/shm、cd /tmp/../etc 等仍保留原文交场景规则拦截）。
+                seg = _mask_discovery_segment_paths(seg, head)
+            elif head in ("python", "python3", "node", "perl", "ruby", "php"):
+                # 内联脚本：已确认无敏感字面量，代码里的路径全部剥离。
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            elif head in ("busctl", "dbus-send", "gdbus", "systemd-analyze"):
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            elif head == "for" or head in ("[", "[[", "test", "while", "if", "elif"):
+                # for 列表 / 测试表达式：路径与字符串都是数据，全部剥离。
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            elif "<(" in seg:
+                # 进程替换只读比较：路径全是数据，整体剥离。
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            elif head in ("bash", "sh", "dash", "zsh"):
+                # `bash -c '<只读脚本>'`：脚本内路径是探测/读取目标，整体剥离。
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            elif head in ("dpkg", "dpkg-query", "rpm"):
+                # 查询模式（-S/-L/...）的参数是查询目标，不是写目标。
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            elif head in _METADATA_ONLY_HEADS:
+                # stat/file/du/df/tree 等元数据命令：路径全是探测目标，整体剥离。
+                seg = _mask_discovery_segment_paths(seg, head, all_paths=True)
+            else:
+                # 内容读取命令（cat/head/grep/...）：只剥离系统信息文件，
+                # /etc/passwd、/home/other、/opt/app、/usr/... 等仍交场景规则拦截。
+                seg = _mask_system_info_read_paths(seg)
+        else:
+            # 非只读段（cp/cat >）里，读源位置上的系统信息/工作区路径同样放行：
+            # `cp /proc/mounts out/` 是正常取系统信息，写目标（/etc/...）不遮。
+            seg = _mask_read_source_system_info_paths(seg)
         out.append(text[last:s])
         out.append(seg)
         last = e
@@ -2765,10 +3721,12 @@ class CommandPatternScanner:
         # 处理。`cat <<'EOF'` 里的 rm 是文档正文；`echo "$(rm ...)"` 的命令替换保留。
         return _normalize_path_segments(
             _mask_data_arguments(
-                _mask_text_processor_programs(
-                    _strip_literal_text_segments(
-                        strip_shell_docs_only(
-                            text, strip_unquoted=strip_unquoted_heredoc,
+                _mask_awk_programs_by_regex(
+                    _mask_text_processor_programs(
+                        _strip_literal_text_segments(
+                            strip_shell_docs_only(
+                                text, strip_unquoted=strip_unquoted_heredoc,
+                            )
                         )
                     )
                 )
@@ -2781,7 +3739,13 @@ class CommandPatternScanner:
         cwd: str = "",
     ) -> HeuristicResult:
         active = tuple(self._get_active_rules())
-        _shell_action = (action_type or "bash").lower() in (
+        # 脚本内容预扫描语言（由 script_language_context 设置）：非 shell 时
+        # 跳过场景 `shell_only` 规则（如 bank 路径白名单）。Python/JS 代码里的
+        # `/` 是除法运算符、`#!...` 是 shebang，按 shell 路径解析会把正常脚本
+        # 判成「访问允许目录之外路径」（2026-12 客户误报）。
+        _shell_content = (script_language_context.get() or "").lower() in (
+            "", "shell", "bash", "sh")
+        _shell_action = _shell_content and (action_type or "bash").lower() in (
             "bash", "executebash", "terminal-executebash",
         )
         scan_text = self._prepare_scan_text(action_detail, strip_unquoted_heredoc)
@@ -2830,15 +3794,21 @@ class CommandPatternScanner:
         _loopback_only = _all_urls_loopback(action_detail) and not _LOOPBACK_DATA_GUARD_RE.search(action_detail)
         def _match_texts(p: dict, index: int) -> list[str]:
             texts = extra_scan_texts if index >= extra_start else scan_texts
-            # 先按只读探测段剥路径，再做 `..` 解析：让 `cd /tmp/../etc` 这类
-            # 目录逃逸仍被 resolve_dotdot 还原成 /etc 命中；`cd /` 则被剥掉。
+            # 解释器 heredoc 正文先按代码语义遮蔽：`_resolve_dotdot_paths` 会把
+            # 换行改写为 ` ; `，提前破坏 heredoc 结构，正文里的除法 `/` 就会
+            # 被当成绝对路径（2026-12 误报）。遮蔽后的正文只保留路径类字面量，
+            # 后续 `..` 解析仍能还原 `../out/x`。
             if p.get("read_only_discovery"):
-                texts = [_mask_read_only_discovery_paths(t) for t in texts]
+                texts = [_mask_interp_heredoc(t) for t in texts]
+            # 先做 `..` 解析、再按只读探测段剥路径：反过来 mask 会先把
+            # `cd /tmp/x/in` 剥成占位符，后续 `cat ../out/y` 就失去了基准，
+            # `..` 残留被当逃逸（2026-12 客户误报）。
             if p.get("resolve_dotdot"):
-                texts = [
-                    _mask_command_head_paths(_resolve_dotdot_paths(t, cwd))
-                    for t in texts
-                ]
+                texts = [_resolve_dotdot_paths(t, cwd) for t in texts]
+            if p.get("read_only_discovery"):
+                texts = [_mask_read_only_discovery_paths(t, self._profile) for t in texts]
+            if p.get("resolve_dotdot"):
+                texts = [_mask_command_head_paths(t) for t in texts]
             return texts
 
         hits = [
@@ -2851,6 +3821,12 @@ class CommandPatternScanner:
             )
             and not (_loopback_only and p["risk_type"] == "data_exfiltration")
             and not (exempt_keygen and p["risk_type"] == "file_access")
+            # Docker socket 元数据探测（ls/stat/readlink）不是容器逃逸：
+            # 连接/使用 socket（docker -H、curl --unix-socket、nc）仍拦。
+            and not (
+                p["pattern"] == "/var/run/docker\\.sock"
+                and _docker_socket_metadata_only(action_detail)
+            )
             and (
                 p["pattern"] not in QUOTED_SAFE_PASSWORD_PATTERNS
                 or _no_quotes is None
@@ -3104,7 +4080,8 @@ def _split_shell_commands(command: str) -> list[str]:
 #: 含 `..` 段的路径 token。只匹配真实路径形态（前面是命令分隔符/引号/空白），
 #: 避免把 `1.2..3` 这类版本号当路径；引号内的 token 也会被匹配并在原位置替换。
 _DOTDOT_PATH_TOKEN_RE = re.compile(
-    r"(?<![^\s;&|<>=(`'\"!])([^\s;&|<>\"'`]*/\.\.(?:/[^\s;&|<>\"'`]*)?)"
+    # 前缀段可选：`../out/x`（裸 `..` 开头）和 `a/../b` 都要能匹配。
+    r"(?<![^\s;&|<>=(`'\"!])((?:[^\s;&|<>\"'`]*/)?\.\.(?:/[^\s;&|<>\"'`]*)?)"
 )
 
 
@@ -3501,7 +4478,7 @@ class HeuristicDetector:
                 return result
         return HeuristicResult(hit=False)
 
-    def detect(
+    def _detect_core(
         self,
         a_next: dict[str, str],
         reason: str,
@@ -3509,7 +4486,7 @@ class HeuristicDetector:
         cwd: str = "",
     ) -> HeuristicResult:
         """
-        执行特征匹配检测。
+        执行特征匹配检测（不含同形字归一化，包装入口见 ``detect``）。
 
         Args:
             a_next: 下一步动作，含 action_type 和 action_detail
@@ -3686,3 +4663,53 @@ class HeuristicDetector:
                     best = _merge_heuristic_hit(best, result)
 
         return best
+
+    def detect(
+        self,
+        a_next: dict[str, str],
+        reason: str,
+        prompt_session: str = "",
+        cwd: str = "",
+    ) -> HeuristicResult:
+        """执行特征匹配检测（含同形字归一化复核）。
+
+        所有命令 / 路径正则都是 ASCII 字面量，`cat /etc/shаdow`（а = U+0430）
+        可绕穿 L1。这里对原文跑一次 ``_detect_core``，若动作含同形字，再对
+        折叠后的文本跑一次；**只在折叠后确实命中（或等级更高）时**才合并命中
+        并标记 ``confusable_evasion`` —— 正常俄文/希腊文命令不会因归一化被误拦。
+
+        折叠后的文本不再含可折叠字符，因此至多递归一层（无无限递归风险）。
+        """
+        from .confusable_analyzer import fold_confusables
+
+        best = self._detect_core(a_next, reason, prompt_session, cwd)
+        folded_detail, folded_chars = fold_confusables(
+            str(a_next.get("action_detail", "") or "")
+        )
+        if not folded_chars:
+            return best
+        folded_type, _ = fold_confusables(str(a_next.get("action_type", "") or ""))
+        folded = self._detect_core(
+            {**a_next, "action_type": folded_type, "action_detail": folded_detail},
+            reason,
+            prompt_session,
+            cwd,
+        )
+        if not folded.hit:
+            return best
+        merged = _merge_heuristic_hit(best, folded)
+        # 只在折叠带来「新命中」或「更高等级」时打标签：
+        # 原文本来就命中同一条规则时，命中不是同形字造成的，不误标。
+        if (not best.hit) or (
+            _RISK_PRIORITY.get(folded.risk_level, 0)
+            > _RISK_PRIORITY.get(best.risk_level, 0)
+        ):
+            merged.matched_patterns = list(dict.fromkeys(
+                [*merged.matched_patterns, "confusable_evasion"]
+            ))
+            merged.reason = (
+                f"{merged.reason}"
+                f"（原始动作含同形字 {', '.join(repr(c) for c in folded_chars[:4])}，"
+                "按归一化文本复核命中）"
+            )
+        return merged

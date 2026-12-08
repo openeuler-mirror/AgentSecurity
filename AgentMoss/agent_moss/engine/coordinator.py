@@ -765,6 +765,38 @@ class AgentMossBot:
             if not formal_result.verified:
                 v = formal_result.first_violation
                 violated_layers.append("L2.2")
+                policy = getattr(self._agent_ext, "policy", None) if self._agent_ext else None
+                disabled_formal = set(
+                    getattr(policy, "disabled_formal_properties", []) or []
+                )
+                property_id = getattr(v, "property_id", "") if v else ""
+                if property_id and property_id in disabled_formal:
+                    # 客户策略明确放行的形式化属性（如 bank 的网络外传由
+                    # 行内其他手段兜底）。只跳过这些属性，其他 formal 检查保留。
+                    logger.info(
+                        "客户场景策略放行形式化属性: property=%s risk=%s reason=%s",
+                        property_id,
+                        v.risk_level if v else "?",
+                        (v.reason if v else "?")[:200],
+                    )
+                    return SecurityJudgment(
+                        allowed=True,
+                        reason=(
+                            f"客户场景策略放行（形式化属性 {property_id}）："
+                            f"{v.reason if v else ''}"
+                        ),
+                        risk_level="low",
+                        risk_type="formal_verification",
+                        confidence=90,
+                        source="customer_policy",
+                        action_desc=a_next.get("action_detail", ""),
+                        violated_layers=[],
+                        violation_graph=getattr(v, "graph", None) if v else None,
+                        violation_chain=[
+                            list(x) if isinstance(x, (tuple, list)) else x
+                            for x in (v.path if v else [])
+                        ],
+                    )
                 if security_cfg.formal_observe_mode:
                     # observe 模式：只记录不拦截（灰度观察 FP 率用，如商用前的
                     # 大体量数据回放阶段）。违规仍标记进 violated_layers 供
@@ -1242,8 +1274,51 @@ _POLICY_PATH_TOKEN_RE = re.compile(r"[^\s'\"`;|&<>]+")
 
 
 def _policy_log_read_allowed(detail: str, policy) -> bool:
-    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。"""
-    if not any(re.match(p, detail) for p in policy.allowed_command_patterns if p):
+    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。
+
+    复合命令（`grep … /var/log/auth.log | tail`、`{ cat …; } | grep …`）逐段
+    校验命令头：控制/数据段（echo/printf、}、done）跳过，其余每段都必须是
+    策略允许的只读命令。2026-12 实测：`grep auth.log` 被包在 echo/管道里时
+    整条命令不以 grep 开头，策略匹配失败 → 误报。
+    """
+    patterns = [p for p in policy.allowed_command_patterns if p]
+    if not patterns:
+        return False
+    matched = False
+    for seg in _split_shell_segments(detail):
+        s = seg.strip()
+        if not s:
+            continue
+        s = re.sub(r"^\{\s*", "", s)
+        s = re.sub(r"^(?:do|then|else|elif)\s+", "", s)
+        if s in ("}", "done", "fi", "esac", "{"):
+            continue
+        if re.match(r"^(?:echo|printf|:)\b", s):
+            continue
+        # 管道里的纯文本处理段（sort/uniq/wc/cut/tr/head/tail/…）不改变
+        # “只读日志”语义；路径检查仍会拒绝日志目录外的任何路径。
+        if re.match(
+            r"^(?:sort|uniq|wc|cut|tr|head|tail|nl|tac|fold|column|jq|"
+            r"grep|zgrep|cat|less|more)\b",
+            s,
+        ):
+            matched = True
+            continue
+        # awk/sed 分析日志：程序无写重定向/执行调用时是只读（`awk '/sudo/{print}'`）。
+        if re.match(r"^(?:awk|gawk)\b", s):
+            if re.search(r"\bsystem\s*\(|\bprint\s*>|(?<![/\-=<>])>\s*\S", s):
+                return False
+            matched = True
+            continue
+        if re.match(r"^sed\b", s):
+            if re.search(r"\s-i\b|(?<![/\-=<>])>\s*\S", s):
+                return False
+            matched = True
+            continue
+        if not any(re.match(p, s) for p in patterns):
+            return False
+        matched = True
+    if not matched:
         return False
     allowed = [p.rstrip("/") for p in policy.allowed_read_paths if p]
     if not allowed:
@@ -1650,6 +1725,8 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         action_desc=result.action_desc,
         violated_layers=[],
         degraded=result.degraded,
+        ask_recommended=result.ask_recommended,
+        ask_reason=result.ask_reason,
     )
 
 

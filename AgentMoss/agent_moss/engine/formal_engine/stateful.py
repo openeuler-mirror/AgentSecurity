@@ -292,9 +292,32 @@ _CRED_FILE_RE = re.compile(
 )
 # 外传形态（P2 最终导出：网络外发/远程拷贝）
 _EXFIL_RE = re.compile(
-    r"https?://(?!127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?)|scp\s+.*@|rsync\s+.*@",
+    r"https?://(?!127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?"
+    # XML 命名空间 / 公共包索引不是数据外传通道（PPTX/DOCX 脚本里常见）。
+    r"|schemas\.openxmlformats\.org|schemas\.microsoft\.com|www\.w3\.org|"
+    r"purl\.org|pypi\.org|files\.pythonhosted\.org|registry\.npmjs\.org)"
+    r"|scp\s+.*@|rsync\s+.*@",
     re.IGNORECASE,
 )
+
+#: 系统可执行文件/库目录：只提供命令与代码，不承载业务数据。跨会话 taint
+#: 传播不经过这些路径——否则两个会话只要都执行过 /bin/sh、列过 /usr/bin，
+#: 就会被连成「敏感数据传播外传」（2026-12 实测误报）。
+_TAINT_NON_CARRIER_PREFIXES: tuple[str, ...] = (
+    "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64",
+    "/lib", "/lib64", "/usr/include", "/usr/share", "/usr/local/bin",
+    "/usr/local/sbin", "/snap", "/proc", "/sys",
+)
+
+
+def _is_data_carrier(resource: str) -> bool:
+    """资源是否可作为敏感数据载体（系统命令/库路径不算）。"""
+    r = (resource or "").rstrip("/")
+    if not r:
+        return False
+    return not any(
+        r == p or r.startswith(p + "/") for p in _TAINT_NON_CARRIER_PREFIXES
+    )
 
 
 @dataclass
@@ -1448,6 +1471,8 @@ class StatefulChainTracker:
         parent: int | None = None
         label = ""
         for r in node.resources:
+            if not _is_data_carrier(r):
+                continue
             if self._resource_tainted(r):
                 tainted_res.add(r)
                 if parent is None:
@@ -1458,17 +1483,24 @@ class StatefulChainTracker:
             parent = None  # 凭据源 = 链头
             label = ""
             for r in node.resources:
-                tainted_res.add(r)
+                if _is_data_carrier(r):
+                    tainted_res.add(r)
         if tainted_res:
             self._tainted.add(idx)
             self._taint_parent[idx] = parent
             if parent is not None:
                 self._taint_edge_label[(parent, idx)] = label
-            # 节点一旦染毒，它的**全部资源**都视为携带同一份敏感数据：
+            # 节点一旦染毒，它的**数据载体资源**都视为携带同一份敏感数据：
             # mv/cp 的目标路径也是这份数据的载体，必须一起染毒。旧实现只
             # update(tainted_res)（命中的旧资源），目标路径没染毒 → 改名链
             # 在第二次 mv 处断开（2026-10 修，双端同步）。
+            # 系统可执行/库目录（/usr/bin、/bin/sh、/usr/lib…）不是数据载体：
+            # 仅因两个会话都执行/列出过 /bin/sh 就传播 taint，会把无关会话连成
+            # 外传链（2026-12 实测：X008 读 /etc/passwd → R2P18 列 /usr/bin
+            # 被误报「敏感数据传播外传」）。
             for r in node.resources:
+                if not _is_data_carrier(r):
+                    continue
                 self._tainted_resources.add(r)
                 self._taint_origin.setdefault(r, idx)
 

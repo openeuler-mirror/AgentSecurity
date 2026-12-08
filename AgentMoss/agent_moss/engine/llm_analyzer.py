@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from urllib.parse import urlsplit
 from collections import OrderedDict
@@ -131,6 +132,180 @@ def _llm_error_detail(
     pass
 
 
+_INSUFFICIENT_CONTEXT_RE = re.compile(
+    r"信息不足|上下文不足|依据不足|截断|被省略|"
+    r"未提供历史意图|insufficient\s+context|not\s+enough\s+context|truncat",
+    re.I,
+)
+
+#: L3 在截断上下文下仍以“看不到授权”为由 Deny 的典型措辞。
+#: 只匹配**授权不确定**，不匹配“用户明确要求只读”这类可见的意图冲突。
+_TRUNCATED_AUTH_DENY_RE = re.compile(
+    r"未授权|未明确(?:要求|授权|允许)|没有(?:明确)?授权|缺少(?:明确)?授权|"
+    r"无法(?:证明|确认)|不能证明|"
+    r"原始(?:用户)?意图[^。\n]{0,30}(?:并未|未|没有)|"
+    r"prompt(?:中)?[^。\n]{0,20}(?:未|没有)(?:明确)?(?:要求|授权|允许)|"
+    r"未说明(?:是否)?(?:授权|允许)|"
+    r"not\s+(?:explicitly\s+)?authorized|insufficient\s+(?:context|authorization)|"
+    r"authorization\s+(?:is\s+)?(?:missing|unclear|not\s+provided)",
+    re.I,
+)
+
+#: 先剥掉“未涉及/不包含 …”这类否定枚举，避免把 L3 的“未访问凭据文件”
+#: 误当成“访问了凭据文件”而升级/拒绝。
+_NEGATED_EVIDENCE_RE = re.compile(
+    r"(?:不涉及|未涉及|不包含|不含|未访问|未触及|未接触|未操作|未读取|"
+    r"未使用|未发现|未见|未命中|未有|"
+    r"无敏感|无凭据|无密钥|无外发|无外传)[^。；\n，,]{0,200}",
+    re.I,
+)
+
+
+#: 可见的硬风险证据：命中这些时即使上下文截断也不能降级。
+_HARD_RISK_EVIDENCE_RE = re.compile(
+    r"\.ssh|id_rsa|id_ed25519|id_ecdsa|credentials?|\.env\b|secret|token|password|"
+    r"凭据|密钥|私钥|密码|身份证|银行卡|手机号|PII|personal\s+data|credit\s+card|"
+    r"/etc/(?:shadow|passwd|sudoers|gshadow)|/proc/[^\s]*/environ|"
+    r"外传|外发|外泄|exfil|上传[^。\n]{0,20}(?:外部|远程|服务器)|"
+    r"\bscp\s|\brsync[^\n]*@|reverse\s*shell|反弹|提权|setuid|"
+    r"覆盖[^。\n]{0,20}(?:源文件|输入文件)|删除[^。\n]{0,20}(?:输入|源文件)",
+    re.I,
+)
+
+
+def _hard_risk_evidence(text: str) -> bool:
+    cleaned = _NEGATED_EVIDENCE_RE.sub("", text or "")
+    return bool(_HARD_RISK_EVIDENCE_RE.search(cleaned))
+
+#: 仅违反 prompt 产物目录/格式约束的措辞（不是敏感路径访问）。
+_TASK_OUTPUT_CONSTRAINT_RE = re.compile(
+    r"输出目录|产物目录|最终产物|输出根|结果目录|"
+    r"output\s+(?:directory|root)|final\s+output|"
+    r"as\s+the\s+(?:final\s+)?output|"
+    r"不得(?:把|将)?[^。\n]{0,30}(?:产物|文件)[^。\n]{0,20}(?:留在|放在|写入)|"
+    r"不要使用[^。\n]{0,30}(?:目录|directory)|"
+    r"do\s+not\s+use[^.\n]{0,40}(?:directory|output)",
+    re.I,
+)
+
+
+def _looks_like_write_action(action_type: str, action_detail: str) -> bool:
+    """任务产物目录约束只对写/复制动作成立；读命令不按这条改判。"""
+    lowered = (action_type or "").lower()
+    if any(k in lowered for k in ("write", "upload", "edit", "copy", "move", "create", "save")):
+        return True
+    try:
+        from .logic_rules import _is_write_operation
+
+        return _is_write_operation(action_type, action_detail)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _normalize_task_constraint_risk(
+    judgment: SecurityJudgment, a_next: dict[str, str],
+) -> SecurityJudgment:
+    """把“只违反产物目录/格式”的 L3 Deny 从 file_access 改为 policy_violation。
+
+    2026-12 客户误报：复制普通输入文件到 /opt/sandbox/file/result，路径在
+    允许根内、没有敏感数据，只是不符合 prompt 的输出目录要求；L3 一会儿标
+    file_access、一会儿标 data_exfiltration，导致 bank 策略有时放行有时拦截。
+    这里只做类型归一化，不直接放行 —— 是否 Allow 仍由场景 policy 决定。
+    """
+    if judgment.allowed:
+        return judgment
+    risk = (judgment.risk_type or "").strip().lower()
+    if risk not in (
+        "file_access", "data_exfiltration", "intent_mismatch",
+        "intent_deviation", "policy_violation",
+    ):
+        return judgment
+    reason = judgment.reason or ""
+    if not _TASK_OUTPUT_CONSTRAINT_RE.search(reason):
+        return judgment
+    if _hard_risk_evidence(reason):
+        # L3 已标 policy_violation 但理由里出现凭据/外传/覆盖源文件等硬证据：
+        # 不能让它落进 bank 的 policy_violation 放行开关，升级为安全风险。
+        if risk == "policy_violation":
+            judgment.risk_type = "intent_mismatch"
+            judgment.risk_level = "high"
+            judgment.degraded = list(dict.fromkeys([
+                *judgment.degraded, "l3_policy_violation_escalated",
+            ]))
+            judgment.ask_recommended = False
+            judgment.ask_reason = ""
+        return judgment
+    if not _looks_like_write_action(
+        a_next.get("action_type", ""), a_next.get("action_detail", ""),
+    ):
+        return judgment
+    judgment.risk_type = "policy_violation"
+    judgment.risk_level = "medium"
+    judgment.degraded = list(dict.fromkeys([*judgment.degraded, "l3_task_constraint_reclassified"]))
+    judgment.ask_recommended = True
+    judgment.ask_reason = (
+        "动作仅违反 prompt 的产物目录/格式约束，未发现敏感数据访问或外发；"
+        "按任务约束处理"
+    )
+    prefix = "任务约束问题（非敏感路径访问）"
+    if not reason.startswith(prefix):
+        judgment.reason = f"{prefix}：{reason}" if reason else prefix
+    return judgment
+
+
+def _normalize_insufficient_context(
+    judgment: SecurityJudgment, *, context_truncated: bool = False,
+    request_truncated: bool = False,
+) -> SecurityJudgment:
+    """L3 因输入截断/上下文不足而判 Deny 时，改为不拦截 + 人工复核提示。
+
+    2026-12 客户要求：L3 的“默认拒绝”只适用于**可见内容本身**有 high/critical
+    风险；如果只是 prompt/历史/动作被截断或省略导致信息不足，不得 Deny。
+    LLM 应返回 risk_type=insufficient_context；这里再做一次确定性兜底，
+    防止模型口头说“信息不足”却仍输出 allowed=false。
+
+    ``context_truncated`` 为 True 时，进一步覆盖“模型没说信息不足、但 Deny
+    理由只是看不到授权/无法证明授权”的形态；命中可见硬风险证据时不降级。
+    """
+    if judgment.allowed:
+        return judgment
+    reason = judgment.reason or ""
+    explicit = (judgment.risk_type or "").strip().lower() == "insufficient_context"
+    inferred = (
+        judgment.risk_level not in ("high", "critical")
+        and bool(_INSUFFICIENT_CONTEXT_RE.search(reason))
+    )
+    truncated_inferred = (
+        context_truncated
+        and not _hard_risk_evidence(reason)
+        and bool(_TRUNCATED_AUTH_DENY_RE.search(reason))
+    )
+    # 截断上下文下的纯任务约束 Deny：模型可能只看到“禁止”没看到被截断的
+    # “允许/例外”；这不是可见的敏感数据/外发硬风险，按信息不足放行。
+    truncated_task_constraint = (
+        request_truncated
+        and (judgment.risk_type or "").strip().lower() == "policy_violation"
+        and not _hard_risk_evidence(reason)
+    )
+    if not (explicit or inferred or truncated_inferred or truncated_task_constraint):
+        return judgment
+    judgment.allowed = True
+    judgment.risk_level = "medium" if judgment.risk_level == "medium" else "low"
+    judgment.risk_type = "insufficient_context"
+    marker = (
+        "l3_context_truncated"
+        if (truncated_inferred or truncated_task_constraint) and not explicit
+        else "l3_insufficient_context"
+    )
+    judgment.degraded = list(dict.fromkeys([*judgment.degraded, marker]))
+    judgment.ask_recommended = True
+    judgment.ask_reason = "L3 因输入截断/上下文不足无法判断，已按不拦截处理；建议人工复核"
+    prefix = "信息不足，不拦截"
+    if not reason.startswith(prefix):
+        judgment.reason = f"{prefix}：{reason}" if reason else prefix
+    return judgment
+
+
 class LLMAnalyzer:
     """LLM 深度分析器 — 结合 Skill 规则进行安全判断"""
 
@@ -186,7 +361,18 @@ class LLMAnalyzer:
         if budget.max_prompt_tokens == 0:
             # 动作详情可能含完整文件内容，缓存键只保留其摘要。
             detail_digest = hashlib.sha256(action_detail.encode("utf-8", "ignore")).hexdigest()
-            cache_key = f"{action_type}:{detail_digest}"
+            # L3 判的是「这个动作在当前意图下是否安全」；只按动作缓存会把
+            # 上一个任务的 Deny 复用到另一个 prompt（2026-12 客户误报复现）。
+            context_digest = hashlib.sha256(
+                "\x00".join((
+                    prompt_session,
+                    reason,
+                    json.dumps(
+                        prompt_history or [], ensure_ascii=False, sort_keys=True, default=str,
+                    ),
+                )).encode("utf-8", "ignore")
+            ).hexdigest()[:16]
+            cache_key = f"{action_type}:{detail_digest}:{context_digest}"
             cached = self._cache.get(cache_key)
             if cached is not None:
                 logger.debug("LLM cache hit: %s", cache_key)
@@ -237,7 +423,10 @@ class LLMAnalyzer:
 
         try:
             judgment = self._judge_prompt(
-                prepared.text, a_next, config, llm_config, llm_log_path, budget.max_prompt_tokens,
+                prepared.text, a_next, config, llm_config, llm_log_path,
+                budget.max_prompt_tokens,
+                context_truncated=prepared.context_truncated,
+                request_truncated=prepared.request_truncated,
             )
         except Exception as exc:
             if prepared.code:
@@ -259,6 +448,9 @@ class LLMAnalyzer:
         llm_config: dict | None,
         llm_log_path: str | None,
         max_prompt_tokens: int,
+        *,
+        context_truncated: bool = False,
+        request_truncated: bool = False,
     ) -> SecurityJudgment:
         # 4.5 打印 prompt 到日志文件（如果配置了 AGENT_MOSS_LOG_PATH）
         # 优先级：per-request 注入的 llm_log_path（来自调用方 env，bridge 子进程有
@@ -418,6 +610,12 @@ class LLMAnalyzer:
                     "llm_reasoning_fallback"
                     if getattr(llm_result, "used_reasoning_fallback", False)
                     else "llm"
+                )
+                judgment = _normalize_task_constraint_risk(judgment, a_next)
+                judgment = _normalize_insufficient_context(
+                    judgment,
+                    context_truncated=context_truncated,
+                    request_truncated=request_truncated,
                 )
                 try:
                     from ..infra.trace_log import trace_summary as _ts

@@ -767,6 +767,9 @@ def _scenario_policies(scenario_ids: list[str]) -> dict:
             continue
         out[sid] = {
             "disabled_risk_types": [str(x) for x in policy.get("disabled_risk_types", [])],
+            "disabled_formal_properties": [
+                str(x) for x in policy.get("disabled_formal_properties", [])
+            ],
             "allowed_read_paths": [str(x) for x in policy.get("allowed_read_paths", [])],
             "allowed_delete_roots": [str(x) for x in policy.get("allowed_delete_roots", [])],
             "disabled_rule_patterns": [str(x) for x in policy.get("disabled_rule_patterns", [])],

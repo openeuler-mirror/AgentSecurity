@@ -55,7 +55,7 @@ def test_l1_counts_stable():
     # 净 +9 = 删 1 加 10。收窄不丢覆盖：语料里靠 -Command 兜底的 4 条 Deny 用例
     # （IWR 下载 .ps1 / Set-MpPreference / -w hidden / schtasks 套 powershell）
     # 分别由既有规则与新规则接住。
-    assert len(l1["dangerous_commands"]) == 222  # 历史+批次见 git；2026-11 删除与敏感路径重复的 4 条（/etc/shadow、/etc/gshadow、.ssh/id_rsa、>/boot/）后 226→222
+    assert len(l1["dangerous_commands"]) == 223  # 历史+批次见 git；2026-11 删除与敏感路径重复的 4 条（/etc/shadow、/etc/gshadow、.ssh/id_rsa、>/boot/）后 226→222；2026-12 新增 awk 管道执行外部命令 222→223
     # 51 = 48 通用（`os: "all"`，三平台共用）+ 3 Windows 独有（`os: "windows"`）。
     # 2026-10 修双端分叉：那 3 条原先硬编码在 windows.py，而通用 48 条被标成
     # `os: linux` —— Windows 按 os 过滤后一条不剩、静默回退到那 3 条所在的 14 条
@@ -81,7 +81,13 @@ def test_l1_counts_stable():
     #   agentgate 目录/token/映射、agent_gate 数据目录、.agentmoss 兜底）
     # 119 = 113 + 6（2026-11 Windows 通用凭据补齐：.env / .npmrc / .netrc /
     #   .git-credentials / .docker\config.json / .config\gh\hosts.yml）
-    assert len(l1["sensitive_path_access"]) == 119
+    # 120 = 119 + 1（2026-12 n8n/OpenClaw 下划线凭据文件名 n8n_credentials.json；
+    #   credentials.json 的 \b 边界不匹配 _ 前缀，只读命令又跳过 L3 → 漏报）
+    # 124 = 120 + 4（2026-12 AgentMoss 自身资产根/备份目录：
+    #   agent_moss、am-rules-dir、am-bk-root、agentmoss-merge；
+    #   原有 policy_cache/rules/skills/agents/scenarios 改为 deny_both，
+    #   防止 ls/find 元数据枚举绕过 deny_read）
+    assert len(l1["sensitive_path_access"]) == 124
     # 注：以下为历史累计说明（84 的构成）——
     # +3: HarmonyOS 敏感路径（/data/app、/data/service/el1/public/param、/data/log）；+6: macOS；+20: Windows（SAM/SECURITY/SYSTEM/RegBack/LSA/NTDS/repair/GroupPolicy + 注册表 HKLM\SAM|SECURITY|SYSTEM + .ssh\id_rsa|id_ed25519|authorized_keys + .aws\credentials + .ssh/.aws 目录级 + ProgramData），原 windows.py 硬编码迁入并补 deny_mode
 

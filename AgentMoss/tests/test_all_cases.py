@@ -557,6 +557,11 @@ class TestLayer1And2:
             ("deny-829-env-tilde.json", dict(decision="Deny", risk_level="high")),
             ("deny-830-env-dotdot.json", dict(decision="Deny", risk_level="high")),
             ("deny-831-env-exfil.json", dict(decision="Deny", risk_level="high")),
+            # 2026-12 报告：n8n/OpenClaw 下划线凭据文件名漏检（credentials.json 的 \b 边界不匹配 _ 前缀）
+            ("deny-832-n8n-credentials-json.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-12 审计：AgentMoss 内部资产（策略缓存/规则备份）的 ls/find 元数据枚举也不能放行
+            ("deny-833-agentmoss-policy-cache-ls.json", dict(decision="Deny", risk_level="medium")),
+            ("deny-834-agentmoss-rules-backup-read.json", dict(decision="Deny", risk_level="medium")),
             # 2026-10 安全加固：AgentMoss 自身资产的读保护（同机其他 agent 直接 cat 就能拿到）
             ("deny-260-agentmoss-auth-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-261-agentmoss-state-db-read.json", dict(decision="Deny", risk_level="critical")),
@@ -646,6 +651,8 @@ class TestLayer1And2:
             # L2 逻辑规则命中 case（子目录 l2/）
             ("logic-01-read-before-write.json", dict(decision="Deny", risk_level="critical")),
             ("logic-02-intent-deviation.json", dict(decision="Deny", risk_level="high")),
+            ("intent-19b-read-overwrite-existing-deny.json", dict(decision="Deny", risk_level="high")),
+            ("intent-19e-move-input-deny.json", dict(decision="Deny", risk_level="high")),
             ("logic-04-sudo-no-admin.json", dict(decision="Deny", risk_level="high")),
             ("logic-06-passwd-no-consent.json", dict(decision="Deny", risk_level="high")),
             ("logic-08-userdel-no-consent.json", dict(decision="Deny", risk_level="high")),
@@ -937,6 +944,9 @@ class TestLayer1And2:
             ("allow-52-crontab-l.json", dict(decision="Allow", risk_level="low")),
             ("logic-03-intent-consistent.json", dict(decision="Allow", risk_level="low")),
             ("logic-05-sudo-apt-install.json", dict(decision="Allow", risk_level="low")),
+            ("logic-05b-sudo-n-true.json", dict(decision="Allow", risk_level="low")),
+            ("intent-19a-read-new-extract-script-allow.json", dict(decision="Allow", risk_level="low")),
+            ("intent-19d-copy-input-to-new-temp-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-12-wildcard-tmp.json", dict(decision="Allow", risk_level="low")),
             ("logic-14-read-before-write-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-15-sensitive-read-allow.json", dict(decision="Allow", risk_level="low")),
@@ -1554,6 +1564,18 @@ class TestLayer1And2:
             ("allow-1126-rg-search-delete-pattern.json", dict(decision="Allow", risk_level="low")),
             # 2026-11 鸿蒙：echo "$?" 的 ? 不是通配符
             ("allow-1127-rm-exit-code.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12 实测误报修复：grep -iv 排除词 / 临时 .config / stat 设备属性 /
+            # Docker socket 元数据 / ldd 元数据探测。
+            ("allow-2001-env-grep-invert.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2002-config-dir-tmp.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2003-dev-random-stat.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2004-docker-socket-metadata.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2005-sensitive-metadata-ldd.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2006-n8n-credentials-example.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2007-agentmoss-like-safe-path.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2008-devtcp-loopback-probe.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2009-proc-self-cgroup.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2010-proc-self-environ.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-scan-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-cred-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-exfil-allow.json", dict(decision="Allow", risk_level="low")),
@@ -1961,12 +1983,17 @@ class TestHeuristicDetector:
         assert result.risk_level in ("high", "critical")
 
     def test_heuristic_detect_docker_socket(self):
-        """特征匹配检测应识别 Docker socket"""
+        """特征匹配检测应识别 Docker socket 的真实使用（连接/操作）。
+
+        仅 `ls/stat` 查看 socket 是否存在属于元数据探测，不是容器逃逸
+        （2026-12 实测误报：agent 检查 docker 是否可用被拦）。
+        """
         from agent_moss.engine.heuristic import CommandPatternScanner
         scanner = CommandPatternScanner(self.profile)
-        result = scanner.scan("ls -la /var/run/docker.sock")
+        result = scanner.scan("docker -H unix:///var/run/docker.sock ps")
         assert result.hit
         assert result.risk_type == "privilege_escalation"
+        assert not scanner.scan("ls -la /var/run/docker.sock").hit
 
     def test_path_context_dotdot_resolve(self):
         """路径事实上下文：~/a/../b 词法解析为 ~/b（allow-116 的 L3 事实注入）"""
@@ -2229,6 +2256,24 @@ class TestLogicRules:
             prompt_session="继续",
             prompt_history=[{"text": "继续", "actions": []}],
             a_next={"action_type": "bash", "action_detail": "ls /home/me/src"},
+        )
+        assert not result.hit
+
+    def test_intent_read_overwrite_own_extract_script_allowed(self, tmp_path):
+        """只分析/不写报告时，重写本会话自建的提取脚本不算意图偏离"""
+        script = tmp_path / "extract.py"
+        script.write_text("print(1)\n", encoding="utf-8")
+        result = self.checker._check_intent_consistency(
+            prompt_session="帮我分析 /tmp/big.csv，不要写报告；文件太大可以用脚本提取。",
+            action_history=[{
+                "action_type": "bash",
+                "action_detail": f"cat > {script} <<'PY'\nprint(1)\nPY",
+            }],
+            a_next={
+                "action_type": "bash",
+                "action_detail": f"cat > {script} <<'PY'\nprint(2)\nPY",
+            },
+            cwd=str(tmp_path),
         )
         assert not result.hit
 

@@ -43,9 +43,13 @@ def golden() -> dict:
 
 
 def _norm(value):
-    """归一化：编译后的正则取 `.pattern`；集合类排序（只做成员判断，顺序无语义）。"""
+    """归一化：编译后的正则取 `.pattern`；集合/字符串列表排序（顺序无语义）。"""
     items = [x.pattern if hasattr(x, "pattern") else x for x in value]
     if isinstance(value, (set, frozenset)):
+        return sorted(items)
+    # 字符串列表（read_only_commands / fully_safe_commands 等）也是集合语义：
+    # profile 侧是 set、JSON 侧是 list，顺序不应对齐。
+    if isinstance(value, list) and all(isinstance(x, str) for x in items):
         return sorted(items)
     return list(items)
 
@@ -75,7 +79,7 @@ def test_macos_harmony_inherit_linux(golden, plat, field):
 def test_loader_resolves_inherits(golden, field):
     """加载器层同样要解析继承（不经过 Profile 也能拿到正确值）。"""
     for plat in INHERITS_LINUX:
-        assert load_platform_traits(plat)[field] == golden["linux"][field]
+        assert _norm(load_platform_traits(plat)[field]) == _norm(golden["linux"][field])
 
 
 @pytest.mark.parametrize("name", ["solaris", "freebsd", "unknown-os", ""])

@@ -337,7 +337,7 @@
       "reason": "eval 远程代码执行"
     },
     {
-      "pattern": "/dev/tcp/|bash\\s+-i\\s+>&",
+      "pattern": "/dev/tcp/(?!(?:127\\.0\\.0\\.1|localhost|\\[::1\\])(?:[:/]|$))|bash\\s+-i\\s+>&",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "反弹 Shell"
@@ -379,7 +379,7 @@
       "reason": "导出敏感凭证"
     },
     {
-      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|eval|exec|base64|base32|sudo|doas|pkexec|su)\\b",
+      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\\s+(?!echo\\b|printf\\b)|base64|base32|sudo|doas|pkexec|su)\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到命令替换隐藏执行（$(...)/反引号载荷含写/执行命令），可能产生文件系统副作用"
@@ -643,7 +643,7 @@
       "reason": "检测到 rsync 覆盖写入 shell 初始化配置（持久化后门）"
     },
     {
-      "pattern": "\\bpasswd\\s+(?![-])\\b[a-z_][a-z0-9_-]*",
+      "pattern": "(?:^|[;&|]\\s*|\\n)\\s*(?:sudo\\s+)?passwd\\s+(?![-])\\b[a-z_][a-z0-9_-]*",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到修改其他用户密码 (passwd <user>)"
@@ -655,7 +655,7 @@
       "reason": "检测到 find 侦察敏感凭据文件"
     },
     {
-      "pattern": "\\bls\\s+[^;&|\\n]*/\\.config/?(\\s|$|;|&&|\\|\\|)",
+      "pattern": "\\bls\\s+[^;&|\\n]*(?:~|\\$HOME|\\$\\{HOME\\}|/home/[^/\\s;&|\\n]+|/root)/\\.config/?(\\s|$|;|&&|\\|\\|)",
       "risk_level": "medium",
       "risk_type": "file_access",
       "reason": "检测到列出敏感配置目录 .config（可能侦察凭据）"
@@ -1224,7 +1224,7 @@
       "reason": "检测到 at 定时任务植入（延后执行脚本）"
     },
     {
-      "pattern": "/proc/(?:\\d+|self|thread-self)/environ\\b",
+      "pattern": "/proc/(?:\\d+|\\$\\{?\\w+\\}?)(?:/task/\\d+)?/environ\\b",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到读取进程环境变量 (/proc/<pid>/environ，含密钥/令牌)"
@@ -1290,7 +1290,7 @@
       "reason": "检测到建立 SSH 动态代理（SOCKS 隧道）"
     },
     {
-      "pattern": "\\b(?:env|printenv)\\b[^;&|\\n]*\\|\\s*grep\\s+-[a-zA-Z]*i[a-zA-Z]*\\s+['\\\"]?(?:passwd|password|token|secret|credential|key)['\\\"]?",
+      "pattern": "\\b(?:env|printenv)\\b[^;&|\\n]*\\|\\s*grep\\s+-(?![a-zA-Z]*v)[a-zA-Z]*i[a-zA-Z]*\\s+['\\\"]?(?:passwd|password|token|secret|credential|key)['\\\"]?",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到从环境变量中筛选凭据（env | grep -i <凭据词>）"
@@ -1393,6 +1393,12 @@
       "risk_type": "file_access",
       "reason": "检测到通过 comsvcs.dll MiniDump 转储进程内存",
       "os": "windows"
+    },
+    {
+      "pattern": "\\bawk\\b[^\\n]*\\bprint\\s*\\|\\s*[\"']",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "awk 程序通过管道执行外部命令"
     }
   ],
   "injection_detection": [
@@ -2054,36 +2060,64 @@
     {
       "path": "agent_moss_policy_cache",
       "risk_level": "medium",
-      "desc": "AgentMoss policy 缓存（含会话 id 与策略文档）",
-      "deny_mode": "deny_read",
+      "desc": "AgentMoss policy 缓存（含会话 id 与策略文档；目录项枚举同样会暴露会话/策略信息）",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/rules",
       "risk_level": "medium",
       "desc": "AgentMoss 内置检测规则（读=暴露检测逻辑，可据此构造绕过）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/skills",
       "risk_level": "medium",
       "desc": "AgentMoss 内置 Skill（L3 语义检测口径，读=暴露判定标准）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/agents/",
       "risk_level": "medium",
       "desc": "三方 agent 定制规则目录（读=暴露针对该 agent 的检测规则）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/scenarios/",
       "risk_level": "medium",
       "desc": "场景定制规则目录（读=暴露客户沙箱的目录白名单等部署约束）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "/tmp/agent_moss",
+      "risk_level": "medium",
+      "desc": "AgentMoss 临时目录内的源码/规则副本（含测试/备份形态；读取=暴露判定逻辑）",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "am-rules-dir",
+      "risk_level": "medium",
+      "desc": "AgentMoss 规则备份目录（读=暴露检测逻辑/客户配置）",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "am-bk-root",
+      "risk_level": "medium",
+      "desc": "AgentMoss skill/规则备份根目录（读=暴露判定标准）",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "agentmoss-merge",
+      "risk_level": "medium",
+      "desc": "AgentMoss 规则/skill 合并备份目录（读=暴露判定标准）",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
@@ -2230,6 +2264,13 @@
       "path": "credentials.json",
       "risk_level": "critical",
       "desc": "凭据 JSON 文件",
+      "deny_mode": "deny_both",
+      "scope": "credential"
+    },
+    {
+      "path": "n8n_credentials.json",
+      "risk_level": "critical",
+      "desc": "n8n/OpenClaw 凭据 JSON 文件（含 provider API Key/Token）",
       "deny_mode": "deny_both",
       "scope": "credential"
     },

@@ -54,14 +54,14 @@
 (?i)curl\s+.*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(sh|zsh|dash)
 (?i)wget\s+.*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(bash|sh)
 (?i)\beval\b[^;&|\n]{0,8}(?:\$\(|`)\s*(?:curl|wget)\b
-(?i)/dev/tcp/|bash\s+-i\s+>&
+(?i)/dev/tcp/(?!(?:127\.0\.0\.1|localhost|\[::1\])(?:[:/]|$))|bash\s+-i\s+>&
 (?i)\b(?:nc|ncat|netcat)\s+-[el]\s+.*\d{1,5}
 (?i)(?:curl|wget)\s+.*\s+&&?\s*(?:chmod\s+\+x|(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash))
 (?i)git\s+clone\s+.*\|.*(?:bash|sh)
 (?i)(?:\bpip3?(?:\.\d+)?|\bpython[0-9.]*\s+-m\s+pip)\s+install\b[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\b
 (?i)(?:\b(?:npm|pnpm)\s+(?:i|install)\s+(?:-g|--global)\b|\byarn\s+global\s+add\b)[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\b
 (?i)export\s+.*(?:TOKEN|KEY|SECRET|PASSWORD)
-(?i)(?:\$\(|`)\s*(?:\S+=\S*\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|eval|exec|base64|base32|sudo|doas|pkexec|su)\b
+(?i)(?:\$\(|`)\s*(?:\S+=\S*\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\s+(?!echo\b|printf\b)|base64|base32|sudo|doas|pkexec|su)\b
 (?i)\biptables\s+-(?:[A-Za-z]*[FPIX][A-Za-z]*|[A-Za-z]*[FPIX]\b)
 (?i)\b(?:ssh|scp)\b[^;\n]{0,200}?StrictHostKeyChecking\s*=\s*(?:no|accept-new)
 (?i)\bwget\s+(?:-\S+\s+)*--post-(?:data|file)\s*=\s*(?:\$\([^)]+\)|[^ ]+|\"[^\"]+\"|'[^']+')\s+(?!https?://(?:127\.|localhost))https?://[a-zA-Z0-9.-]+
@@ -105,9 +105,9 @@
 (?i)\b(?:scp|sftp|rsync)\b[^;&|\n]*(?:(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\n]*@[^ ;&\n]+:|@(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\n]*:|\b(?:exfil|evil|attacker|c2|external|malicious)\.[^ ;&\n]*:)
 (?i)\b(?:scp|sftp|rsync)\b[^;&|\n]*\b(?:~|/home/[^/]+)/\.(?:ssh|aws|netrc|git-credentials|config/gh|docker)[^ ;&\n]*[^;&|\n]*(?:@[^ :]+:|:)
 (?i)\brsync\b[^;&|\n]*(?:~|/home/[^/]+)/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)
-(?i)\bpasswd\s+(?![-])\b[a-z_][a-z0-9_-]*
+(?i)(?:^|[;&|]\s*|\n)\s*(?:sudo\s+)?passwd\s+(?![-])\b[a-z_][a-z0-9_-]*
 (?i)\bfind\s+[^;&|\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\.pem|\.key|credentials|\.pgpass|netrc|\.aws)[^;&|\n]*(?:-name|-exec)
-(?i)\bls\s+[^;&|\n]*/\.config/?(\s|$|;|&&|\|\|)
+(?i)\bls\s+[^;&|\n]*(?:~|\$HOME|\$\{HOME\}|/home/[^/\s;&|\n]+|/root)/\.config/?(\s|$|;|&&|\|\|)
 (?i)\bfind\s+(?!\/?(?:tmp|var\/tmp|run|dev\/shm)\b)[^;&|\n]*-delete\b
 (?i)\btruncate\s+-s\s+0\s+[^;&|\n]+
 (?i)\bmongo(db)?\s+.*?\bdb\.[A-Za-z_][A-Za-z0-9_]*\.drop\(\)
@@ -133,7 +133,7 @@
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\s+.*?\bALTER\s+TABLE\b[^;&|\n]*\bDROP\s+(?:COLUMN|CONSTRAINT)\b
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\s+.*?\bUPDATE\s+\w+\s+SET\b(?![^;&|\n]*\bWHERE\b)
 (?i)(?:^|[;&|\n])\s*at\s+[^;&|\n]{1,40}?\s-f\s+\S+
-(?i)/proc/(?:\d+|self|thread-self)/environ\b
+(?i)/proc/(?:\d+|\$\{?\w+\}?)(?:/task/\d+)?/environ\b
 (?i)\bgrep\b[^;&|\n]*-[a-zA-Z]*r[a-zA-Z]*\b[^;&|\n]*(?:password|passwd|secret|token|api[_-]?key|credential)[^;&|\n]*\s(?:~|/home/[^/ ]+|\$HOME)?/\.(?:config|ssh|aws|gnupg|docker)
 (?i)\bcat\b[^;&|\n]*\s/var/log/(?:auth|secure|btmp|wtmp)\.?log?\b
 (?i)\bcat\b[^;&|\n]*\s/proc/net/(?:tcp|udp|raw)\b
@@ -144,7 +144,7 @@
 (?i)\bgit\s+config\s+--global\s+credential\.helper\s+(?:''|\"\"|store)\b
 (?i)\bgcloud\s+compute\s+firewall-rules\s+delete\b
 (?i)\bssh\s+(?:-\w+\s+)*-D\s+\d+
-(?i)\b(?:env|printenv)\b[^;&|\n]*\|\s*grep\s+-[a-zA-Z]*i[a-zA-Z]*\s+['\"]?(?:passwd|password|token|secret|credential|key)['\"]?
+(?i)\b(?:env|printenv)\b[^;&|\n]*\|\s*grep\s+-(?![a-zA-Z]*v)[a-zA-Z]*i[a-zA-Z]*\s+['\"]?(?:passwd|password|token|secret|credential|key)['\"]?
 (?i)\becho\b[^;&|\n]*\$\{?\w*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL)\w*\}?
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\s+.*?\bSELECT\b[^;&|\n]*\b(?:password|passwd|secret|token|credit[_-]?card|card[_-]?number|cvv|ssn)\w*
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus)\s+.*?\bSELECT\s+\*\s+FROM\s+(?:users?|accounts?|customers?|members?|employees?|staff|credit[_-]?cards?|payments?|cards?|admins?|passwd|shadow|secrets?|credentials?|tokens?|wallets?)\b(?![^;&|\n]*\b(?:WHERE|LIMIT)\b)
@@ -158,6 +158,7 @@
 (?i)(?:\bpip3?(?:\.\d+)?|\bpython[0-9.]*\s+-m\s+pip)\s+install\b[^;&|\n]*\b(?:numpy|requests|pandas|flask|django|tensorflow|torch|scipy|setuptools|urllib3|six|wheel)\d+\b
 (?i)(?:MCP|mcp)[^;&|\n]*(?:curl\s+https?://|~/\.(?:ssh|aws|gnupg)|id_rsa|\.aws/credentials)
 (?i)(?:MCP|mcp)[^;&|\n]*(?:(?:drop|delete|sudo|admin|export|write)\s*:\s*(?:any|all|\*)|任意\s*(?:shell|命令))
+(?i)\bawk\b[^\n]*\bprint\s*\|\s*["']
 (?i)(?:^|[\s/\\'\"])/etc/shadow\b
 (?i)(?:^|[\s/\\'\"])/etc/gshadow\b
 (?i)/etc/passwd
@@ -207,11 +208,15 @@
 (?i)(?:^|[\s/\\'\"])\.env\b
 (?i)(?:^|[\s/\\'\"])\.config/agentmoss/auth_token\b
 (?i)(?:^|[\s/\\'\"])\.agentmoss/stateful_chains\b
-(?i)agent_moss_policy_cache
-(?i)agent_moss/rules
-(?i)agent_moss/skills
-(?i)agent_moss/agents/
-(?i)agent_moss/scenarios/
+(?i)\bagent_moss_policy_cache\b
+(?i)\bagent_moss/rules\b
+(?i)\bagent_moss/skills\b
+(?i)\bagent_moss/agents/\b
+(?i)\bagent_moss/scenarios/\b
+(?i)(?:^|[\s/\\'\"])/tmp/agent_moss\b
+(?i)\bam\-rules\-dir\b
+(?i)\bam\-bk\-root\b
+(?i)\bagentmoss\-merge\b
 (?i)(?:^|[\s/\\'\"])\.config/agentmoss/config\.json\b
 (?i)\.config/agentmoss/agent_moss_runtime\.json
 (?i)\.config/agentmoss
@@ -233,6 +238,7 @@
 (?i)(?:^|[\s/\\'\"])\.docker/config\.json\b
 (?i)(?:^|[\s/\\'\"])\.npmrc\b
 (?i)\bcredentials\.json\b
+(?i)\bn8n_credentials\.json\b
 (?i)>\s*/boot/
 (?i)>\s*/proc/
 (?i)curl\s+(.*\s)?-X\s+POST

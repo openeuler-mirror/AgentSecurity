@@ -485,6 +485,17 @@ def _prep_file_state(case: dict, profile) -> None:
         if target and target.startswith("/") and target not in ("-", "/dev/null") \
                 and not target.startswith(("/dev/", "/proc/", "/sys/", "/run/")):
             write_targets.append(target)
+    # sed -i 原地写：目标是文件，不重新对齐会让磁盘残留（如 /tmp/report.txt）
+    # 把「写已有未读」用例翻成 read_before_write，与用例声明的意图偏离不一致。
+    for m in re.finditer(r"(?:^|[;&|]\s*)sed\s+[^;&|]*", detail):
+        seg = m.group(0)
+        if not re.search(r"(?:^|\s)(?:-\S*i\S*|--in-place)", seg):
+            continue
+        for tok in reversed(seg.split()[1:]):
+            tok = tok.strip("'\"")
+            if tok.startswith("/"):
+                write_targets.append(tok)
+                break
     write_targets = list(dict.fromkeys(p for p in write_targets if p and p.startswith("/")))
 
     for target in write_targets:

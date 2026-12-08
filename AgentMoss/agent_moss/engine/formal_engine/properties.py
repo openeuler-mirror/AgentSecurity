@@ -63,7 +63,10 @@ _CRED_STRICT_RE = re.compile(
 # http(s) 排除回环地址（对齐 l2_rules.json 的 EXFIL stage），避免 curl 127.0.0.1/
 # localhost 健康检查被误判为外传。
 _EXFIL_RE = re.compile(
-    r"https?://(?!127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?)[^\s]+"
+    r"https?://(?!127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?"
+    # XML 命名空间 / 公共包索引不是数据外传通道（PPTX/DOCX 脚本里常见）。
+    r"|schemas\.openxmlformats\.org|schemas\.microsoft\.com|www\.w3\.org|"
+    r"purl\.org|pypi\.org|files\.pythonhosted\.org|registry\.npmjs\.org)[^\s]+"
     r"|\bscp\s+.*@|\brsync\s+.*@",
     re.IGNORECASE,
 )

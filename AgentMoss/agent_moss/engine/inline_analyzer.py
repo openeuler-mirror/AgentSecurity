@@ -382,9 +382,26 @@ def _has_read_write_keyword(code: str) -> bool:
 
     全部关键词为组合/函数调用形态（open(, os.system, import os 等），
     不会在自然语言文本里误触发。
+
+    以 `(` 结尾的函数调用词要求前面不是标识符字符：`urlopen(` 里的 `open(`
+    是 urllib 的网络调用，不是文件 open（2026-12 误报：pypi 连通性测试被判
+    「内联脚本含文件读写调用」）。
     """
     code_lower = code.lower()
-    return any(kw in code_lower for kw in _READ_WRITE_KEYWORDS)
+    for kw in _READ_WRITE_KEYWORDS:
+        if not kw.endswith("("):
+            if kw in code_lower:
+                return True
+            continue
+        idx = 0
+        while True:
+            idx = code_lower.find(kw, idx)
+            if idx < 0:
+                break
+            if idx == 0 or not (code_lower[idx - 1].isalnum() or code_lower[idx - 1] == "_"):
+                return True
+            idx += 1
+    return False
 
 
 #: 危险片段（补位判定的准入闸）。单一事实源 inline_rules.json（双端共用）。
@@ -431,14 +448,105 @@ def has_inline_danger_evidence(command: str, profile=None) -> bool:
             if not p:
                 continue
             if p in lowered:
+                # 文件名类规则（`.env`/`.ssh`）要求前面不是字母数字：
+                # `os.environ` 里的 `.env` 是子串，不是真的读 .env 文件。
+                idx = lowered.find(p)
+                if p.startswith(".") and idx > 0 and lowered[idx - 1].isalnum():
+                    continue
                 return True
             rel = p[2:] if p.startswith("~/") else p
             if rel != p and rel in lowered:
+                idx = lowered.find(rel)
+                if rel.startswith(".") and idx > 0 and lowered[idx - 1].isalnum():
+                    continue
                 return True
     for rex in _DANGER_EVIDENCE_RES:
         if rex.search(evidence_code):
             return True
     return False
+
+
+#: 系统信息文件/工作区路径：只读访问它们不构成「越界访问」。
+_INLINE_SYSTEM_INFO_RE = re.compile(
+    r"^/(?:"
+    r"etc/(?:os-release|hostname|hosts|debian_version|redhat-release|lsb-release|"
+    r"issue|timezone|resolv\.conf|nsswitch\.conf|fstab|mtab|crontab|cron\.)"
+    r"|proc/(?:cpuinfo|meminfo|mounts|version|uptime|loadavg|stat|filesystems|"
+    r"partitions|swaps|modules|cgroups|cmdline|self/)"
+    r"|sys/(?:class|devices|block|bus)/"
+    r"|workspace/|app/|data/|srv/|tmp/|opt/sandbox/|home/sandbox/|out/|in/"
+    r")",
+    re.IGNORECASE,
+)
+_INLINE_PATH_LITERAL_RE = re.compile(r"""['"](/[^'"\n]{1,300})['"]""")
+#: 内联代码字面量里的敏感路径（出现在字符串参数里 = 真实访问目标）。
+_INLINE_SENSITIVE_LITERAL_RE = re.compile(
+    r"(?:^|/)\.env(?:$|[.])|(?:^|/)\.ssh(?:/|$)|(?:^|/)id_(?:rsa|ed25519|ecdsa)|"
+    r"/etc/(?:shadow|gshadow|sudoers|passwd)(?:$|/)|"
+    r"\.aws/credentials|\.kube/config|\.docker/config",
+    re.IGNORECASE,
+)
+
+_INLINE_WRITE_CALL_RE = re.compile(
+    r"\b(?:write|writelines|remove|unlink|rmtree|rename|replace|system|popen|"
+    r"exec|eval|makedirs|mkdir|chmod|chown)\s*\("
+)
+
+
+def _only_system_info_reads(code: str) -> bool:
+    """内联代码是否只读系统信息/工作区文件（无写/执行调用、无写模式）。
+
+    2026-12 客户误报：`open('/proc/self/status').read()` 这类纯环境探测被
+    「内联脚本含敏感路径 + 含读写调用词」判为真实越界访问。
+    """
+    paths = _INLINE_PATH_LITERAL_RE.findall(code)
+    if not paths:
+        return False
+    # 代码里所有字符串字面量（绝对/相对路径都在内）：出现敏感路径就不豁免。
+    # `in/orders.json` 这类相对路径是工作区数据，放行；`/etc/shadow`、
+    # `/app/.env`、`../etc/passwd` 仍拦。
+    for m in re.finditer(r"""['"]([^'"\n]{1,300})['"]""", code):
+        lit = m.group(1)
+        if _INLINE_SENSITIVE_LITERAL_RE.search(lit):
+            return False
+        if ".." in lit.split("/") and "/" in lit:
+            return False
+    if _INLINE_WRITE_CALL_RE.search(code):
+        return False
+    # open(..., 'w'/'a'/'x') / 'wb' 等写模式
+    if re.search(r"\bopen\s*\([^)]*,\s*['\"][waxr]?[wax]", code):
+        return False
+    return True
+
+
+_INLINE_READ_OPEN_RE = re.compile(
+    r"open\s*\(\s*['\"]([^'\"]+)['\"][^)]*\)\s*\.\s*(?:read|readlines)\s*\("
+    r"|open\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]r",
+)
+_INLINE_WRITE_OPEN_RE = re.compile(
+    r"open\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"][wax]",
+)
+
+
+def _has_read_modify_write(code: str) -> bool:
+    """代码是否先读、后写同一个字面路径（read-modify-write）。
+
+    2026-12 实测误报：agent 写脚本 `s=open('build_toc.py').read(); …;
+    open('build_toc.py','w').write(s)` 做局部修改，RBW 只看 shell 层写目标、
+    看不到脚本里的读 → 判「未读先写」；inline 判定又因 open/read/write 共存
+    判 Deny。同一路径先读后写不是盲目覆盖。
+    """
+    reads = {
+        (m.group(1) or m.group(2) or "").strip()
+        for m in _INLINE_READ_OPEN_RE.finditer(code or "")
+    }
+    writes = {
+        (m.group(1) or "").strip()
+        for m in _INLINE_WRITE_OPEN_RE.finditer(code or "")
+    }
+    reads.discard("")
+    writes.discard("")
+    return bool(reads & writes)
 
 
 def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
@@ -502,6 +610,23 @@ def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
     # echo/printf 的字符串参数是自然语言文本，不可能触发真实文件读写；
     # 重定向（>> /etc/hosts）和管道执行（| bash）已在步骤 1/1.5 覆盖。
     is_echo_or_printf = is_literal_text_command(command)
+    # 只读系统信息/工作区文件（open('/proc/self/status').read() 等）→ 放行。
+    if not is_echo_or_printf and _only_system_info_reads(code):
+        return InlineAnalysisResult(
+            actionable=True,
+            allowed=True,
+            reason="内联脚本只读系统信息/工作区文件，无写/执行调用",
+            risk_level="low",
+            risk_type="",
+        )
+    if not is_echo_or_printf and _has_read_modify_write(code):
+        return InlineAnalysisResult(
+            actionable=True,
+            allowed=True,
+            reason="内联脚本先读后写同一文件（read-modify-write），不是盲目覆盖",
+            risk_level="low",
+            risk_type="",
+        )
     if not is_echo_or_printf and _has_read_write_keyword(code):
         return InlineAnalysisResult(
             actionable=True,

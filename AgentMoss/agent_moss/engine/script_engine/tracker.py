@@ -400,7 +400,12 @@ class RecursiveTracker:
 
         # Inline L1（内联扫描 reachable_content）
         if self._scanner is not None and ir.reachable_content:
-            l1 = self._scanner.scan(ir.reachable_content)
+            from ..heuristic import script_language_context
+            _tok = script_language_context.set(getattr(ir, "language", "shell"))
+            try:
+                l1 = self._scanner.scan(ir.reachable_content)
+            finally:
+                script_language_context.reset(_tok)
             sp = _scan_sensitive_segments(ir.reachable_content, self._sensitive_checker)
             if sp is not None and (
                 not l1.hit or _LEVEL_RANK.get(sp.risk_level, 0) > _LEVEL_RANK.get(l1.risk_level, 0)

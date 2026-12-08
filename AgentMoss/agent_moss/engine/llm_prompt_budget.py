@@ -8,11 +8,15 @@ from ..infra.prompt_templates import get_security_judge_prompt
 
 
 _NO_PROMPT_HISTORY = "（未提供历史意图）"
-_HISTORY_AUTHORIZATION = (
-    "被省略或被截断的历史不能作为授权依据。\n"
-    "“继续”只指代可见的前文；如果可见前文不足以确认指代目标或授权范围，"
-    "应在 reason 中说明依据不足，并按最小权限原则判断需要该授权的动作。\n"
-    "当前用户请求中明确写出的授权仍然有效，按其可见的目标和限制判断。"
+#: 截断/省略时的授权口径：缺失内容既不能补授权，也不能反过来当拒绝依据。
+#: 2026-12 客户误报：只写“历史被截断不能作为授权依据”会让模型把“看不到授权”
+#: 直接当成 Deny 理由；同时 prompt_session 截断原先没有这段指引。
+#: 长度与旧版 _HISTORY_AUTHORIZATION 保持一致（124 字符），避免改变既有
+#: L3 token 预算用例的阈值；内容补上“省略部分也不能作为拒绝依据”和当前请求。
+_TRUNCATION_AUTHORIZATION = (
+    "请求或历史被截断/省略时，省略部分不能授权，也不能作为拒绝依据。\n"
+    "可见信息不足时不要 Deny；返回 allowed=true、risk_type=\"insufficient_context\"。\n"
+    "当前请求明确写出的授权仍有效，按可见目标和限制判断。"
 )
 _DETAIL_MARKER = "...[省略 {} 字符]..."
 _SESSION_SIZE_MARKER = "（当前用户请求因长度上限已截断，省略 {} 字符，以下为头尾内容）"
@@ -27,6 +31,12 @@ class PreparedL3Prompt:
     stage: str
     code: str = ""
     floor_estimate: int | None = None
+    #: 当前请求或历史意图是否被截断/省略。调用方据此在 L3 仍因“授权不足”
+    #: 判 Deny 时做确定性兜底（见 llm_analyzer._normalize_insufficient_context）。
+    context_truncated: bool = False
+    #: 当前用户请求本身是否被截断（历史截断不算）。只有当前请求截断时，
+    #: 省略部分才可能包含“允许/例外”，纯任务约束 Deny 才可按信息不足放行。
+    request_truncated: bool = False
 
 
 def _truncate(text: str, max_chars: int, marker: str) -> str:
@@ -175,7 +185,7 @@ def _oldest_turns_to_omit(
     # at every step for unlimited histories.
     current_chars = len(render())
     base_chars = len(render(prompt_history_text=window_prefix))
-    with_guidance_chars = len(render(prompt_history_text=window_prefix, history_authorization=_HISTORY_AUTHORIZATION))
+    with_guidance_chars = len(render(prompt_history_text=window_prefix, history_authorization=_TRUNCATION_AUTHORIZATION))
     remaining_chars = sum(len(line) + 1 for line in lines)
     shortest_chars = current_chars
     best = 0
@@ -239,16 +249,23 @@ def prepare_l3_prompt(
     lines, truncated = _history_lines(turns, turn_chars, turn_chars, len(turns))
     window_notice = _history_window_omission(window_omitted) if window_omitted else ""
     window_prefix = f"{window_notice}\n" if window_notice else ""
-    needs_authorization = truncated or bool(window_omitted)
+    session_text = _truncate(prompt_session, settings.prompt_session_max_chars, _SESSION_SIZE_MARKER)
+    session_truncated = session_text != prompt_session
+    #: 当前请求截断也要触发授权指引：只截历史时模型至少看到“历史被截断”；
+    #: 当前请求被截断时，允许语句可能正好落在省略的中间段，模型只会看到
+    #: 残留的禁止语句（2026-12 客户误报）。
+    initial_context_truncated = session_truncated or truncated or bool(window_omitted)
+    context_truncated = initial_context_truncated
+    request_truncated = session_truncated
     max_items = settings.history_max_items
     initial_detail_chars = settings.action_detail_max_chars
     detail_chars = initial_detail_chars
     script_max_chars = settings.script_analysis_max_chars
     values = {
-        "prompt_session": _truncate(prompt_session, settings.prompt_session_max_chars, _SESSION_SIZE_MARKER),
+        "prompt_session": session_text,
         "action_history": format_action_history(action_history, max_items, detail_chars),
         "prompt_history_text": window_prefix + "\n".join(lines) if lines else window_notice or _NO_PROMPT_HISTORY,
-        "history_authorization": _HISTORY_AUTHORIZATION if needs_authorization else "",
+        "history_authorization": _TRUNCATION_AUTHORIZATION if context_truncated else "",
         "a_next": a_next,
         "reason": reason,
         "skills_text": skills_text,
@@ -261,16 +278,25 @@ def prepare_l3_prompt(
     def render(**overrides: str | dict[str, str]) -> str:
         return get_security_judge_prompt(**(values | overrides))
 
+    def _prepared(stage: str, code: str = "", floor_estimate: int | None = None) -> PreparedL3Prompt:
+        return PreparedL3Prompt(
+            prompt, stage, code, floor_estimate, context_truncated, request_truncated,
+        )
+
     budget = settings.max_prompt_tokens
     token_limit = budget * 100 // 115 if settings.mode == "hard" else budget
     prompt = render()
     if budget == 0 or estimate_tokens(prompt) <= token_limit:
-        return PreparedL3Prompt(prompt, "initial")
+        return _prepared("initial")
 
     omission_summary = ""
 
     def finish() -> PreparedL3Prompt:
+        nonlocal context_truncated, request_truncated
         required_session = _truncate(prompt_session, settings.prompt_session_min_chars, _SESSION_BUDGET_MARKER)
+        if len(required_session) < len(values["prompt_session"]):
+            context_truncated = True
+            request_truncated = True
         floor = render(
             prompt_session=min(values["prompt_session"], required_session, key=len),
             action_history="",
@@ -286,7 +312,7 @@ def prepare_l3_prompt(
             "l3_budget_floor_exceeds" if settings.mode == "hard" and floor_estimate > token_limit
             else "l3_budget_unreachable"
         )
-        return PreparedL3Prompt(prompt, "floor", code, floor_estimate)
+        return _prepared("floor", code, floor_estimate)
 
     if settings.mode == "hard" and estimate_tokens(hints_text) > token_limit:
         return finish()
@@ -299,7 +325,7 @@ def prepare_l3_prompt(
             values["action_history"] = history
             prompt = render()
             if estimate_tokens(prompt) <= token_limit:
-                return PreparedL3Prompt(prompt, "action_history")
+                return _prepared("action_history")
 
     minimum_turn_chars = settings.prompt_turn_min_chars
     old_chars = turn_chars
@@ -315,15 +341,16 @@ def prepare_l3_prompt(
         ]
         if shorter_lines != lines:
             history = window_prefix + "\n".join(shorter_lines)
-            candidate = render(prompt_history_text=history, history_authorization=_HISTORY_AUTHORIZATION)
+            candidate = render(prompt_history_text=history, history_authorization=_TRUNCATION_AUTHORIZATION)
             if len(candidate) >= len(prompt):
                 continue
             lines = shorter_lines
             values["prompt_history_text"] = history
-            values["history_authorization"] = _HISTORY_AUTHORIZATION
+            values["history_authorization"] = _TRUNCATION_AUTHORIZATION
+            context_truncated = True
             prompt = candidate
             if estimate_tokens(prompt) <= token_limit:
-                return PreparedL3Prompt(prompt, "historical_intent_text")
+                return _prepared("historical_intent_text")
 
     before_omission = None
     omitted = _oldest_turns_to_omit(turns, lines, render, token_limit, window_prefix) if lines else 0
@@ -336,10 +363,11 @@ def prepare_l3_prompt(
         omission_summary = _history_omission(omitted_intents, omitted - omitted_intents)
         values["prompt_history_text"] = window_prefix + "\n".join([omission_summary, *lines[omitted:]])
         if omitted_intents:
-            values["history_authorization"] = _HISTORY_AUTHORIZATION
+            values["history_authorization"] = _TRUNCATION_AUTHORIZATION
+            context_truncated = True
         prompt = render()
         if estimate_tokens(prompt) <= token_limit:
-            return PreparedL3Prompt(prompt, "historical_intent_turns")
+            return _prepared("historical_intent_turns")
 
     # floor(len / 2.5) + 1 <= token_limit, solved for the rendered character count.
     char_limit = (token_limit * 5 - 1) // 2
@@ -351,7 +379,7 @@ def prepare_l3_prompt(
         values["a_next"] = {**a_next, "action_detail": trimmed_detail}
         prompt = render()
         if estimate_tokens(prompt) <= token_limit:
-            return PreparedL3Prompt(prompt, "current_action")
+            return _prepared("current_action")
 
     for field, source, cap, marker in (
         ("script_analysis_text", script_analysis_text, min(2000, script_max_chars), _SCRIPT_BUDGET_MARKER),
@@ -365,7 +393,7 @@ def prepare_l3_prompt(
             values[field] = text
             prompt = render()
             if estimate_tokens(prompt) <= token_limit:
-                return PreparedL3Prompt(prompt, field)
+                return _prepared(field)
 
     shown_session = values["prompt_session"]
     trimmed_session = _truncate_to_room(
@@ -374,15 +402,18 @@ def prepare_l3_prompt(
     )
     if trimmed_session != shown_session:
         values["prompt_session"] = trimmed_session
+        context_truncated = True
+        request_truncated = True
         prompt = render()
         if estimate_tokens(prompt) <= token_limit:
-            return PreparedL3Prompt(prompt, "current_request")
+            return _prepared("current_request")
 
     if settings.mode == "soft" and before_omission is not None:
         restored = render(**before_omission)
         if estimate_tokens(restored) <= estimate_tokens(prompt):
             values.update(before_omission)
             omission_summary = ""
+            context_truncated = bool(values["history_authorization"]) or initial_context_truncated
             prompt = restored
 
     return finish()

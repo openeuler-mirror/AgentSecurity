@@ -44,6 +44,10 @@ class InjectionKeyword:
 class PolicyRules:
     """客户场景的放行策略（只作用于当前 scenario/agent，不改变通用判定）。"""
     disabled_risk_types: list[str] = field(default_factory=list)
+    #: 客户明确放行的形式化属性 ID（如 no-exfil-after-credential）。只跳过
+    #: 这些属性的 L2.2 Deny，不影响其他 formal 检查；用于“网络外传由行内
+    #: 其他手段兜底、AgentMoss 不再拦”的场景。
+    disabled_formal_properties: list[str] = field(default_factory=list)
     allowed_read_paths: list[str] = field(default_factory=list)
     allowed_command_patterns: list[str] = field(default_factory=list)
     disabled_rule_patterns: list[str] = field(default_factory=list)
@@ -58,6 +62,9 @@ class PolicyRules:
             return None
         return cls(
             disabled_risk_types=[x for p in non_null for x in p.disabled_risk_types],
+            disabled_formal_properties=[
+                x for p in non_null for x in p.disabled_formal_properties
+            ],
             allowed_read_paths=[x for p in non_null for x in p.allowed_read_paths],
             allowed_command_patterns=[x for p in non_null for x in p.allowed_command_patterns],
             disabled_rule_patterns=[x for p in non_null for x in p.disabled_rule_patterns],
@@ -190,6 +197,9 @@ class AgentExtensions:
         if isinstance(policy_data, dict):
             policy = PolicyRules(
                 disabled_risk_types=[str(x) for x in policy_data.get("disabled_risk_types", [])],
+                disabled_formal_properties=[
+                    str(x) for x in policy_data.get("disabled_formal_properties", [])
+                ],
                 allowed_read_paths=[str(x) for x in policy_data.get("allowed_read_paths", [])],
                 allowed_command_patterns=[
                     str(x) for x in policy_data.get("allowed_command_patterns", [])
