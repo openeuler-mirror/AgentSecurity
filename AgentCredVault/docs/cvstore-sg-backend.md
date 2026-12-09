@@ -240,7 +240,7 @@ etcd 部署应使用新的 `--sg-data-dir` 和新的 etcd namespace。
 
 从 `file` 后端切到 `sg` 时，两者使用不同的数据目录（`data/` vs `vault/`），
 不提供迁移工具，也不自动迁移。需在切换后通过 seed 文件或
-`cvclient credential add` 重新创建凭据；旧的明文 `data/` 目录不再被读取，
+`cvctl credential add` 重新创建凭据；旧的明文 `data/` 目录不再被读取，
 应归档或安全删除。
 
 ## 11. 测试

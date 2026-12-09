@@ -26,11 +26,11 @@ flowchart TB
     proxy["proxy<br/>MITM + HTTP 转发"]
     credential["credential<br/>CredentialSet · Registry<br/>Ctx · execute · Runtime · StoreClient"]
     config["config<br/>Settings / CaptureConfig"]
-    trust["trust<br/>CaPem / CaState<br/>Mitm + 每 host 缓存 leaf"]
-    cvclient["cvclient"]
+    trust["trust<br/>CaMaterial / CaState / ca_key<br/>Mitm + 每 host 缓存 leaf"]
+    cvctl["cvctl"]
     cvstore["cvstore"]
 
-    cvclient -.->|"HTTP/JSON over mgmt.sock"| admin
+    cvctl -.->|"HTTP/JSON over mgmt.sock"| admin
 
     admin -->|"credential::execute(Ctx, op, args)"| credential
     admin -->|"CaState::validate<br/>dump 的 CA 视图"| trust
@@ -50,7 +50,7 @@ flowchart TB
 
 | 调用方 → 被调方 | 接口 / 数据 | 作用 | 调用时机 |
 |---|---|---|---|
-| `cvclient → admin` | HTTP/1.1 + JSON over `mgmt.sock` | 管理命令入口 | 每个管理请求 |
+| `cvctl → admin` | HTTP/1.1 + JSON over `mgmt.sock` | 管理命令入口 | 每个管理请求 |
 | `admin → credential` | `execute(&Ctx, &str, Value) -> CtlResult` | 把 HTTP 请求映射为管理用例 | 每个管理请求 |
 | `admin → trust` | `CaState::validate`；dump 时合并 CA 视图 | 校验 CA、组装 `config.ca`（私钥固定脱敏） | `/v1/validate`、`/v1/dump` |
 | `admin → config` | `Settings`（类型） | `MgmtConfig::from_settings` 取 socket、body 上限 | 启动一次 |
@@ -82,7 +82,7 @@ sequenceDiagram
         M->>K: apply_bootstrap_credentials(store, seed_file)
     end
     M->>T: load_ca(cert, key)
-    M->>T: Mitm::new(&CaPem)
+    M->>T: Mitm::new(&CaMaterial)
     M->>K: Runtime::build(credentials, upstream_ca)
     M->>K: shared + Ctx::new
     M->>A: spawn_management_plane(Settings, Ctx, CaState)
@@ -96,7 +96,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as cvclient
+    participant C as cvctl
     participant A as admin
     participant K as credential
     participant R as Runtime 快照
@@ -237,10 +237,12 @@ sequenceDiagram
 
 | 接口 | 功能 | 使用模块 |
 |---|---|---|
-| `CaPem { cert, key }` | CA 证书与私钥的 PEM 文本 | `main`、`CaState`、tests |
-| `CaState { ca: CaPem, cert_file, key_file }` | CA 材料与部署文件路径；`validate()` 重新执行启动时的 CA 校验 | `main`、`admin` |
-| `load_ca(cert_path, key_path) -> Result<CaPem>` | 读取文件、检查权限/属主/symlink/大小、解析 PEM 与 CA 参数 | `main`、`CaState::validate` |
-| `Mitm::new(&CaPem) -> Result<Mitm>` | 解析 CA；生成**进程级固定 leaf 密钥对**；初始化空缓存 | `main`、tests |
+| `CaMaterial { cert, key: Zeroizing<Vec<u8>> }` | CA 证书 PEM 与从包裹容器解出的 PKCS#8 私钥 | `main`、`CaState`、tests |
+| `CaState { ca: CaMaterial, cert_file, key_file }` | CA 材料与部署文件路径；`validate()` 重新执行启动时的 CA 校验 | `main`、`admin` |
+| `load_ca(cert_path, key_path) -> Result<CaMaterial>` | 读取证书；密钥只接受包裹容器（`1.bin` + `/etc/credsvault/2.bin`），明文 PEM 被拒绝 | `main`、`CaState::validate` |
+| `ca_key::ensure_ca` | 单条流水线：`ca.key` 不存在则生成密钥对/证书/容器/分片，存在则重包裹；返回 Generated/Rewrapped | `cvctl ca` |
+| `ca_key::load_ca_key` | 读取容器与分片、派生 KEK、解出 PKCS#8 私钥 | `trust::load_ca` |
+| `Mitm::new(&CaMaterial) -> Result<Mitm>` | 解析 CA；生成**进程级固定 leaf 密钥对**；初始化空缓存 | `main`、tests |
 | `Mitm::acceptor(Option<IpAddr>) -> TlsAcceptor` | 为一条连接构造 rustls 服务端配置，挂载按目标解析证书的 resolver | `proxy`（经 `DataPlane`/`Transparent`） |
 
 内部行为：
@@ -649,7 +651,7 @@ cvproxyd::credential::store_client  ──CSIP──►  cvstore server
 
 - 生产路径是**两个进程、一个 socket**，没有 crate 依赖；
 - cvstore 现在是 binary-only crate，不再导出 Rust 库 API；
-- `cvproxyd` / `cvclient` 中曾依赖 `cvstore` 库启动进程内 store 的测试已删除；
+- `cvproxyd` / `cvctl` 中曾依赖 `cvstore` 库启动进程内 store 的测试已删除；
   `cvstore` 仍有独立的 Rust 单元测试和 SG 集成测试。
 - 当前 cvstore 对外的唯一稳定接口是 `store.sock` + CSIP 线协议。
 

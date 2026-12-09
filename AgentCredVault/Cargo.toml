@@ -1,8 +1,9 @@
 [workspace]
 members = [
+    "crates/ca-key",
     "crates/cvstore",
     "crates/cvproxyd",
-    "crates/cvclient",
+    "crates/cvctl",
 ]
 resolver = "2"
 

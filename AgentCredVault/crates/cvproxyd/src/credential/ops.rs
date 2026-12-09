@@ -238,12 +238,33 @@ fn allocate_key(credentials: &CredentialSet) -> Result<String, CtlError> {
     Err(CtlError::internal("could not allocate a unique fakecred"))
 }
 
+/// Returns the caller-supplied fakecred when present, after checking its shape
+/// and that it is unused; otherwise allocates a new one. The fakecred is the
+/// storage key, so a collision is rejected instead of overwriting.
+fn resolve_fake_cred(args: &Value, credentials: &CredentialSet) -> Result<String, CtlError> {
+    match arg_opt_str(args, "fake_cred")? {
+        Some(fake) => {
+            if !placeholder::valid_key(&fake) {
+                return Err(CtlError::invalid(format!("invalid fake_cred {fake:?}")));
+            }
+            if credentials.contains_key(&fake) {
+                return Err(CtlError::conflict(format!(
+                    "fake_cred {fake:?} already belongs to another credential"
+                )));
+            }
+            Ok(fake)
+        }
+        None => allocate_key(credentials),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Operations
 // ---------------------------------------------------------------------------
 
-/// Creates one credential. The fakecred is allocated here; `name` must be
-/// unique; `real_cred` is inside the same object.
+/// Creates one credential. `name` must be unique; `fake_cred` may be supplied
+/// explicitly (it is the storage key and must be unused) and is allocated here
+/// when omitted; `real_cred` is inside the same object.
 async fn credential_add(ctx: &Ctx, args: &Value) -> CtlResult {
     reject_unknown_keys(
         args,
@@ -255,6 +276,7 @@ async fn credential_add(ctx: &Ctx, args: &Value) -> CtlResult {
             "real_cred",
             "allowed_hosts",
             "rules",
+            "fake_cred",
         ],
     )?;
     let _guard = ctx.admin.lock().await;
@@ -285,13 +307,14 @@ async fn credential_add(ctx: &Ctx, args: &Value) -> CtlResult {
             "credential name {name:?} already exists"
         )));
     }
+    let fake_cred = resolve_fake_cred(args, &credentials)?;
     let credential = Credential {
         schema_version: SCHEMA_VERSION,
         name,
         kind,
         user_id,
         user_name,
-        fake_cred: allocate_key(&credentials)?,
+        fake_cred,
         real_cred,
         allowed_hosts,
         rules,
@@ -534,4 +557,62 @@ pub async fn load_credentials(store: &StoreClient) -> Result<CredentialSet> {
     }
     credentials.validate().context("credential validation")?;
     Ok(credentials)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAKE: &str = "fcred-0123456789abcdef0123456789abcdef";
+
+    fn set_with(fake: &str) -> CredentialSet {
+        let mut set = CredentialSet::new();
+        set.insert(Credential {
+            schema_version: SCHEMA_VERSION,
+            name: "existing".to_string(),
+            kind: CredentialType::Https,
+            user_id: "alice".to_string(),
+            user_name: "alice".to_string(),
+            fake_cred: fake.to_string(),
+            real_cred: "sk-existing".to_string(),
+            allowed_hosts: vec!["api.example.com".to_string()],
+            rules: None,
+        });
+        set
+    }
+
+    #[test]
+    fn explicit_fake_cred_is_used() {
+        let args = json!({"fake_cred": FAKE});
+        assert_eq!(
+            resolve_fake_cred(&args, &CredentialSet::new()).expect("accepted"),
+            FAKE
+        );
+    }
+
+    #[test]
+    fn omitted_fake_cred_is_generated() {
+        let fake = resolve_fake_cred(&json!({}), &CredentialSet::new()).expect("generated");
+        assert!(placeholder::valid_key(&fake));
+    }
+
+    #[test]
+    fn null_fake_cred_is_generated() {
+        let fake = resolve_fake_cred(&json!({"fake_cred": null}), &CredentialSet::new())
+            .expect("generated");
+        assert!(placeholder::valid_key(&fake));
+    }
+
+    #[test]
+    fn malformed_fake_cred_is_rejected() {
+        let err = resolve_fake_cred(&json!({"fake_cred": "not-a-key"}), &CredentialSet::new())
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_argument");
+    }
+
+    #[test]
+    fn colliding_fake_cred_is_rejected() {
+        let err = resolve_fake_cred(&json!({"fake_cred": FAKE}), &set_with(FAKE)).unwrap_err();
+        assert_eq!(err.code, "conflict");
+    }
 }

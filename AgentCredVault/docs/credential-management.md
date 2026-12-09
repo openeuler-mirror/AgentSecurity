@@ -22,8 +22,8 @@ admin / mgmt.sock ───┘                                   └── 运�
 | 入口 | `cvproxyd.json` 的 `bootstrap_credentials_file` | `/run/credsvault/mgmt.sock`（HTTP/JSON） |
 | 时机 | 进程启动时，数据面启动之前 | 任意时间 |
 | 身份/权限 | seed 文件 0600、属主为 cvproxyd uid | 对端 uid 必须是 root |
-| 支持的操作 | 只创建缺失的凭据 | add / update / remove / list / get |
-| fake_cred | 可显式指定，或由 daemon 生成 | 由 daemon 生成 |
+| 支持的操作 | 只创建缺失的凭据 | add / update / remove / list / get / import（批量 add-missing） |
+| fake_cred | 可显式指定，或由 daemon 生成 | add/import 可显式指定，或由 daemon 生成 |
 | 更新 `real_cred` | 不直接支持（见 §5.3） | `update` 不改 `real_cred`；轮换用 remove + add |
 | 幂等性 | 按 `name` 跳过已存在项 | add 同名拒绝；update/remove 按 `fake_cred` |
 | 失败行为 | 非法文件/权限 → 启动失败；文件缺失 → 告警 | 返回 HTTP 错误，持久化与内存状态不变 |
@@ -42,7 +42,7 @@ admin / mgmt.sock ───┘                                   └── 运�
 | `type` | 当前只允许 `https` |
 | `user_id` | 1–128 字符，`[a-z0-9_-]` |
 | `user_name` | 1–128 字符，`[a-z0-9_-]` |
-| `fake_cred` | `fcred-` + 32 个小写 hex；全局唯一；存储键与 API 标识 |
+| `fake_cred` | `fcred-` + 32 个小写 hex；全局唯一；存储键与 API 标识；管理面可显式指定，省略时由 daemon 生成 |
 | `real_cred` | 1–1024 字符、≤4096 字节、不含 NUL、必须是合法 HTTP header 值 |
 | `allowed_hosts` | 非空数组；域名或 IP 字面量，不写端口/scheme/路径，不允许通配符 |
 | `rules` | 可省略或 `null`；v1 拒绝非空值 |
@@ -150,14 +150,14 @@ start management plane / capture
 
 ```bash
 # CLI：默认隐藏 real_cred，显示 fake_cred / name / hosts 等
-sudo cvclient dump
+sudo cvctl dump
 
 # 或直接访问管理面
 sudo curl --unix-socket /run/credsvault/mgmt.sock \
   http://localhost/v1/credentials/list
 ```
 
-不要使用 `cvclient dump --secrets` 作为日常查询：它会包含 `real_cred`
+不要使用 `cvctl dump --secrets` 作为日常查询：它会包含 `real_cred`
 （CA 私钥仍显示为 `<redacted>`），仅限运维应急。
 
 ### 3.7 seed 文件部署
@@ -184,7 +184,7 @@ systemd 部署下 `/etc` 是只读的，但读取 seed 文件不受影响。
 ### 4.1 链路
 
 ```text
-cvclient / 管理客户端
+cvctl / 管理客户端
    │  HTTP/1.1 + JSON over AF_UNIX
    ▼
 /run/credsvault/mgmt.sock
@@ -197,12 +197,12 @@ credential::execute
    └─ 构建新 Runtime 快照并原子替换
 ```
 
-默认 socket：`/run/credsvault/mgmt.sock`。`cvclient --mgmt-socket <path>` 可覆盖。
+默认 socket：`/run/credsvault/mgmt.sock`。`cvctl --mgmt-socket <path>` 可覆盖。
 
 ### 4.2 新增凭据
 
 ```bash
-sudo cvclient credential add \
+sudo cvctl credential add \
   --name openai-prod \
   --type https \
   --user-id deploy \
@@ -214,12 +214,13 @@ sudo cvclient credential add \
 - `--value-file` 或 `--value-stdin` 提供 `real_cred`，**不要放在 argv 里**；
 - `--allow-host` 可重复，至少一个；
 - `--rule` 可重复，但 v1 只接受空规则；
-- 成功返回凭据投影（包含生成的 `fake_cred`，不含 `real_cred`）。
+- `--fake-cred` 可选：显式指定 fakecred（必须是 `fcred-` + 32 位小写 hex，且未被占用）；省略时由 daemon 生成；
+- 成功返回凭据投影（包含 `fake_cred`，不含 `real_cred`）。
 
 stdin 示例：
 
 ```bash
-printf '%s' "$REAL_SECRET" | sudo cvclient credential add \
+printf '%s' "$REAL_SECRET" | sudo cvctl credential add \
   --name github-token --user-id alice --user-name alice \
   --allow-host github.com --value-stdin
 ```
@@ -229,7 +230,7 @@ printf '%s' "$REAL_SECRET" | sudo cvclient credential add \
 `credential update` **不修改 `real_cred`**：
 
 ```bash
-sudo cvclient credential update \
+sudo cvctl credential update \
   --fake-cred fcred-0198a7c4d2f37a8e9b1c5d6e7f8a9b0c \
   --name openai-prod-2 \
   --allow-host api.openai.com \
@@ -241,7 +242,7 @@ sudo cvclient credential update \
 ### 4.4 删除凭据
 
 ```bash
-sudo cvclient credential remove \
+sudo cvctl credential remove \
   --fake-cred fcred-0198a7c4d2f37a8e9b1c5d6e7f8a9b0c
 ```
 
@@ -249,13 +250,13 @@ sudo cvclient credential remove \
 
 ### 4.5 查询
 
-`cvclient` 当前没有 `credential list/get` 子命令，使用：
+`cvctl` 当前没有 `credential list/get` 子命令，使用：
 
 ```bash
-sudo cvclient dump                 # 凭据 + CA 视图；默认隐藏 real_cred
-sudo cvclient dump --redacted      # 只保留 name/type/user/fake_cred
-sudo cvclient health               # 存活、绑定地址、凭据数、store 状态
-sudo cvclient validate             # 重新读取全部对象并报告违规；有违规时退出码 3
+sudo cvctl dump                 # 凭据 + CA 视图；默认隐藏 real_cred
+sudo cvctl dump --redacted      # 只保留 name/type/user/fake_cred
+sudo cvctl health               # 存活、绑定地址、凭据数、store 状态
+sudo cvctl validate             # 重新读取全部对象并报告违规；有违规时退出码 3
 ```
 
 需要单条或机器可读结果时，直接访问管理面：
@@ -275,7 +276,7 @@ sudo curl --unix-socket /run/credsvault/mgmt.sock \
 | GET | `/v1/health` | 健康与状态 |
 | GET | `/v1/credentials/list` | 列出凭据投影（不含 `real_cred`） |
 | GET | `/v1/credential/get?fake_cred=` | 单条凭据投影 |
-| POST | `/v1/credential/add` | 创建凭据，生成 fake_cred |
+| POST | `/v1/credential/add` | 创建凭据；`fake_cred` 可选，省略时生成 |
 | POST | `/v1/credential/update?fake_cred=` | 修改元数据 |
 | POST | `/v1/credential/remove?fake_cred=` | 删除凭据 |
 | GET | `/v1/validate` | 校验配置与全部凭据 |
@@ -291,6 +292,31 @@ sudo curl --unix-socket /run/credsvault/mgmt.sock \
 - 写失败时持久化与内存快照都保持原状；
 - 数据面每个连接读取一次快照，因此变更对后续请求生效，无需重启；
 - `update` 只改元数据；秘密轮换用 `remove + add`（会生成新的 fake_cred，agent 侧需要同步替换）。
+- `add` 的 `fake_cred` 一旦写入即不可改；显式值必须在创建时给出，且不能与已有凭据冲突（冲突返回 `conflict`/409）。
+
+### 4.8 批量导入（运行时）
+
+`cvctl credential import` 按 seed 文件批量导入，逐条调用现有的
+`POST /v1/credential/add`，不需要重启 daemon：
+
+```bash
+sudo cvctl credential import --file /etc/credsvault/credentials.seed.json
+```
+
+语义：
+
+- **add-missing**：按 `name` 判断，已存在则跳过（与启动 seed 一致）；
+- 显式 `fake_cred` 原样传给 daemon；`--ignore-fake-cred` 可忽略 seed 中的值，让 daemon 重新生成；
+- seed 文件必须 0600、属主为运行 cvctl 的 uid、非 symlink；
+- 输出 `{ imported, skipped, failed }`；有失败时退出码 1，其余条目已成功导入；
+- 失败后可直接重跑：已导入的 name 会被跳过，天然幂等；
+- 导入发生在管理面写路径上，与并发的 admin 操作串行（admin 锁）。
+
+| 能力 | 启动 seed | `credential import` |
+|---|---|---|
+| 显式 `fake_cred` | 支持 | 支持（`--ignore-fake-cred` 可关闭） |
+| 生效时机 | 重启后 | 立即 |
+| 部分失败 | 启动失败，重跑幂等 | 汇总失败项并退出 1，重跑幂等 |
 
 ---
 
@@ -301,7 +327,7 @@ sudo curl --unix-socket /run/credsvault/mgmt.sock \
 1. 准备 seed 文件，`chmod 0600`，属主 root；
 2. 在 `cvproxyd.json` 写 `bootstrap_credentials_file`；
 3. 启动 cvstore、cvproxyd；
-4. `cvclient dump` 查看导入结果与 fake_cred；
+4. `cvctl dump` 查看导入结果与 fake_cred；
 5. 把 fake_cred 交给 agent，把 CA 证书装进 agent 信任库。
 
 ### 5.2 后续新增
@@ -324,7 +350,7 @@ sudo curl --unix-socket /run/credsvault/mgmt.sock \
 
 ### 5.5 找回 fake_cred
 
-- `cvclient dump`（默认隐藏 real_cred）；
+- `cvctl dump`（默认隐藏 real_cred）；
 - `GET /v1/credentials/list`；
 - `GET /v1/credential/get?fake_cred=...`。
 
@@ -338,10 +364,12 @@ sudo curl --unix-socket /run/credsvault/mgmt.sock \
 | 凭据对象（SG 后端） | `/var/lib/cvstore/vault/` | 目录 0700；SQLite + `secrets/` |
 | 凭据对象（SDF 后端） | `/var/lib/cvstore/data/`（SDFE） | 0700/0600 |
 | seed 文件 | `/etc/credsvault/credentials.seed.json` | 0600 root |
-| CA 私钥 | `/etc/credsvault/tls/ca.key` | 0600 |
+| CA 私钥（包裹容器） | `/etc/credsvault/tls/ca.key` | 0600 root |
+| CA 私钥分片 S1 | `/etc/credsvault/tls/1.bin` | 0600 root |
+| CA 私钥分片 S2 | `/etc/credsvault/2.bin` | 0600 root |
 
 `/var/lib/credsvault/daemon.json` 已移除：cvproxyd 不再持久化自身配置，
-MITM CA 必须通过 `ca_cert_file` / `ca_key_file` 提供。`cvclient dump` 里的
+MITM CA 必须通过 `ca_cert_file` / `ca_key_file` 提供。`cvctl dump` 里的
 `config` 现在只是 CA 视图（`config.ca`），不再是 daemon 配置文件。
 
 备份要求：
@@ -358,7 +386,7 @@ MITM CA 必须通过 `ca_cert_file` / `ca_key_file` 提供。`cvclient dump` 里
 - 管理面仅 root 可访问（`SO_PEERCRED` 校验），`mgmt.sock` 不经过网络；
 - 新增凭据时 `real_cred` 只通过文件或 stdin 传入，不出现在 argv；
 - `fake_cred` 不是秘密，但泄漏它等于让持有者能在绑定 host 上使用对应凭据；
-- `cvclient dump --secrets` 会输出 `real_cred`（CA 私钥仍为 `<redacted>`），只在应急时使用；
+- `cvctl dump --secrets` 会输出 `real_cred`（CA 私钥仍为 `<redacted>`），只在应急时使用；
 - 日志与错误信息不包含 `real_cred`；
 - 使用 file 后端时磁盘上是明文；需要静态加密时使用 SG 或 SDF 后端。
 
@@ -374,8 +402,8 @@ MITM CA 必须通过 `ca_cert_file` / `ca_key_file` 提供。`cvclient dump` 里
 | 启动失败：`duplicate name in the seed file` | seed 内 name 重复 |
 | 启动失败：`fake_cred collides` | 显式 `fake_cred` 与已有对象或其他 seed 条目冲突 |
 | 启动失败：`invalid name` / `invalid user_id` / `real_cred` | 字段不满足 §2.1 的约束 |
-| `cvclient` 连接失败 | cvproxyd 未运行、`--mgmt-socket` 不对，或没有权限 |
-| `cvclient` 返回 404 | `fake_cred` 不存在或路径不对 |
+| `cvctl` 连接失败 | cvproxyd 未运行、`--mgmt-socket` 不对，或没有权限 |
+| `cvctl` 返回 404 | `fake_cred` 不存在或路径不对 |
 | `credential update` 返回 400 `no fields supplied` | 至少传一个可改字段 |
 | `credential add` 返回 already_exists | `name` 已存在；换名字或 update |
 | 修改 seed 后重启未生效 | 已有同名凭据被跳过；先 admin 删除，或改 seed 后删除旧对象再重启 |
@@ -384,9 +412,9 @@ MITM CA 必须通过 `ca_cert_file` / `ca_key_file` 提供。`cvclient dump` 里
 常用命令：
 
 ```bash
-sudo cvclient health
-sudo cvclient validate
-sudo cvclient dump
+sudo cvctl health
+sudo cvctl validate
+sudo cvctl dump
 journalctl -u cvproxyd.service -f
 ```
 
@@ -400,7 +428,7 @@ journalctl -u cvproxyd.service -f
 | admin 操作（add/update/remove/list/get） | `crates/cvproxyd/src/credential/ops.rs` |
 | 启动 seed 导入 | `crates/cvproxyd/src/credential/bootstrap.rs` |
 | 启动配置字段 | `crates/cvproxyd/src/config/settings.rs` |
-| CLI | `crates/cvclient/src/main.rs` |
+| CLI | `crates/cvctl/src/main.rs` |
 | 管理面路由 | `crates/cvproxyd/src/admin.rs` |
 | 存储服务 | `crates/cvstore/` |
 | seed 示例 | `scripts/credentials.seed.example.json` |

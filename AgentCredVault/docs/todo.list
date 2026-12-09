@@ -1,4 +1,16 @@
 1. ca集成
-2. iptables
+install 时生成，key分片加密存储
+
+2. iptables    需要修改acl规则
+acl规则up时候进行，默认IP就是10.88吗
+
 3. 维测
+
 4. cvstore后端
+调用分析，证书生成；
+如何集成；
+
+5. etcd3的依赖版本问题
+protobuf 6 refuses etcd3's generated descriptors
+
+集成构建

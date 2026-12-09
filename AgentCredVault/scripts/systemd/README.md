@@ -17,7 +17,7 @@ They assume the following path layout:
 | `/run/cvstore/store.sock` | cvstore CSIP socket |
 | `/etc/credsvault/cvproxyd.json` | cvproxyd bootstrap config |
 | `/etc/credsvault/cvstore.json` | cvstore backend config (`sg`) |
-| `/etc/credsvault/tls/ca.crt`, `ca.key` | MITM CA |
+| `/etc/credsvault/tls/ca.crt`, `ca.key`, `1.bin`, `/etc/credsvault/2.bin` | MITM CA (wrapped key + shards) |
 | `/run/credsvault/`, `/var/log/credsvault/` | cvproxyd sockets and audit log |
 
 The backend is selected at **runtime** by `/etc/credsvault/cvstore.json`.
@@ -32,6 +32,7 @@ cargo build --release
 sudo install -d -o root -g root -m 0755 /opt/credsvault/bin
 sudo install -m 0755 target/release/cvstore  /opt/credsvault/bin/cvstore
 sudo install -m 0755 target/release/cvproxyd /opt/credsvault/bin/cvproxyd
+sudo install -m 0755 target/release/cvctl    /opt/credsvault/bin/cvctl
 sudo install -d -o root -g root -m 0700 /var/lib/cvstore/vault-sg
 ```
 
@@ -40,17 +41,25 @@ SG also needs the Python bridge and etcd; see section 4.
 ### Generate the MITM CA (if you do not have one)
 
 ```bash
-sudo ./scripts/generate-ca.sh --out /root/credsvault-ca
 sudo install -d -m 0700 /etc/credsvault/tls
-sudo install -o root -g root -m 0644 /root/credsvault-ca/ca.crt /etc/credsvault/tls/ca.crt
-sudo install -o root -g root -m 0600 /root/credsvault-ca/ca.key /etc/credsvault/tls/ca.key
-sudo install -o root -g root -m 0644 /root/credsvault-ca/ca.pem /etc/credsvault/ca.pem
-sudo rm -rf /root/credsvault-ca
+sudo /opt/credsvault/bin/cvctl ca --out-dir /etc/credsvault/tls
 ```
+
+This creates `ca.crt`, `ca.pem`, the wrapped `ca.key`, `1.bin` and the fixed
+`/etc/credsvault/2.bin`; the private key is generated in memory and never
+written as PEM. Running the same command when `ca.key` already exists
+re-wraps that CA under fresh shards instead of generating a new key; pass
+`--oldkey` to do so. Pass `--newkey` to force a new CA key pair and certificate
+(this replaces the CA; agents must be given the new `ca.pem`). The re-wrap
+removes the old `ca.key`, `1.bin` and `2.bin` before writing the new set. It is
+not atomic: if interrupted, startup fails on the missing or mismatched files,
+and the CA must be reset manually with `cvctl ca --newkey`.
+Back up the container and both shards after generation; losing any one makes
+the CA private key unrecoverable.
 
 Defaults: ECDSA P-256 / SHA-256, 10-year validity, CN
 `AgentCredsVault MITM CA`; `--cn`, `--days`, `--curve P-256|P-384` and
-`--force` are available. `ca.pem` is the certificate to distribute to
+`--oldkey` are available. `ca.pem` is the certificate to distribute to
 agents/guests; the private key stays at 0600.
 
 `cvproxyd` needs `/etc/credsvault/cvproxyd.json` and the CA files. Create the
@@ -124,7 +133,7 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
    The two backends use different data sets (`data/` vs `vault-sg/`) and
    switching does not migrate automatically; there is no migration tool.
    Recreate credentials after a switch (seed file or
-   `cvclient credential add`).
+   `cvctl credential add`).
 
 ## 5. Credential seed file (optional)
 
@@ -162,12 +171,21 @@ Semantics:
   via admin while the seed file still lists it will re-create it on the next
   restart; remove it from the seed file first;
 - `fake_cred` is optional; when omitted it is generated and can be read with
-  `cvclient dump` (or `GET /v1/credentials/list`);
+  `cvctl dump` (or `GET /v1/credentials/list`);
 - `user_id` / `user_name` default to `bootstrap`;
 - only creation: the seed never updates or deletes;
 - a missing seed file is a warning; invalid content or wrong permissions fail
   startup;
 - the file is kept at 0600.
+
+The same seed file can be imported into a running daemon without a restart:
+
+```bash
+sudo cvctl credential import --file /etc/credsvault/credentials.seed.json
+```
+
+It keeps the add-missing-by-name semantics and honors an explicit `fake_cred`
+(pass `--ignore-fake-cred` to let the daemon allocate new keys instead).
 
 Install the seed file and point the bootstrap config at it:
 

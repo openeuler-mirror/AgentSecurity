@@ -11,35 +11,47 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use rcgen::{
     Certificate, CertificateParams, DistinguishedName, DnType, KeyPair, SanType, SerialNumber,
+    PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, SigningKey};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Upper bound for the per-host leaf certificate cache. SNI is client
 /// controlled, so an unbounded cache would let a peer grow daemon memory.
 const MAX_CACHED_LEAFS: usize = 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaPem {
+/// The CA private key as loaded from the wrapped container (PKCS#8 DER).
+#[derive(Clone)]
+pub struct CaMaterial {
     pub cert: String,
-    pub key: String,
+    pub key: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for CaMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaMaterial")
+            .field("cert", &self.cert)
+            .field("key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// CA material plus the provisioned file paths, when the CA came from files.
 /// The private key is never exposed through the management plane.
 #[derive(Clone)]
 pub struct CaState {
-    pub ca: CaPem,
+    pub ca: CaMaterial,
     pub cert_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
 }
@@ -60,7 +72,7 @@ impl CaState {
     }
 }
 
-struct CaMaterial {
+struct MitmMaterial {
     /// rcgen's `signed_by` uses the issuer params and key; the issuer's own
     /// signature is not recomputed.
     cert: Certificate,
@@ -74,7 +86,7 @@ struct CaMaterial {
 /// A loaded CA that can mint per-connection acceptors and caches one leaf
 /// certificate per target host.
 pub struct Mitm {
-    ca: Arc<Mutex<CaMaterial>>,
+    ca: Arc<Mutex<MitmMaterial>>,
     /// Keyed by the normalized target (SNI or fallback IP). The leaf signing
     /// key is process-wide, so entries differ only in certificate/SAN/serial.
     cache: Arc<Mutex<HashMap<String, Arc<CertifiedKey>>>>,
@@ -87,12 +99,12 @@ impl std::fmt::Debug for Mitm {
 }
 
 impl Mitm {
-    pub fn new(ca: &CaPem) -> Result<Mitm> {
+    pub fn new(ca: &CaMaterial) -> Result<Mitm> {
         let (ca_cert, ca_key) = parse_ca(ca)?;
         let leaf_key = KeyPair::generate().context("generate process-wide leaf key")?;
         let leaf_signing_key = signing_key_for(&leaf_key)?;
         Ok(Mitm {
-            ca: Arc::new(Mutex::new(CaMaterial {
+            ca: Arc::new(Mutex::new(MitmMaterial {
                 cert: ca_cert,
                 key: ca_key,
                 leaf_key,
@@ -119,7 +131,7 @@ impl Mitm {
 }
 
 struct TargetResolver {
-    ca: Arc<Mutex<CaMaterial>>,
+    ca: Arc<Mutex<MitmMaterial>>,
     cache: Arc<Mutex<HashMap<String, Arc<CertifiedKey>>>>,
     fallback: Option<IpAddr>,
 }
@@ -144,7 +156,7 @@ impl ResolvesServerCert for TargetResolver {
 /// bounded cache. The lock is released while signing so a slow signer cannot
 /// block other handshakes.
 fn cached_leaf(
-    ca: &Arc<Mutex<CaMaterial>>,
+    ca: &Arc<Mutex<MitmMaterial>>,
     cache: &Arc<Mutex<HashMap<String, Arc<CertifiedKey>>>>,
     target: &str,
 ) -> Option<Arc<CertifiedKey>> {
@@ -169,7 +181,7 @@ fn cached_leaf(
     Some(leaf)
 }
 
-fn sign_leaf(ca: &Arc<Mutex<CaMaterial>>, target: &str) -> Option<Arc<CertifiedKey>> {
+fn sign_leaf(ca: &Arc<Mutex<MitmMaterial>>, target: &str) -> Option<Arc<CertifiedKey>> {
     let mut params = match target.parse::<IpAddr>() {
         Ok(ip) => {
             let mut params = CertificateParams::new(Vec::<String>::new()).ok()?;
@@ -208,15 +220,27 @@ fn unique_serial() -> SerialNumber {
     SerialNumber::from_slice(&bytes)
 }
 
-fn parse_ca(ca: &CaPem) -> Result<(Certificate, KeyPair)> {
+fn parse_ca(ca: &CaMaterial) -> Result<(Certificate, KeyPair)> {
     let ca_params = CertificateParams::from_ca_cert_pem(&ca.cert)
         .context("parse CA certificate from the daemon configuration")?;
-    let ca_key =
-        KeyPair::from_pem(&ca.key).context("parse CA key from the daemon configuration")?;
+    let ca_key = parse_pkcs8_key(&ca.key)?;
     let ca_cert = ca_params
         .self_signed(&ca_key)
         .context("rebuild CA issuer params")?;
     Ok((ca_cert, ca_key))
+}
+
+/// The wrapped container carries PKCS#8 DER with no algorithm label. Try the
+/// two curves `generate-ca.sh` can produce.
+fn parse_pkcs8_key(der: &[u8]) -> Result<KeyPair> {
+    let der = Zeroizing::new(der.to_vec());
+    let pkcs8 = PrivatePkcs8KeyDer::from(der.as_slice());
+    for alg in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
+        if let Ok(key) = KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, alg) {
+            return Ok(key);
+        }
+    }
+    bail!("parse wrapped CA key: not an ECDSA P-256/P-384 PKCS#8 key")
 }
 
 fn signing_key_for(key: &KeyPair) -> Result<Arc<dyn SigningKey>> {
@@ -227,28 +251,20 @@ fn signing_key_for(key: &KeyPair) -> Result<Arc<dyn SigningKey>> {
 
 /// Loads the MITM CA from provisioned files.
 ///
-/// The certificate is public material. The private key must be a regular file
-/// owned by the daemon's euid with no group/world access (`0600`); symlinks are
-/// refused. Both files must parse; `Mitm::new` builds the process-wide leaf
-/// signer when the daemon assembles its runtime.
-pub fn load_ca(cert_path: &Path, key_path: &Path) -> Result<CaPem> {
+/// The certificate is public material. `ca_key_file` must be the wrapped
+/// container produced by `cvctl ca generate`; plaintext PEM is rejected.
+pub fn load_ca(cert_path: &Path, key_path: &Path) -> Result<CaMaterial> {
     let cert = read_public_pem(cert_path, "CA certificate")?;
-    let key = read_private_pem(key_path, "CA private key")?;
     if !cert.contains("BEGIN CERTIFICATE") {
         bail!(
             "CA certificate {} is not a PEM certificate",
             cert_path.display()
         );
     }
-    if !key.contains("PRIVATE KEY") {
-        bail!(
-            "CA private key {} is not a PEM private key",
-            key_path.display()
-        );
-    }
-    let ca = CaPem { cert, key };
-    // Parse both files here; the process-wide leaf key and signer are built by
-    // `Mitm::new` when the daemon assembles its runtime.
+    let key = ca_key::load_ca_key(key_path)?;
+    let ca = CaMaterial { cert, key };
+    // Parse the material here; the process-wide leaf key and signer are built
+    // by `Mitm::new` when the daemon assembles its runtime.
     parse_ca(&ca).context("validate CA material")?;
     Ok(ca)
 }
@@ -264,45 +280,6 @@ fn read_public_pem(path: &Path, role: &str) -> Result<String> {
         .with_context(|| format!("stat {role} {}", path.display()))?;
     if !md.is_file() {
         bail!("{role} {} is not a regular file", path.display());
-    }
-    let mut text = String::new();
-    let mut reader = file.take(1024 * 1024);
-    reader
-        .read_to_string(&mut text)
-        .with_context(|| format!("read {role} {}", path.display()))?;
-    if text.trim().is_empty() {
-        bail!("{role} {} is empty", path.display());
-    }
-    Ok(text)
-}
-
-fn read_private_pem(path: &Path, role: &str) -> Result<String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("open {role} {}", path.display()))?;
-    let md = file
-        .metadata()
-        .with_context(|| format!("stat {role} {}", path.display()))?;
-    if !md.is_file() {
-        bail!("{role} {} is not a regular file", path.display());
-    }
-    let euid = unsafe { libc::geteuid() };
-    if md.uid() != euid {
-        bail!(
-            "{role} {}: owner uid {} is not the daemon uid {}",
-            path.display(),
-            md.uid(),
-            euid
-        );
-    }
-    if md.mode() & 0o077 != 0 {
-        bail!(
-            "{role} {}: mode {:o} is group/world accessible; expected 0600",
-            path.display(),
-            md.mode() & 0o7777
-        );
     }
     let mut text = String::new();
     let mut reader = file.take(1024 * 1024);

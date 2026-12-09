@@ -102,19 +102,19 @@ agent 侧只持有 fakecred；CA 与 fakecred 如何交付给 agent 由部署方
 |---|---|---|---|
 | **cvproxyd（daemon）** | 1. 监听与拦截 <br>2. 凭据与出站重建<br> 3. MITM 信任 <br> 4. 上游连接与流式转发<br> 5. 凭据配置和查询 | cvstore<br>netfilter | 独立进程 |
 | **cvstore（凭据存储进程）** | 1. 提供凭据管理接口 <br>2. 负责凭据信息存储<br> | 无 | 独立进程 |
-| **cvclient（CLI）** | 实现相关CLI命令 | cvproxyd | OPT 命令 |
+| **cvctl（CLI）** | 实现相关CLI命令 | cvproxyd | OPT 命令 |
 
 **周边组件**
 
 | 组件 | 和需求组件的交互 |
 |---|---|
-| **agent tool** | 非安全组件，向远端发起网络访问，被 `cvproxyd` 数据面拦截并处理，不直接访问 `cvstore`、`cvclient` |
+| **agent tool** | 非安全组件，向远端发起网络访问，被 `cvproxyd` 数据面拦截并处理，不直接访问 `cvstore`、`cvctl` |
 | **网关 / 管理客户端** | 经 `mgmt.sock`（以 root 接入）与 `cvproxyd` 交互，进行凭据等配置 |
 | **netfilter（内核）** | 捕获规则由 `cvproxyd` 启动时写入；内核按规则把目标 TCP 443 DNAT 到 `cvproxyd` 的 `4100` 入口 |
 
 **模块间关系**
 
-- `cvclient` 通过 `mgmt.sock` 与 `cvproxyd`  通信；网关/管理客户端走同一接口；
+- `cvctl` 通过 `mgmt.sock` 与 `cvproxyd`  通信；网关/管理客户端走同一接口；
 - `cvproxyd` 通过 `store.sock`与`cvstore`进行交互，配置或查询凭证；
 - agent tool 的流量由 netfilter模块路由到 `cvproxyd` 的代理入口
 
@@ -275,7 +275,7 @@ socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可�
 | GET | `/v1/health` | 探活；`data_list` 探测 store 可达性，不改状态 | — | `status`（`ok`/`degraded`）<br>`version`<br>`listen_transparent`<br>`credentials`<br>`store`（`ok`/`unavailable`）<br>`uptime_ms` |
 | GET | `/v1/credentials/list` | 列出全部 credential（含 fakecred，不含 `real_cred`） | — | `credentials[]`（每项为 credential 投影） |
 | GET | `/v1/credential/get` | 按 `fake_cred` 读取；不存在 404 | `fake_cred`（query） | credential 投影 |
-| POST | `/v1/credential/add` | 创建一条 credential（目标 + 认证方式 + real_cred 一起写入）；`name` 同名拒绝，`fake_cred` 由 daemon 生成 | `name`（body）<br>`type`（body，只允许 `https`）<br>`user_id`（body）<br>`user_name`（body）<br>`real_cred`（body）<br>`allowed_hosts`（body，非空）<br>`rules`（body，可选，v1 只接受空） | credential 投影（含 `fake_cred`） |
+| POST | `/v1/credential/add` | 创建一条 credential（目标 + 认证方式 + real_cred 一起写入）；`name` 同名拒绝；`fake_cred` 可由调用方指定（须格式合法且未被占用），省略时由 daemon 生成 | `name`（body）<br>`type`（body，只允许 `https`）<br>`user_id`（body）<br>`user_name`（body）<br>`real_cred`（body）<br>`allowed_hosts`（body，非空）<br>`rules`（body，可选，v1 只接受空）<br>`fake_cred`（body，可选） | credential 投影（含 `fake_cred`） |
 | POST | `/v1/credential/update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `fake_cred`（query）<br>`name`（body，可选，同名拒绝）<br>`user_id`（body，可选）<br>`user_name`（body，可选）<br>`allowed_hosts`（body，可选）<br>`rules`（body，可选，v1 只接受空） | credential 投影 |
 | POST | `/v1/credential/remove` | 按 `fake_cred` 删除该 credential 及其 `real_cred` | `fake_cred`（query） | `fake_cred` |
 | GET | `/v1/validate` | 重读全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]` |
@@ -314,25 +314,28 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 
 属 `cvstore` 内部接口，不对外暴露；原语、路径规则与实现要求见 §4.2.5.1。
 
-#### 4.1.3 cvclient 接口
+#### 4.1.3 cvctl 接口
 
-`cvclient` 是凭据保险箱提供的CLI命令，通过
+`cvctl` 是凭据保险箱提供的CLI命令，通过
 `mgmt.sock` 与后端`cvproxyd`通信。
 
 **命令列表**
 
 | 命令 | 功能 | 入参 | 出参 | 管理面接口 |
 |---|---|---|---|---|
-| `credential add` | 创建一条 credential：目标 + 认证方式 + `real_cred`；`name` 同名拒绝，`fake_cred` 由 daemon 生成 | `--name`<br>`--type`（只允许 `https`）<br>`--user-id`<br>`--user-name`<br>`--allow-host`（可重复，非空）<br>`--value-file` 或 `--value-stdin`（`real_cred`，不经 argv）<br>`--rule`（可重复，JSON，v1 只接受空） | credential 投影（含 `fake_cred`） | `POST /v1/credential/add` |
+| `credential add` | 创建一条 credential：目标 + 认证方式 + `real_cred`；`name` 同名拒绝；`fake_cred` 可显式指定，省略时由 daemon 生成 | `--name`<br>`--type`（只允许 `https`）<br>`--user-id`<br>`--user-name`<br>`--allow-host`（可重复，非空）<br>`--fake-cred`（可选）<br>`--value-file` 或 `--value-stdin`（`real_cred`，不经 argv）<br>`--rule`（可重复，JSON，v1 只接受空） | credential 投影（含 `fake_cred`） | `POST /v1/credential/add` |
+| `credential import` | 从 seed 文件批量导入（add-missing；每条调用一次 add） | `--file`（seed 文件，0600/root）<br>`--ignore-fake-cred`（可选，忽略 seed 中的 fake_cred） | `imported[]`、`skipped[]`、`failed[]`；有失败退出码 1 | `GET /v1/credentials/list` + `POST /v1/credential/add`（每条一次） |
 | `credential update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `--fake-cred`<br>`--name`（可选，同名拒绝）<br>`--user-id`（可选）<br>`--user-name`（可选）<br>`--allow-host`（可选，可重复）<br>`--rule`（可选，可重复，v1 只接受空） | credential 投影 | `POST /v1/credential/update?fake_cred=` |
 | `credential remove` | 按 `fake_cred` 删除 credential 及其 `real_cred`（轮换的前半程） | `--fake-cred` | `fake_cred` | `POST /v1/credential/remove?fake_cred=` |
 | `validate` | 重读全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]`；有违规退出码 3 | `GET /v1/validate` |
 | `dump` | 结构快照；默认打码 `real_cred`，CA 私钥永不输出 | `--secrets`<br>`--redacted`<br>`--format json` | `config`、`credentials` | `GET /v1/dump` |
 
-CA 不通过管理面生成或轮换：证书与私钥由部署方预置，daemon 启动时从
-`ca_cert_file` / `ca_key_file` 加载；`cvproxyd` 不再生成 CA。仓库提供
-`scripts/generate-ca.sh`（ECDSA P-256、0600 私钥、带 CA 扩展），也可用 openssl
-或企业 PKI 离线生成并保证私钥 `0600`。
+CA 不在 daemon 中生成：证书与私钥由 `cvctl ca` 离线生成（Rust，密钥对和
+自签证书在内存中生成，私钥直接包裹后落盘，不产生明文 PEM）。`ca.key` 不存在时生成新 CA；
+已存在时同一条命令重写分片（需要 `--oldkey`）；`--newkey` 强制生成新的 CA 密钥对和证书
+（需要重新分发 `ca.pem`）。`cvproxyd` 启动时只从 `ca_cert_file` / `ca_key_file` 加载并解包。
+仓库保留 `scripts/generate-ca.sh` 作为 `cvctl ca` 的薄包装，也可用企业 PKI 生成证书并自行
+完成包裹。
 
 
 ### 4.2 功能设计
@@ -391,7 +394,18 @@ cvproxyd 只创建自己的 `CREDSVAULT_PREROUTING` 链和 `PREROUTING` 跳转�
 **证书与信任规则**
 
 - CA 证书与私钥由部署方预置为本地文件（`ca_cert_file` / `ca_key_file`），`cvproxyd` 启动时加载并校验；
-  私钥要求 `0600`、属主为运行 uid、拒绝 symlink。CA 证书是公开材料，由部署方分发。
+  CA 证书是公开材料，由部署方分发。
+- **CA 私钥不以明文落盘**：`ca_key_file` 默认是一个带格式标识的 JSON 容器，使用
+  AES-256-GCM 加密 PKCS#8 私钥；KEK 由两份 32 字节随机分片与一个编译期域分离常量经
+  PBKDF2-HMAC-SHA256（10 万次）派生。S1 是容器同目录的 `1.bin`，S2 固定在
+  `/etc/credsvault/2.bin`；三者都要求 `0600`、属主为运行 uid、拒绝 symlink。
+  明文 PEM 私钥在启动时被拒绝，部署必须先运行 `cvctl ca` 生成容器；
+  `cvctl ca --oldkey` 可在 `ca.key` 已存在时重写分片（不更换 CA 密钥）；
+  `cvctl ca --newkey` 强制生成新的 CA 密钥对和证书（需要重新分发 `ca.pem`）。
+  rewrap 不是多文件原子操作：它会先删除旧 `ca.key`/`1.bin`/`2.bin`，再写新集合；中断时
+  启动会因缺少文件或认证失败而拒绝启动，需要手工重置 CA（`cvctl ca --newkey` 并重新分发
+  `ca.pem`）。
+  该方案防止部分文件/备份泄露，不防整盘失窃或 root 读取进程内存。
 - 叶子密钥对在 daemon 启动时生成一次，进程生命周期内复用；叶子证书按已判定目标首次签发并缓存
   （缓存有上限）：域名目标使用 DNS SAN，IP 目标使用 IP SAN。
 - 目标判定：ClientHello 有域名 SNI 时用 SNI；无 SNI 时用 `SO_ORIGINAL_DST` 的原始目的 IP；
@@ -502,7 +516,7 @@ agent 侧看到的值。
 }
 ```
 
-`fake_cred` 可以省略；省略时由 cvproxyd 生成，部署方需要通过 `cvclient dump`
+`fake_cred` 可以省略；省略时由 cvproxyd 生成，部署方需要通过 `cvctl dump`
 或管理面 `GET /v1/credentials/list` 获取后交给 agent。
 
 两种凭据配置方式（启动 seed 与 admin 管理面）的完整说明见
@@ -524,8 +538,8 @@ agent 侧看到的值。
 **进程边界**：`cvstore` 是纯存储与权限边界，不是 release condition，也不是策略引擎；它不判断
 content 中是否含 cred，所有“不得输出 `real_cred`”的投影由 daemon 完成。daemon 与 `cvstore` 的 uid
 都能读到全部 `real_cred`，`cvstore` 保护的是持久化状态与文件权限，不是“daemon 拿不到 cred”。启动时一次性
-加载并校验全部 credential，不做懒加载；任一校验失败即退出。CA 私钥由部署方预置为受保护的本地
-文件，不在 `cvstore` 的权限或加密边界内。
+加载并校验全部 credential，不做懒加载；任一校验失败即退出。CA 私钥由部署方以"包裹容器 + 分片"的形式
+预置为受保护的本地文件，不在 `cvstore` 的权限或加密边界内。
 
 ##### 4.2.5.1 存储后端
 
@@ -651,7 +665,7 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 |---|---|---|
 | `cvproxyd` | 数据面 daemon：ingress、TLS、registry、policy、rewrite、上游连接、审计、统一管理面、store client | root（V1；独立用户为后续） |
 | `cvstore` | 存储进程：AF_UNIX IPC + backend | root（V1；独立用户为后续） |
-| `cvclient` | 管理 OPT | 管理员（root），无常驻进程 |
+| `cvctl` | 管理 OPT | 管理员（root），无常驻进程 |
 
 部署时应由 `cvproxyd-supervisor` 包裹 `cvproxyd`：daemon 正常退出时自行删除捕获规则，异常退出后
 由 supervisor 执行 `cvproxyd uninstall-capture`。systemd 部署可用
