@@ -8,6 +8,10 @@ on:
       - update
     branches:
       - master
+    paths:
+      - 'AgentMoss/**'
+      - 'ci/run_tests.sh'
+      - '.gitcode/workflows/pr-unit-tests.yml'
   pull_request_comment:
     types:
       - created
