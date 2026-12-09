@@ -57,6 +57,23 @@ def test_short_budget_failure_does_not_wait_for_unusable_retry(monkeypatch):
     assert time.monotonic() - started < 0.5
 
 
+def test_max_retries_is_total_attempts_not_extra_retries(monkeypatch):
+    """AGENT_MOSS_LLM_RETRIES=1 只调 1 次（与 TS 对齐，不是“1 次重试=2 次调用”）。"""
+    attempts = []
+
+    def failed_call(**kwargs):
+        attempts.append(1)
+        raise ConnectionError("local endpoint unavailable")
+
+    monkeypatch.setattr(llm_analyzer, "call_llm", failed_call)
+    monkeypatch.setattr(llm_analyzer, "get_llm_timeout", lambda: 10.0)
+
+    with pytest.raises(llm_analyzer.LLMAnalysisFailure, match="ConnectionError"):
+        run_analysis(Config(retry=RetryConfig(max_retries=1, retry_interval=0.0)))
+
+    assert len(attempts) == 1
+
+
 @pytest.mark.parametrize("retry_interval", [0.0, 0.05])
 def test_sufficient_budget_preserves_retry_and_delay(monkeypatch, retry_interval):
     attempts = []

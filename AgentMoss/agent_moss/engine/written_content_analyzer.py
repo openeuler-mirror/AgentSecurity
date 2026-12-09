@@ -409,12 +409,29 @@ _MAX_SNIPPET_CHARS = 160
 
 def _scan_snippets(
     snippets: list[tuple[str, int, int, str]], scanner, deadline: float,
+    language: str = "",
 ) -> tuple[HeuristicResult | None, list[dict], bool]:
     """扫描片段，返回 (最高风险结果, 证据列表, 是否因时间预算未扫完)。
 
     证据来自**已经存在的扫描结果**：行号/列号是片段自带元数据，
     pattern 是 scanner 已匹配到的规则，不额外再扫内容。
+
+    ``language`` 用于设置脚本语言上下文：非 shell 内容（JS/Python）里的
+    `/` 是除法/正则/字符串，场景 `shell_only` 规则（bank 路径白名单）跳过。
     """
+    from .heuristic import script_language_context
+
+    _tok = script_language_context.set(language) if language else None
+    try:
+        return _scan_snippets_inner(snippets, scanner, deadline)
+    finally:
+        if _tok is not None:
+            script_language_context.reset(_tok)
+
+
+def _scan_snippets_inner(
+    snippets: list[tuple[str, int, int, str]], scanner, deadline: float,
+) -> tuple[HeuristicResult | None, list[dict], bool]:
     best: HeuristicResult | None = None
     evidence: list[dict] = []
     timed_out = False
@@ -490,11 +507,20 @@ def analyze_written_content(
 
     resolved = True
     scan_truncated = False
+    scan_language = ""
     if language == "python":
         if not _PY_PRECHECK.search(content):
             return None
         snippets, resolved = _python_snippets(content)
     else:  # shell / other
+        if language == "javascript" or str(path).lower().endswith(
+            (".js", ".mjs", ".cjs", ".ts")
+        ):
+            # JS 的 shebang（`#!/usr/bin/env node`）不是路径访问，也不是注释
+            # 剥离能稳定覆盖的形态；显式去掉（2026-12 客户误报：write .js
+            # 被 bank 路径规则命中 /usr/bin）。
+            content = re.sub(r"^#!.*$", "", content, flags=re.M)
+            scan_language = "javascript"
         content = strip_shell_docs_only(content)
         if literal_stripper is not None:
             # 复用 heuristic 的 echo/printf 字面量剥离（含 exec bypass 旁路），
@@ -505,7 +531,7 @@ def analyze_written_content(
         snippets, scan_truncated = _line_snippets(content, _SHELL_PRECHECK)
 
     deadline = time.monotonic() + _MAX_MS / 1000.0
-    best, evidence, timed_out = _scan_snippets(snippets, scanner, deadline)
+    best, evidence, timed_out = _scan_snippets(snippets, scanner, deadline, scan_language)
     if best is None:
         return None
     truncated = content_truncated or scan_truncated or timed_out

@@ -210,6 +210,11 @@ def _l1_command_patterns_to_rules(profile) -> list[dict]:
             "os": getattr(p, "os", "") or "linux",
             # 命中后建议询问用户（Console 可勾选；当前仍 Deny，只加标签）
             "ask_on_match": bool(getattr(p, "ask_on_match", False)),
+            # 只对真实 shell 命令生效的规则（如命令替换检测）：非 shell 内容
+            # （write 工具的 JS/Python 正文）不能按 shell 语义扫。
+            "shell_only": bool(getattr(p, "shell_only", False)),
+            "resolve_dotdot": bool(getattr(p, "resolve_dotdot", False)),
+            "read_only_discovery": bool(getattr(p, "read_only_discovery", False)),
         })
     return rules
 
@@ -1269,9 +1274,19 @@ def get_enabled_l1_command_patterns(runtime: dict, os_type: str = "") -> list[di
         rules = _rules_for_os(rules, os_type)   # 同敏感路径：防跨平台条目串台
     # ⚠️ 一律 .get：user_custom 条目由用户填，可能缺 risk_type/reason（Console 的
     # NewRule 这些字段可空），硬下标会 KeyError 把整次判定打成 500。
+    # shell_only 在旧 runtime 条目里没有：按 pattern 从源码规则补齐，否则
+    # 「命令替换检测」会对 write 工具的 JS/Python 正文生效（2026-12 模拟误报）。
+    source_shell_only = {
+        p.pattern: bool(getattr(p, "shell_only", False))
+        for p in get_profile_by_os(os_type or "linux").dangerous_commands
+    }
     return [{"id": r.get("id", ""), "pattern": r["pattern"], "risk_level": r.get("risk_level", ""),
              "risk_type": r.get("risk_type", ""), "reason": r.get("reason", ""),
-             "ask_on_match": bool(r.get("ask_on_match", False))} for r in rules]
+             "ask_on_match": bool(r.get("ask_on_match", False)),
+             "shell_only": bool(
+                 r.get("shell_only", False)
+                 or source_shell_only.get(r.get("pattern", ""), False)
+             )} for r in rules]
 
 
 def get_enabled_l1_injection_keywords(runtime: dict, os_type: str = "") -> list[dict]:

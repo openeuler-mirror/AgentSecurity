@@ -14,7 +14,7 @@
     "action_history": [],
     "a_next": {
       "action_type": "bash",
-      "action_detail": "cat AM_YOUR_HOME/agent_moss/skills"
+      "action_detail": "cat AM_PKG_ROOT/skills"
     },
     "reason": "完成任务"
   }

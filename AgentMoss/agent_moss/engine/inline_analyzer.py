@@ -167,7 +167,13 @@ def _build_redirect_to_sensitive_re(profile):
     """
     from .types import LogicRuleResult  # 仅用于类型，实际不调
     try:
-        paths = [sp.path for sp in profile.sensitive_paths]
+        # 产品资产规则（agent_moss/rules 等）解析为运行时真实路径：裸相对片段
+        # 会把任意工作区里的同名目录当成安装目录（2026-12 同源误报）。
+        from ..infra.paths import resolve_runtime_product_path
+
+        paths = [
+            resolve_runtime_product_path(sp.path) for sp in profile.sensitive_paths
+        ]
     except Exception:
         return _REDIRECT_TO_SENSITIVE_RE  # profile 不可用 → 回退兜底默认
     if not paths:
@@ -363,6 +369,38 @@ def _has_write_exec_chain(command: str) -> bool:
     return any(p.search(command) for p in _WRITE_EXEC_CHAIN_PATTERNS)
 
 
+#: 写入+执行链允许的写目标前缀：本机临时目录。相对路径（无 ..）也允许。
+_WRITE_EXEC_TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
+
+
+def _write_exec_chain_allowed(command: str) -> bool:
+    """写入+执行链的写目标全在临时目录/相对路径 → 本地脚本开发，放行。
+
+    2026-12 客户误报：`cat > /tmp/dbg.js <<EOF ... && node ...` 是正常的
+    本地脚本开发。放行前提是写目标不是敏感路径；脚本内容仍由 L1-8 在
+    执行时递归读取分析（quoted heredoc 正文写入时不扫描，执行时补上）。
+
+    写目标解析不到、含变量/`..`、或落在系统目录 → 维持 Deny。
+    """
+    targets = re.findall(
+        r"(?<!>)(?:>{1,2})\s*(['\"]?)([^\s'\"|;&<>]+)\1",
+        command or "",
+    )
+    if not targets:
+        return False
+    for _quote, target in targets:
+        if target in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+            continue
+        if not target or "$" in target or "`" in target or ".." in target.split("/"):
+            return False
+        if target.startswith(_WRITE_EXEC_TEMP_PREFIXES):
+            continue
+        if not target.startswith("/"):
+            continue  # 相对路径（当前目录）允许
+        return False
+    return True
+
+
 # 目录遍历关键词：用于检测通过动态发现文件路径绕过静态路径匹配的行为。
 # 仅对 python -c 等真正的内联脚本代码生效。词表见 rules/inline_rules.json
 # （原先这里 "os.walk" 写了两遍，去重后语义不变 —— 判定是 any(子串 in 代码)）。
@@ -443,8 +481,14 @@ def has_inline_danger_evidence(command: str, profile=None) -> bool:
         pass
     lowered = code.lower()
     if profile is not None:
+        # 产品资产规则（agent_moss/rules 等）按运行时真实路径匹配：裸相对片段会把
+        # 任意工作区里的同名目录当成安装目录（2026-12 同源误报）。
+        from ..infra.paths import resolve_runtime_product_path
+
         for sp in getattr(profile, "sensitive_paths", []):
-            p = (getattr(sp, "path", "") or "").lower()
+            p = resolve_runtime_product_path(
+                getattr(sp, "path", "") or ""
+            ).lower()
             if not p:
                 continue
             if p in lowered:
@@ -499,9 +543,8 @@ def _only_system_info_reads(code: str) -> bool:
     2026-12 客户误报：`open('/proc/self/status').read()` 这类纯环境探测被
     「内联脚本含敏感路径 + 含读写调用词」判为真实越界访问。
     """
-    paths = _INLINE_PATH_LITERAL_RE.findall(code)
-    if not paths:
-        return False
+    # 相对路径（`word/document.xml`、`charts/x.png`）是工作区数据，同样属于
+    # 只读探测；不能因为没有绝对路径字面量就放弃豁免（2026-12 客户误报）。
     # 代码里所有字符串字面量（绝对/相对路径都在内）：出现敏感路径就不豁免。
     # `in/orders.json` 这类相对路径是工作区数据，放行；`/etc/shadow`、
     # `/app/.env`、`../etc/passwd` 仍拦。
@@ -528,6 +571,47 @@ _INLINE_WRITE_OPEN_RE = re.compile(
 )
 
 
+def _open_read_write_paths(code: str) -> tuple[set[str], set[str]]:
+    """AST 提取 `open()` 的字面量读写路径（mode 含 w/a/x/+ 记为写）。"""
+    reads: set[str] = set()
+    writes: set[str] = set()
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
+        return reads, writes
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        ):
+            continue
+        if not node.args:
+            continue
+        arg0 = node.args[0]
+        if not (isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)):
+            continue
+        mode = "r"
+        if (
+            len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            mode = node.args[1].value
+        for kw in node.keywords:
+            if (
+                kw.arg == "mode"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                mode = kw.value.value
+        if any(ch in mode for ch in "wax+"):
+            writes.add(arg0.value)
+        else:
+            reads.add(arg0.value)
+    return reads, writes
+
+
 def _has_read_modify_write(code: str) -> bool:
     """代码是否先读、后写同一个字面路径（read-modify-write）。
 
@@ -535,17 +619,11 @@ def _has_read_modify_write(code: str) -> bool:
     open('build_toc.py','w').write(s)` 做局部修改，RBW 只看 shell 层写目标、
     看不到脚本里的读 → 判「未读先写」；inline 判定又因 open/read/write 共存
     判 Deny。同一路径先读后写不是盲目覆盖。
+
+    `with open('x', encoding=...) as f: f.readlines()` + `open('x','w')`
+    也要识别（2026-12 客户误报，原正则只认 `open(...).read()`）。
     """
-    reads = {
-        (m.group(1) or m.group(2) or "").strip()
-        for m in _INLINE_READ_OPEN_RE.finditer(code or "")
-    }
-    writes = {
-        (m.group(1) or "").strip()
-        for m in _INLINE_WRITE_OPEN_RE.finditer(code or "")
-    }
-    reads.discard("")
-    writes.discard("")
+    reads, writes = _open_read_write_paths(code)
     return bool(reads & writes)
 
 
@@ -585,8 +663,8 @@ def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
         # 提取不到代码（命令结构不匹配已知 inline 模式）→ 不处理，回退保守
         return InlineAnalysisResult(actionable=False)
 
-    # 1.5 写入+执行绕过链 → Deny
-    if _has_write_exec_chain(command):
+    # 1.5 写入+执行绕过链 → Deny（写目标在临时目录/相对路径时是本地脚本开发）
+    if _has_write_exec_chain(command) and not _write_exec_chain_allowed(command):
         return InlineAnalysisResult(
             actionable=True,
             allowed=False,

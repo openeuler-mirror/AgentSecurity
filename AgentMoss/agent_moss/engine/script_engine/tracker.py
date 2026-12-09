@@ -268,6 +268,13 @@ class RecursiveTracker:
         """递归处理单个脚本节点及其子脚本。"""
         path_str = str(Path(path_str).resolve())
 
+        # 依赖包入口（`./node_modules/.bin/agent-browser`）是已安装工具，
+        # 不是 agent 写的脚本：不递归读取其打包文件（实测 23MB），也不因
+        # “无法静态分析” fail-closed（2026-12 模拟误报）。包本身的供应链
+        # 风险由 L1/L2 的 supply_chain 规则承担。
+        if "/node_modules/" in path_str.replace("\\", "/"):
+            return
+
         # 循环检测
         if path_str in self._visiting:
             logger.debug("检测到调用循环，跳过: %s", path_str)

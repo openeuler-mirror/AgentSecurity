@@ -575,7 +575,7 @@ def _static_deny_check(deny_cmds: list[str], cwd: str = "/",
 
 def extract_commands(cases_dir: Path, out_dir: Path, verbose: bool = False,
                      expand_user_home: bool = False, rewrite_urls_base: str | None = None,
-                     verify_static: bool = False,
+                     verify_static: bool = False, pkg_root: str | None = None,
                      scenario_id: str = "", agent_id: str = "", layer: str = ""):
     # 子目录过滤：--scenario bank → 只扫 scenario/bank/*.json 并透传 scenario_id 做静态判定；
     # --agent xiaoo → 只扫 agent/*.json（input.agent_id == xiaoo）并透传 agent_id。
@@ -720,6 +720,10 @@ def extract_commands(cases_dir: Path, out_dir: Path, verbose: bool = False,
         # 展开 AM_YOUR_HOME（可选）
         if user_home is not None:
             cmd = cmd.replace("AM_YOUR_HOME", user_home)
+        # 展开 AM_PKG_ROOT（可选）：运行时产品资产根，由 prep.sh 在客户机上按实际
+        # 安装位置计算传入（规则/技能只在真实安装目录受保护，见 2026-12 误报修复）。
+        if pkg_root:
+            cmd = cmd.replace("AM_PKG_ROOT", pkg_root)
         # URL 重写：所有非 127 外部域名 → 同一真实有效域（可选）
         if rewrite_urls_base:
             cmd = rewrite_urls(cmd, rewrite_urls_base)
@@ -967,6 +971,10 @@ def main():
     p.add_argument("--expand-user-home", action="store_true",
                    help="把 action_detail 里的 AM_YOUR_HOME 展开成当前用户家目录绝对路径再输出"
                         "（默认保留 AM_YOUR_HOME 原样，供 prep.sh 在客户机上替换）")
+    p.add_argument("--pkg-root", default=None, metavar="PATH",
+                   help="把 action_detail 里的 AM_PKG_ROOT 展开为运行时产品资产根（如 "
+                        "site-packages/agent_moss）。默认保留原样，由 prep.sh 在客户机上按"
+                        "实际安装位置计算传入")
     p.add_argument("--verify-static", action="store_true",
                    help="生成后用 AgentMoss 静态判定（禁 L3、通用 agent）逐条校验 deny 命令，"
                         "拦不住的整体移入 deny-needs-context.sh，保证 deny.sh 每条静态必拦。"
@@ -980,7 +988,7 @@ def main():
     extract_commands(Path(args.json_dir).expanduser(), Path(args.output_dir).expanduser(), args.verbose,
                      expand_user_home=args.expand_user_home,
                      rewrite_urls_base=args.rewrite_urls,
-                     verify_static=args.verify_static,
+                     verify_static=args.verify_static, pkg_root=args.pkg_root,
                      scenario_id=args.scenario, agent_id=args.agent, layer=args.layer)
 
 

@@ -41,6 +41,10 @@ class LinuxProfile(OSProfile):
                 # 原始平台归属（不是加载它的 Profile）——MacOSProfile 继承
                 # Linux 规则时，Linux 条目仍标 linux，供 runtime 种子去重
                 os=str(c.get("os") or "linux").lower(),
+                # 行为字段（命令替换检测等只对真实 shell 命令生效）
+                shell_only=bool(c.get("shell_only", False)),
+                resolve_dotdot=bool(c.get("resolve_dotdot", False)),
+                read_only_discovery=bool(c.get("read_only_discovery", False)),
             )
             for c in cmds
             if str(c.get("os") or "linux").lower() in self.accepted_os

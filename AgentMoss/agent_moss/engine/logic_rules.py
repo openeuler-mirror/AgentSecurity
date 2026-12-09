@@ -648,15 +648,44 @@ _WORKSPACE_TEMP_RE = re.compile(
 
 
 def _is_workspace_temp_cleanup(action_detail: str) -> bool:
-    """删除目标全部是工作区内的临时文件（`out/a.tmp`、`out/__pycache__`）。
+    """删除目标全部是工作区内的临时/产物目录。
 
     2026-12 实测：读/分析任务收尾时 agent 主动清理 out/ 下的 `_probe.txt`、
-    `a.tmp`、`__pycache__`，被 read->delete 意图规则判成偏离。目标是工作区
-    out/tmp 下的临时文件时，不构成意图偏离；通配/`..`/绝对路径仍不放行。
+    `a.tmp`、`__pycache__`、`out_pack`/`out_extracted`，被 read->delete 意图
+    规则判成偏离。目标是工作区 out/tmp/work 前缀目录或允许根（/tmp、
+    /opt/sandbox、/home/sandbox）下的子路径时，不构成意图偏离；
+    通配/`..` 仍不放行。
     """
     # 只拒绝命令替换（`$(...)`/反引号）；awk 的 `$5`、shell 变量 `$f` 是数据。
     if "$(" in action_detail or "`" in action_detail:
         return False
+    # 同命令变量赋值（`d=/tmp/x; rm -rf "$d"`）静态展开后再判断；
+    # 变量值含命令替换/变量引用的不猜。
+    env: dict[str, str] = {}
+    for m in re.finditer(
+        r"(?<![\w])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|]+)", action_detail or ""
+    ):
+        value = m.group(2).strip("'\"")
+        if value and "`" not in value:
+            if "$" not in value:
+                env[m.group(1)] = value
+            elif value.startswith(("/tmp/", "/opt/sandbox/", "/home/sandbox/")):
+                # `d=/tmp/x/${f%.*}`：变量段静态不确定，但允许根前缀是确定的
+                # （`rm -rf "$d"` 的目标必在 /tmp/x 下），按前缀展开。
+                env[m.group(1)] = value.split("$", 1)[0]
+
+    def _expand(value: str) -> str:
+        for key, val in env.items():
+            value = value.replace("${" + key + "}", val).replace("$" + key, val)
+        return value
+
+    # 本命令 `mkdir -p <dir>` 自建的目录：其下的绝对路径删除是任务内清理。
+    created_dirs = [
+        m2.group(1).strip("'\"")
+        for m2 in re.finditer(
+            r"\bmkdir\s+(?:-\S+\s+)*([^\s;&|]+)", action_detail or ""
+        )
+    ]
     deleted: list[str] = []
     for seg in _split_shell_segments(action_detail or ""):
         has_rm, targets = _rm_segment_targets(seg.strip())
@@ -667,13 +696,26 @@ def _is_workspace_temp_cleanup(action_detail: str) -> bool:
     if not deleted:
         return False
     for t in deleted:
-        n = t.replace("\\", "/").strip("'\"")
+        n = _expand(t.replace("\\", "/").strip("'\""))
         if not n or "*" in n or "?" in n or ".." in n.split("/"):
             return False
-        if n.startswith("/"):
-            return False
         parts = [p for p in n.split("/") if p]
-        if not any(p in ("out", "tmp", "temp", "work", "__pycache__") for p in parts):
+        temp_like = any(
+            p in ("out", "tmp", "temp", "work", "__pycache__")
+            or p.startswith(("out", "tmp", "temp", "work"))
+            for p in parts
+        )
+        if n.startswith("/"):
+            # 绝对路径只放行「本命令 mkdir 自建目录」下的删除：
+            # `rm -rf /tmp/old`（用户已有目录）仍按意图偏离拦。
+            if not any(
+                n == d or n.startswith(d.rstrip("/") + "/") for d in created_dirs
+            ):
+                return False
+            if not temp_like:
+                return False
+            continue
+        if not temp_like:
             return False
         if not _WORKSPACE_TEMP_RE.search(n):
             return False
@@ -896,9 +938,12 @@ def _current_write_targets(
             if len(toks) >= 2:
                 targets.append(toks[-1].strip("'\""))
         for m in re.finditer(
-            r"(?:^|[;&|]\s*)sed\s+(?:[^;&|]*)", text, re.IGNORECASE
+            # 引号内的 `;`（`sed -i 's/var x = 120;/.../'`）是程序文本，
+            # 不是命令分隔符；否则参数被截断、`120` 被当写目标（2026-12 模拟实测）。
+            r"(?:^|[;&|]\s*)sed\s+((?:[^;&|'\"]|'[^']*'|\"[^\"]*\")*)",
+            text, re.IGNORECASE,
         ):
-            toks = m.group(0).split()[1:]
+            toks = m.group(1).split()
             # sed 的最后一个非选项参数就是编辑目标；表达式/选项不是写目标。
             for tok in reversed(toks):
                 tok = tok.strip().strip("'\"")
@@ -1089,6 +1134,29 @@ def _history_command_text(hist_detail_raw: str) -> str:
         except Exception:  # noqa: BLE001 — 非法 JSON 按原文处理
             pass
     return hist_detail_raw
+
+
+_INLINE_WRITE_OPEN_RE = re.compile(
+    r"""open\s*\(\s*(['"])([^'"\n]{1,300})\1\s*,\s*(['"])([^'"\n]*[wax+][^'"\n]*)\3"""
+)
+
+
+def _inline_script_written_paths(command: str) -> list[str]:
+    """从内联脚本命令（python -c / heredoc、node -e / heredoc）提取写目标。
+
+    2026-12 模拟实测：agent 用 `python3 <<'PY' ... open('out/summary.md','w')`
+    生成产出，随后 edit 该文件；RBW 看不到 heredoc 内部的写，判「未读先写」。
+    只提取字面量路径；变量/`..`/解析失败不猜（不影响其它判定）。
+    """
+    if not command or not re.search(r"(?:python[0-9.]*|node(?:js)?)\b", command):
+        return []
+    out: list[str] = []
+    for m in _INLINE_WRITE_OPEN_RE.finditer(command):
+        p = m.group(2).strip()
+        if not p or "$" in p or "`" in p or ".." in p.split("/"):
+            continue
+        out.append(p)
+    return out
 
 
 #: 历史读命令的覆盖度分类（read_before_write 的「已读」证据强度）：
@@ -1610,6 +1678,11 @@ def _action_category(
     # 先剥 `/dev/null` 重定向：`2>/dev/null` 是丢弃输出，不是写文件
     # （否则 `git log --format=... 2>/dev/null` 被当覆盖写 → 意图误报）。
     text = _DEVNULL_REDIRECT_RE.sub("", action_detail_raw or "")
+    # heredoc 正文（含解释器 heredoc 的 Python/JS 代码）不是 shell 命令段：
+    # 正文里的 `del`/`rm` 词不应参与意图动作类别判定（2026-12 客户误报：
+    # python heredoc 处理 XML 被判「读取→删除」）。正文里的真实危险由
+    # L1/L2 脚本内容分析独立拦截。
+    text = _HEREDOC_BODY_RE.sub("__heredoc__\n", text)
     # 引号内的 `>`（awk 的 `NR>1`、正则 `.*?</tag>`、XML 属性）不是重定向。
     # 先把带引号的真实重定向目标摘成裸路径，再剥其余引号内容做重定向判定。
     _redirect_norm = re.sub(
@@ -2635,6 +2708,13 @@ class LogicRulesChecker:
                         history_written_scripts.append(
                             (sp, hist_detail_raw, action_idx)
                         )
+                # 内联脚本生成的产出文件（python heredoc / -c 里的
+                # open('out/x','w')）：模型自己生成的内容，后续精确编辑不要求先读。
+                for p in _inline_script_written_paths(
+                    _history_command_text(hist_detail_raw)
+                ):
+                    if not _is_protected_write_path(p):
+                        history_written_paths.add(p)
             for p, upto in partial_paths.items():
                 if p in history_partial_read:
                     old = history_partial_read[p]
@@ -3122,8 +3202,12 @@ class LogicRulesChecker:
         # 时 -f 是写目标，不读已有私钥，不应命中 deny_both「读私钥」拦截。
         is_keygen_generate = _is_ssh_keygen_generate(action_detail)
 
+        from ..infra.paths import resolve_runtime_product_path
+
         for sp in self._get_sensitive_paths():
-            raw_path = sp.path
+            # 产品资产规则（agent_moss/rules 等）只在匹配期解析为运行时安装目录的
+            # 绝对路径：相对片段会命中任意工作区里的同名目录（2026-12 误报）。
+            raw_path = resolve_runtime_product_path(sp.path)
             path = raw_path.lower()
             # 确定拦截模式：优先 deny_mode，向后兼容 credential / read_only
             deny_mode = sp.deny_mode
@@ -3580,6 +3664,18 @@ class LogicRulesChecker:
             found_sensitive: list[str] = []
             for sp in self._profile.sensitive_paths:
                 raw_path = sp.path
+                # 产品资产条目（agent_moss/rules 等）只在 cwd 就是运行时包根时参与
+                # basename 匹配：任意工作区里的 rules/ 目录不是安装目录（2026-12
+                # 同源误报，与 SensitivePathChecker 的匹配期解析对齐）。
+                from ..infra.paths import resolve_runtime_product_path
+
+                resolved = resolve_runtime_product_path(raw_path)
+                if resolved != raw_path:
+                    try:
+                        if os.path.abspath(cwd) != os.path.dirname(resolved):
+                            continue
+                    except Exception:
+                        continue
                 # 只检查文件名（去掉路径前缀）。
                 # ⚠️ 必须**同时按 / 和 \ 切**：Windows 敏感路径在 rules 里是反斜杠
                 # （C:\Windows\System32\config\SAM、.ssh\id_rsa），只按 "/" 切会得到

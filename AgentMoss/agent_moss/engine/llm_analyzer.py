@@ -463,6 +463,9 @@ class LLMAnalyzer:
             self._log_prompt(judge_prompt, a_next, log_path)
 
         # 5. 调用 LLM（带超时和重试）
+        # 尝试总次数（不是“重试次数”）：AGENT_MOSS_LLM_RETRIES=N 表示最多 N 次
+        # 调用，0/1 均按 1 次处理。此口径与 TS `resolveLlmBudget()` 严格对齐
+        # （2026-12 修：TS 曾用 `attempt <= maxRetries`，同配置多调一次模型）。
         max_retries = max(1, config.retry.max_retries)
         retry_interval = max(0.0, config.retry.retry_interval)
         _call_start = time.monotonic()  # 记录调用开始时间，用于精确计算耗时
