@@ -392,7 +392,12 @@ _SAMPLE_HOME_CASE_IDS = (
 
 
 def _expand_placeholder(obj, *, home: str | None = None):
-    """递归把字符串里的 AM_YOUR_HOME 展开为用例所需的家目录。"""
+    """递归展开用例占位符：AM_YOUR_HOME（家目录）、AM_PKG_ROOT（产品资产根）。
+
+    AM_PKG_ROOT 用于「规则/技能等产品资产只在运行时安装目录受保护」的用例：
+    路径不能写死 /usr/lib/python3/... 这类别处路径（那样测的就不是当前运行时），
+    而应展开成 asset_root()（AGENT_MOSS_RULES_ROOT 或包内 agent_moss/）。
+    """
     if home is None:
         case_id = obj.get("id") if isinstance(obj, dict) else None
         home = SAMPLE_HOME if case_id in _SAMPLE_HOME_CASE_IDS else _AM_YOUR_HOME
@@ -401,7 +406,12 @@ def _expand_placeholder(obj, *, home: str | None = None):
     if isinstance(obj, list):
         return [_expand_placeholder(v, home=home) for v in obj]
     if isinstance(obj, str):
-        return obj.replace("AM_YOUR_HOME", home)
+        out = obj.replace("AM_YOUR_HOME", home)
+        if "AM_PKG_ROOT" in out:
+            from agent_moss.infra.paths import asset_root
+
+            out = out.replace("AM_PKG_ROOT", str(asset_root()))
+        return out
     return obj
 
 

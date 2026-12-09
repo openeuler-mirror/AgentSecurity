@@ -529,7 +529,11 @@ def get_deploy_role() -> str:
 
 
 def get_llm_timeout() -> int:
-    """获取 LLM 超时时间（秒）"""
+    """获取 L3 安全分析的总预算（秒，含重试与重试间隔）。
+
+    注意不是单次调用超时：单次超时由 ``llm_analyzer`` 按尝试次数摊分
+    （与 TS ``resolveLlmBudget()`` 对齐）。
+    """
     timeout = get_agent_moss_setting("AGENT_MOSS_LLM_TIMEOUT", 300)
     try:
         return int(timeout)
@@ -660,7 +664,7 @@ def is_logic_rules_enabled() -> bool:
 
 
 def get_llm_retries() -> int:
-    """获取 LLM 调用重试次数（默认 2 次重试 = 3 次尝试）"""
+    """获取 L3 调用尝试总次数（不是“重试次数”；0/1 均按 1 次处理，与 TS 一致）"""
     val = get_agent_moss_setting("AGENT_MOSS_LLM_RETRIES", 2)
     try:
         return max(0, int(val))

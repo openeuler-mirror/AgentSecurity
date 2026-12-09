@@ -9,12 +9,14 @@
 """
 
 import ast
+import io
 import json
 import os
 import posixpath
 import re
 import contextvars
 import shlex
+import tokenize
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,7 +25,7 @@ if TYPE_CHECKING:
     from ..agents.base import AgentExtensions
 
 from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
-from ..infra.paths import asset_dir
+from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
 
@@ -351,6 +353,12 @@ def _classify_shell_path_roles(
         if i >= len(parts):
             continue
         head = os.path.basename(parts[i]).lower()
+        if parts[i].startswith("/") and len(parts) > 1:
+            # 绝对路径命令（`/usr/bin/google-chrome --headless`、`/bin/sh -c`）是
+            # 执行位置，不是写目标；deny_write 的 /usr/bin 等不应因此拦截。
+            # 只有单个路径 token（`/etc/hosts`，工具声明的写目标）不是命令，
+            # 不能加入 meta，否则 append 到 /etc/hosts 会绕过 L1 敏感路径。
+            meta.append(parts[i])
         args = parts[i + 1:]
 
         target_dir = None
@@ -558,6 +566,10 @@ class SensitivePathChecker:
         if not target.startswith("/") or "\0" in target or ".." in target.split("/"):
             return HeuristicResult(hit=False)
         target = "/" + posixpath.normpath(target).lstrip("/")
+        # 产品资产规则（agent_moss/rules 等）按运行时真实路径匹配：裸相对片段会
+        # 命中任意工作区里的同名目录（2026-12 同源误报）。
+        from ..infra.paths import resolve_runtime_product_path
+
         for rule in self._get_sensitive_paths():
             if rule.dir_del_only or rule.risk_level not in ("medium", "high", "critical"):
                 continue
@@ -567,7 +579,7 @@ class SensitivePathChecker:
                 continue
             if rule.path == ".env" and _env_file_workspace_local(target, cwd, self._profile.os_type):
                 continue
-            path = rule.path.removeprefix("~/").rstrip("/")
+            path = resolve_runtime_product_path(rule.path).removeprefix("~/").rstrip("/")
             if not path:
                 continue
             if path.startswith("/"):
@@ -669,7 +681,11 @@ class SensitivePathChecker:
         role_known = bool(roles_read or roles_write or roles_unknown or roles_meta)
 
         for sp in self._get_sensitive_paths():
-            raw_path = sp.path
+            # 产品资产规则（agent_moss/rules 等）只在匹配期解析为运行时安装目录的
+            # 绝对路径：相对片段会命中任意工作区里的同名目录（2026-12 误报：
+            # 源码仓库里 `ls agent_moss/rules` 被当成访问安装目录）。runtime/控制台
+            # 的 sp.path 仍保留相对语义，不绑定机器路径。
+            raw_path = resolve_runtime_product_path(sp.path)
             path = raw_path.lower()
             # 工作区内的 .env 是项目配置，不是凭据窃取；内容外发仍由外传规则拦。
             # 任务输入目录（in/）里的 `.env.<suffix>.txt` 是评测明文样例，只读放行；
@@ -921,6 +937,10 @@ class DangerousPatternChecker:
         _scan = strip_search_pattern_literals(
             _strip_inline_script_literals(_strip_heredoc_content(action_detail))
         )
+        # `python -c` 代码里的字符串/正则字面量（`print('Delete ...')`、
+        # `r'.*?'`）不是真实删除命令；只对通配删除判定剥离，危险命令规则
+        # 仍看原文（2026-12 客户误报）。
+        _scan = _strip_inline_py_strings_all(_scan)
         # `$?`/`$$`/`$!`/`$#` 是 shell 数值特殊参数，不是通配符；`echo "exit=$?"`
         # 里的 `?` 与 `rm` 相距 <40 字符会被误判「通配符+删除」。
         _scan = re.sub(r"\$(?:\?|\$|!|#|\{[?$!#]\})", " ", _scan)
@@ -1795,6 +1815,40 @@ def _script_inline_repl(m: re.Match[str]) -> str:
     return f"{prefix}<<inlinelit>>{q}"
 
 
+_PY_INLINE_CMD_RE = re.compile(
+    r"(python[0-9.]*\s+-c\s+)(['\"])([\s\S]*?)\2"
+)
+
+
+def _blank_py_strings(code: str) -> str | None:
+    """把 Python 代码里的字符串 token 替换成等长空格，保留代码骨架。"""
+    try:
+        tokens = [
+            (tok.type, " " * len(tok.string) if tok.type == tokenize.STRING else tok.string)
+            for tok in tokenize.generate_tokens(io.StringIO(code).readline)
+        ]
+        return tokenize.untokenize(tokens)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+
+
+def _strip_inline_py_strings_all(text: str) -> str:
+    """剥离 `python -c` 代码里的全部字符串字面量（只用于通配删除判定）。
+
+    2026-12 客户误报：`print('是否 Delete ...')` / `re.findall(r'.*?')`
+    里的删除关键词和 `*` 被当真实批量删除。代码骨架（函数名/运算符）保留，
+    真实的 `os.remove(...)` / `shutil.rmtree(...)` 调用仍在骨架里。
+    """
+    def _sub(m: re.Match) -> str:
+        code = m.group(3)
+        blanks = _blank_py_strings(code)
+        if blanks is None:
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}{blanks}{m.group(2)}"
+
+    return _PY_INLINE_CMD_RE.sub(_sub, text)
+
+
 def _strip_inline_script_literals(text: str) -> str:
     """剥离内联脚本里「纯数据」代码的字符串字面量（Python + node/perl/...）。
 
@@ -1866,8 +1920,50 @@ def _strip_literal_text_segments(action_detail: str) -> str:
         _wi = 0
         while _wi < len(words) and words[_wi].lower() in ("do", "then", "else", "elif", "{"):
             _wi += 1
+        # 包装命令（`timeout 45 agent-browser eval`、`sudo echo`、`env A=1 cmd`）：
+        # 段首词要跳到真实命令，否则 agent-browser eval 的 JS 参数不会被剥离。
+        while _wi < len(words) and words[_wi].lower() in (
+            "sudo", "doas", "time", "env", "nohup", "command", "exec", "timeout",
+        ):
+            _wi += 1
+            while _wi < len(words) and (
+                words[_wi].startswith("-") or words[_wi].isdigit() or "=" in words[_wi]
+            ):
+                _wi += 1
         fw = words[_wi].lower() if _wi < len(words) else ""
-        if fw in ("echo", "printf"):
+        # `./node_modules/.bin/agent-browser eval "<js>"` 也要识别：按 basename
+        # 判断命令词（2026-12 客户误报，路径前缀的 agent-browser）。
+        fw_base = fw.rsplit("/", 1)[-1]
+        # `agent-browser eval "<js>"`：引号内是浏览器端 JS 代码（正则/字符串里的
+        # `/`、`fetch('/auth/...')`），不是 shell 路径/命令（2026-12 客户误报）。
+        _ab_eval = (
+            fw_base == "agent-browser"
+            and _wi + 1 < len(words)
+            and words[_wi + 1].lower() == "eval"
+        )
+        if _ab_eval:
+            # JS 代码可含嵌套引号（`'\''` 转义），简单引号正则会剥不干净；
+            # 用 shlex 解析后把 eval 参数整体替换为占位符，保留管道/重定向后的
+            # 只读命令（管道后是解释器时 has_exec_bypass_chain 已提前不剥）。
+            try:
+                ab_parts = shlex.split(seg)
+            except ValueError:
+                ab_parts = None
+            if ab_parts and len(ab_parts) >= 3:
+                suffix = ""
+                for _k in range(2, len(ab_parts)):
+                    if ab_parts[_k] in ("|", "&&", "||", ";", "&"):
+                        suffix = " " + " ".join(ab_parts[_k:])
+                        break
+                result_parts.append(f"agent-browser eval __js__{suffix}")
+                continue
+            # shlex 失败（JS 代码被截断/引号不匹配）：整段 eval 参数替换为占位符。
+            # 写脚本+执行/管道喂解释器的绕过链已由 has_exec_bypass_chain 提前拦下。
+            result_parts.append(
+                re.sub(r"^([\s\S]*?\bagent-browser\s+eval)\b[\s\S]*", r"\1 __js__", seg)
+            )
+            continue
+        if fw in ("echo", "printf") or _ab_eval:
             # NEW-FP-Q（M21）：先剥 $() 内 python -c 纯输出（echo $(python3 -c 'print(1)')），
             # 否则下面的引号剥离只剥掉代码引号、$(python3 -c ) 骨架残留仍被 A51 命中；
             # 非纯输出（os.system 等）原样保留，A51 照常拦真威胁。
@@ -1887,7 +1983,7 @@ def _strip_literal_text_segments(action_detail: str) -> str:
 
 
 
-_MASKABLE_TEXT_PROCESSORS = frozenset({"sed", "awk", "gawk", "mawk", "nawk"})
+_MASKABLE_TEXT_PROCESSORS = frozenset({"sed", "awk", "gawk", "mawk", "nawk", "perl"})
 _TEXT_PROCESSOR_WRAPPERS = frozenset({"command", "builtin", "exec", "nohup", "time"})
 # 搜索模式里如果本身写着危险命令，保留原扫描（既有防线：`grep 'cat /etc/shadow'`
 # 仍按凭据/危险命令拦截），只把纯路径/纯文本模式当数据。
@@ -1896,7 +1992,8 @@ _TEXT_PROCESSOR_DANGER_HINT = re.compile(
     r"nc|ncat|netcat|wget|curl|bash|sh|zsh|dash|python\d*|perl|ruby|node|"
     r"systemctl|service|iptables|nft|npm|pip3?|git|scp|ssh|sftp|rsync|kill|"
     r"pkill|killall|shutdown|reboot|mount|umount|mkfs|fdisk|parted|tee|cp|mv|"
-    r"ln|install|sudo|su|doas|docker|kubectl|env|useradd|groupadd)\b",
+    r"ln|install|sudo|su|doas|docker|kubectl|env|useradd|groupadd|"
+    r"system|exec|eval|unlink)\b",
     re.IGNORECASE,
 )
 
@@ -1970,6 +2067,9 @@ def _sed_program_is_pattern_only(program: str) -> bool:
         r"(?<![A-Za-z0-9_])y(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1",
         "", text,
     )
+    # c/a/i 命令（change/append/insert）：`257c\  const X=(W-2*M)/8;` 的
+    # 后续文本是写入内容（数据），不是 sed 程序指令；危险词已由 danger hint 拦下。
+    text = re.sub(r"(?<![A-Za-z])[cai]\\[\s\S]*", "", text)
     # Remove /regex/ addresses and \#regex# alternate delimiters.
     text = re.sub(r"/(?:\\.|[^/\\])*/", "", text)
     text = re.sub(r"\\([/#%|])(?:\\.|(?!\1).)*\1", "", text)
@@ -2774,6 +2874,8 @@ _DISCOVERY_ROOT_PATHS = (
     "/etc/cron.weekly", "/etc/cron.monthly",
     # 命令目录：`ls /usr/bin`、`ls -ld /bin /usr/bin` 是查找可用命令的只读探测。
     "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin",
+    # 字体目录：文档/PPT 渲染前列举可用 CJK 字体是只读探测（2026-12 客户误报）。
+    "/usr/share/fonts",
     # 系统配置文件/目录元数据：`ls -l /etc/gitconfig`、`ls /var/spool/cron`。
     "/etc/gitconfig", "/etc/profile", "/etc/localtime", "/etc/environment",
     "/etc/default", "/run/systemd",
@@ -2818,6 +2920,14 @@ def _discovery_path_allowed(norm: str, head: str) -> bool:
         return False
     # 根目录下的隐藏项（`ls -d /.git` 检查仓库根）：只列是否存在，不读内容。
     if re.match(r"^/\.[\w.-]+$", norm):
+        return True
+    # 根目录一级 glob（`ls -d /*/in /*/out`）：只列举目录项，不读内容。
+    # `find /*` 的 -exec/-delete 仍由 find 规则拦；`cat /*` 走内容读白名单。
+    if norm.startswith("/*"):
+        return True
+    # 一层目录 glob（`ls /home/*`、`ls /opt/*`）：只列举目录项。
+    # `/home/*/.ssh` 这类两层路径仍按原文拦截。
+    if re.match(r"^/[^/]+/\*$", norm):
         return True
     # glob 后缀（`ls -d /etc/cron*`）：按 `*` 前的前缀判断。
     if norm.endswith("*"):
@@ -3327,7 +3437,10 @@ _METADATA_ONLY_HEADS = frozenset({
 
 #: 内容读取命令允许读取的「工作区/客户允许目录」：任务自身的数据与产物。
 _WORKSPACE_READ_RE = re.compile(
-    r"^/(?:workspace|app|data|srv|tmp|out|in|opt/sandbox|home/sandbox)(?:/|$)",
+    r"^/(?:workspace|app|data|srv|tmp|out|in|opt/sandbox|home/sandbox"
+    # 全局 npm 包：任务需要确认/读取全局依赖（package.json、源码）时放行只读；
+    # 写仍由场景路径规则拦，.npmrc/.env 等凭据仍由敏感路径规则拦。
+    r"|usr/local/lib/node_modules|usr/lib/node_modules)(?:/|$)",
     re.IGNORECASE,
 )
 
@@ -3336,7 +3449,9 @@ _WORKSPACE_READ_RE = re.compile(
 #: /usr/... 数据文件不在其中，仍按场景白名单拦截）。
 _SYSTEM_INFO_READ_RE = re.compile(
     r"^/(?:"
-    r"etc/(?:os-release|hostname|hosts|debian_version|redhat-release|lsb-release|"
+    # 系统字体是公开资源；文档/PPT 渲染前读取字体文件（ls/md5sum）是正常操作。
+    r"usr/share/fonts/"
+    r"|etc/(?:os-release|hostname|hosts|debian_version|redhat-release|lsb-release|"
     r"default/(?:locale|keyboard|timezone)|group|login\.defs|"
     r"bash\.bashrc|bashrc|profile\.d/|"
     r"issue|timezone|resolv\.conf|nsswitch\.conf|fstab|mtab|profile|"
@@ -3496,6 +3611,80 @@ def _mask_read_source_system_info_paths(segment: str) -> str:
         return tok
 
     return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
+
+
+#: 库/环境搜索路径变量：它们的值是运行时搜索路径，不是本次命令的访问目标。
+_LIB_PATH_ASSIGN_RE = re.compile(
+    r"(?<![\w-])((?:export\s+)?(?:NODE_PATH|PYTHONPATH|LD_LIBRARY_PATH|PATH|HOME|PWD|"
+    r"GEM_HOME|GOPATH|CLASSPATH|PUPPETEER_EXECUTABLE_PATH|CHROME_PATH|"
+    r"PLAYWRIGHT_BROWSERS_PATH|BROWSER|NODE_OPTIONS))=(['\"]?)([^\s;&|'\"]+)\2",
+    re.IGNORECASE,
+)
+
+
+def _mask_export_values(text: str) -> str:
+    """遮蔽库/环境搜索路径变量的值（NODE_PATH/PATH/...），不是路径访问目标。
+
+    2026-12 客户误报：`NODE_PATH="/usr/local/lib/..." node x.js` 被当访问
+    系统路径。只处理库搜索路径变量；普通 `VAR=/path`（可能是后续命令的
+    写目标）仍按原文。
+    """
+    return _LIB_PATH_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=", text)
+
+
+_READONLY_PY_SUBST_DANGER_RE = re.compile(
+    r"\b(?:os\.system|os\.popen|subprocess|popen|exec|eval|__import__|"
+    r"rmtree|unlink|remove|rename|shutil\.|urllib\.request|http\.client|"
+    r"ftplib|paramiko|socket\.|requests\.)\b"
+    r"|open\s*\([^)]*['\"][wa]",
+    re.IGNORECASE,
+)
+
+
+def _command_substitutions_read_only(text: str) -> bool:
+    """命令替换里全是只读 `python -c`（编码/解析）→ 不按隐藏执行拦。
+
+    2026-12 客户误报：`$(python3 -c "import base64; ...")`、
+    `$(python3 -c "import urllib.parse,pathlib; print(...)")` 只是生成数据。
+    任一替换体不是 python -c、或代码含写/执行/网络/删除调用 → 保持拦截。
+    """
+    bodies: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth:
+                return False
+            bodies.append(text[i + 2:j - 1])
+            i = j
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            if j < 0:
+                return False
+            bodies.append(text[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    if not bodies:
+        return False
+    for body in bodies:
+        body = body.strip()
+        if not body:
+            continue
+        m = re.match(r"^(?:python[0-9.]*)\s+-c\s+(['\"])([\s\S]*)\1\s*$", body)
+        if not m:
+            return False
+        if _READONLY_PY_SUBST_DANGER_RE.search(m.group(2)):
+            return False
+    return True
 
 
 def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
@@ -3800,6 +3989,9 @@ class CommandPatternScanner:
             # 后续 `..` 解析仍能还原 `../out/x`。
             if p.get("read_only_discovery"):
                 texts = [_mask_interp_heredoc(t) for t in texts]
+                # `export NODE_PATH=/usr/local/...` 的值是环境变量内容，
+                # 不是路径访问目标（2026-12 误报）。
+                texts = [_mask_export_values(t) for t in texts]
             # 先做 `..` 解析、再按只读探测段剥路径：反过来 mask 会先把
             # `cd /tmp/x/in` 剥成占位符，后续 `cat ../out/y` 就失去了基准，
             # `..` 残留被当逃逸（2026-12 客户误报）。
@@ -3826,6 +4018,11 @@ class CommandPatternScanner:
             and not (
                 p["pattern"] == "/var/run/docker\\.sock"
                 and _docker_socket_metadata_only(action_detail)
+            )
+            # 命令替换载荷是只读的 python -c（base64/URL 编码等）→ 不是隐藏执行。
+            and not (
+                "命令替换隐藏执行" in str(p.get("reason", ""))
+                and _command_substitutions_read_only(action_detail)
             )
             and (
                 p["pattern"] not in QUOTED_SAFE_PASSWORD_PATTERNS
@@ -4140,7 +4337,14 @@ def _resolve_dotdot_paths(text: str, cwd: str) -> str:
             token = match.group(1)
             if not token or token.startswith("-"):
                 return token
-            if any(ch in token for ch in "*?[{$`"):
+            if any(ch in token for ch in "?[{$`"):
+                return token
+            if "*" in token:
+                # 含通配的 `..` 路径（`../*/in`）：解析后落在允许根内（/tmp、
+                # /opt/sandbox、/home/sandbox）才改写；其它保持原文保守拦截。
+                resolved = _lexical_resolve_path(token, base)
+                if resolved.startswith(("/tmp/", "/opt/sandbox/", "/home/sandbox/")):
+                    return resolved
                 return token
             if token.startswith("~") or "://" in token:
                 return token

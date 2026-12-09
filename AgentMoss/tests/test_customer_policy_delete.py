@@ -27,6 +27,10 @@ POLICY = PolicyRules(
     "rm -rf /opt/sandbox/file/out /tmp/gi",
     "rm -rf /home/sandbox/project/build",
     "rm -rf /tmp/gi 2>/dev/null",
+    # 2026-12：相对路径按 cd 解析到允许根内（客户任务收尾清理 out/）
+    "cd /opt/sandbox/file && rm -rf out",
+    # cd 是只读切换目录，rm 目标在允许根内 → 策略层放行（L1 仍按路径白名单拦 cd /etc）
+    "rm -rf /opt/sandbox/file/out; cd /etc",
 ])
 def test_delete_roots_allow_cleanup(cmd):
     assert _policy_delete_allowed(cmd, POLICY) is True
@@ -46,7 +50,6 @@ def test_delete_roots_allow_cleanup(cmd):
     "rm -rf /opt/sandbox/file/out; chmod 777 /etc/shadow",
     "rm -rf $HOME",
     "rm -rf /opt/sandbox/file/out --no-preserve-root",
-    "cd /opt/sandbox/file && rm -rf out",
 ])
 def test_delete_roots_deny_escape_or_mixed(cmd):
     assert _policy_delete_allowed(cmd, POLICY) is False

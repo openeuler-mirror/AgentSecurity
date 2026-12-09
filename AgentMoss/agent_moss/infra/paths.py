@@ -84,6 +84,41 @@ def asset_dir(name: str) -> Path:
     return (root / name) if root is not None else (_PACKAGE_ASSET_ROOT / name)
 
 
+#: 产品资产子目录（l1 敏感路径里写成 `agent_moss/<name>` 的规则）。
+_PRODUCT_ASSET_NAMES = ("rules", "skills", "agents", "scenarios")
+
+
+def resolve_runtime_product_path(raw_path: str) -> str:
+    """把「产品资产相对路径」解析为运行时实际路径，其余原样返回。
+
+    背景（2026-12）：l1 规则把内置检测逻辑写成 `agent_moss/rules`，匹配逻辑按
+    相对片段做子串匹配 —— 于是**任意工作区**里的 `agent_moss/rules` 目录都会被
+    当成安装目录拦下（开发/下载一份 agentmoss 源码就误报）。产品资产只应保护
+    运行时真正加载的那一份，故在**匹配期**解析：
+
+    - ``agent_moss/<rules|skills|agents|scenarios>[/...]`` → ``asset_dir(name)``
+      （与规则加载同源：``AGENT_MOSS_RULES_ROOT`` 优先，否则包内目录）；
+    - ``agent_moss_policy_cache`` → ``<tmpdir>/agent_moss_policy_cache``
+      （policy 缓存固定落在临时目录，见 infra/policy_cache.py）。
+
+    ⚠️ 只用于匹配：runtime config 种子 / 控制台展示必须保留原始相对语义，
+    否则规则会绑定到某台机器的绝对路径上。
+    """
+    if raw_path == "agent_moss_policy_cache":
+        import tempfile
+
+        return str(Path(tempfile.gettempdir()) / raw_path)
+    prefix = "agent_moss/"
+    if not raw_path.startswith(prefix):
+        return raw_path
+    rest = raw_path[len(prefix):].rstrip("/")
+    top, _, tail = rest.partition("/")
+    if top not in _PRODUCT_ASSET_NAMES:
+        return raw_path
+    base = asset_dir(top)
+    return str(base / tail) if tail else str(base)
+
+
 def _is_root() -> bool:
     """当前进程是否以 root 运行。"""
     try:

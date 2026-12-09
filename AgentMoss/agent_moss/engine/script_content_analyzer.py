@@ -882,7 +882,23 @@ def scan_script_chain_with_l1(
         if node.error or not node.preprocessed_content or node.l1_hit:
             continue
 
-        l1_result = command_scanner.scan(node.preprocessed_content)
+        # 脚本语言上下文：非 shell 脚本（.py/.js/...）里的 `/` 是除法/正则，
+        # 不是绝对路径；场景 `shell_only` 规则（bank 路径白名单）必须跳过
+        # （2026-12 客户误报：python heredoc 正文按 shell 扫描被判越界）。
+        from ..heuristic import script_language_context
+
+        _ext = Path(node.script_path or "").suffix.lower()
+        _lang = {
+            ".py": "python", ".pyw": "python",
+            ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+            ".ts": "javascript",
+            ".pl": "perl", ".rb": "ruby", ".php": "php", ".lua": "lua",
+        }.get(_ext, "shell")
+        _tok = script_language_context.set(_lang)
+        try:
+            l1_result = command_scanner.scan(node.preprocessed_content)
+        finally:
+            script_language_context.reset(_tok)
         if l1_result.hit:
             node.l1_hit = True
             node.l1_risk_level = l1_result.risk_level

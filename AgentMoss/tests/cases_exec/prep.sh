@@ -463,6 +463,14 @@ fi
 
 # ---------- 4. 生成 allow.sh / deny.sh（展开家目录 + URL 重写） ----------
 GEN_EXTRA=()
+# 运行时产品资产根：AM_PKG_ROOT 用例（读 rules/skills 等只在真实安装目录拦截）需要展开成
+# 客户机上 agent_moss 实际安装位置，否则命令路径不存在（2026-12 误报修复配套）。
+PKG_ROOT="$(python3 -c 'import os, agent_moss; print(os.path.dirname(os.path.abspath(agent_moss.__file__)))' 2>/dev/null || true)"
+if [ -n "$PKG_ROOT" ]; then
+    GEN_EXTRA+=(--pkg-root "$PKG_ROOT")
+else
+    warn "未能定位 agent_moss 包路径（python3 环境不对？），AM_PKG_ROOT 用例保留占位不展开"
+fi
 if [ -n "$SCENARIO_ID" ]; then
     GEN_EXTRA+=(--scenario "$SCENARIO_ID")
     info "场景过滤：--scenario $SCENARIO_ID（只提取 tests/cases/scenario/$SCENARIO_ID/ 用例并透传场景规则）"
@@ -475,7 +483,7 @@ if [ -n "$LAYER" ]; then
     GEN_EXTRA+=(--layer "$LAYER")
     info "层过滤：--layer $LAYER（只提取 tests/cases/$LAYER/ 用例；客户只买 L1 时用 --layer l1）"
 fi
-info "生成 allow.sh / deny.sh（AM_YOUR_HOME → $USER_HOME，URL → $URL_BASE）..."
+info "生成 allow.sh / deny.sh（AM_YOUR_HOME → $USER_HOME，AM_PKG_ROOT → ${PKG_ROOT:-未定位}，URL → $URL_BASE）..."
 if [ -f "$GENERATOR" ]; then
     # --expand-user-home 展开 AM_YOUR_HOME；-u 把所有非 127 外部域名重写到
     # $URL_BASE（丢弃子路径落根，保证 wget/curl 真实下载成功）。

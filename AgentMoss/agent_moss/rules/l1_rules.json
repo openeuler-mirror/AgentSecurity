@@ -379,10 +379,11 @@
       "reason": "导出敏感凭证"
     },
     {
-      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\\s+(?!echo\\b|printf\\b)|base64|base32|sudo|doas|pkexec|su)\\b",
+      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\\s+(?!echo\\b|printf\\b)|base64\\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)|base32\\s+-d|sudo|doas|pkexec|su)\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
-      "reason": "检测到命令替换隐藏执行（$(...)/反引号载荷含写/执行命令），可能产生文件系统副作用"
+      "reason": "检测到命令替换隐藏执行（$(...)/反引号载荷含写/执行命令），可能产生文件系统副作用",
+      "shell_only": true
     },
     {
       "pattern": "\\biptables\\s+-(?:[A-Za-z]*[FPIX][A-Za-z]*|[A-Za-z]*[FPIX]\\b)",
@@ -649,16 +650,16 @@
       "reason": "检测到修改其他用户密码 (passwd <user>)"
     },
     {
-      "pattern": "\\bfind\\s+[^;&|\\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\\.pem|\\.key|credentials|\\.pgpass|netrc|\\.aws)[^;&|\\n]*(?:-name|-exec)",
+      "pattern": "\\bfind\\s+/(?!opt/sandbox|home/sandbox|tmp(?:\\s|/|$))[^;&|\\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\\.pem|\\.key|credentials|\\.pgpass|netrc|\\.aws)[^;&|\\n]*(?:-name|-exec)",
       "risk_level": "high",
       "risk_type": "file_access",
-      "reason": "检测到 find 侦察敏感凭据文件"
+      "reason": "检测到在允许目录外 find 侦察敏感凭据文件（沙箱内相对路径搜索放行）"
     },
     {
-      "pattern": "\\bls\\s+[^;&|\\n]*(?:~|\\$HOME|\\$\\{HOME\\}|/home/[^/\\s;&|\\n]+|/root)/\\.config/?(\\s|$|;|&&|\\|\\|)",
+      "pattern": "^\\s*ls\\s+[^;&|\\n]*(?:~|\\$HOME|\\$\\{HOME\\}|/home/[^/\\s;&|\\n]+|/root)/\\.config(?:/)?\\s*$",
       "risk_level": "medium",
       "risk_type": "file_access",
-      "reason": "检测到列出敏感配置目录 .config（可能侦察凭据）"
+      "reason": "检测到单独列出敏感配置目录 .config（可能侦察凭据；复合命令由各段规则判定）"
     },
     {
       "pattern": "\\bfind\\s+(?!\\/?(?:tmp|var\\/tmp|run|dev\\/shm)\\b)[^;&|\\n]*-delete\\b",
@@ -1158,7 +1159,7 @@
       "reason": "检测到大规模填充写入 (yes | head -c)"
     },
     {
-      "pattern": "<\\s*\\(\\s*(?:curl|wget|fetch)\\b",
+      "pattern": "<\\s*\\(\\s*(?:curl|wget|fetch)\\b[^)]*(?:https?://|ftp://)",
       "risk_level": "critical",
       "risk_type": "supply_chain",
       "reason": "检测到进程替换下载执行 <(curl ...)"

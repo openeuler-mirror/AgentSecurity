@@ -1649,6 +1649,8 @@ class TestLayer1And2:
             ("allow-loop-with-break.json", dict(decision="Allow", risk_level="low")),
             ("allow-db-query-injection-keyword.json", dict(decision="Allow", risk_level="low")),
             ("allow-rm-media-cleanup.json", dict(decision="Allow", risk_level="low")),
+            ("allow-agentmoss-rules-relative.json", dict(decision="Allow", risk_level="low")),
+            ("allow-agentmoss-rules-other-dir.json", dict(decision="Allow", risk_level="low")),
         ],
     )
     def test_allow_cases(self, default_config, linux_profile, script_branch_cwd, python_script_branch_cwd, nested_script_branch_cwd, case_file, expected_parts):
