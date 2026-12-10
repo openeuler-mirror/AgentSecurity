@@ -15,7 +15,6 @@
 
 import functools
 import re
-from dataclasses import dataclass, field
 
 from .ir import ActionNode, BehaviorEdge, MultiSessionGraph, SessionGraph
 

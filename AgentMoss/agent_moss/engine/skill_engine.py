@@ -6,7 +6,6 @@
 - 格式化后注入 LLM prompt 指导安全判断
 """
 
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 

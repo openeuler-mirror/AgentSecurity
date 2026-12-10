@@ -18,7 +18,6 @@ Brain 规则融入：
 - AGENT_MOSS_DISABLE_LLM=1: 禁用第三层 LLM 分析，只执行前两层静态分析
 """
 
-import asyncio
 import ast
 import logging
 import os
@@ -42,8 +41,7 @@ from ..infra.config import (
 from .capability_engine import CapabilityEvaluator
 from ..profiles import get_profile
 from .heuristic import (
-    HeuristicDetector, is_safe_bash_command,
-    is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
+    HeuristicDetector, is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
     is_inline_script_command, build_path_context,
 )
 from .inline_analyzer import (

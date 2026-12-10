@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import posixpath
-import re
 
 from ...infra.capability_policy import normalize_path
 from .constants import (
