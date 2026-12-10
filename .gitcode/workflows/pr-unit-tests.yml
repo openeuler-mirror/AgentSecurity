@@ -125,3 +125,4 @@ post:
           with:
             token: ${{ secrets.OPENEULER_BOT_TOKEN }}
             add_labels: ${{ pipeline.upstream_status == 'COMPLETED' && 'ci_successful' || 'ci_failed' }}
+            remove_labels: ci_processing,${{ pipeline.upstream_status == 'COMPLETED' && 'ci_failed' || 'ci_successful' }}
