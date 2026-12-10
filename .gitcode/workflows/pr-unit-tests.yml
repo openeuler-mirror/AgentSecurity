@@ -37,6 +37,27 @@ concurrency:
     events: [mr_id]
 
 jobs:
+  associate_pr_comment:
+    name: Associate PR comment
+    runs-on: [self-hosted, openeuler, x86, cpu=2]
+    continue-on-error: true
+    steps:
+      - name: Associate run with PR
+        uses: associate-pr-comment
+
+  mark_running:
+    name: Mark running
+    runs-on: [self-hosted, openeuler, x86, cpu=2]
+    continue-on-error: true
+    steps:
+      - name: Mark PR as running
+        if: ${{ atomgit.event.pull_request.number != '' }}
+        uses: openlibing/pr-label-action@v1.0.0
+        with:
+          token: ${{ secrets.OPENEULER_BOT_TOKEN }}
+          add_labels: ci_processing
+          remove_labels: ci_failed,ci_successful
+
   unit-tests:
     name: AgentMoss unit tests
     runs-on: [ubuntu-latest, x64, small]
@@ -45,18 +66,6 @@ jobs:
       repository: read
       pr: read
     steps:
-      - name: Associate run with PR
-        uses: associate-pr-comment
-
-      - name: Mark PR as running
-        if: ${{ atomgit.event.pull_request.number != '' }}
-        continue-on-error: true
-        uses: openlibing/pr-label-action@v1.0.0
-        with:
-          token: ${{ secrets.OPENEULER_BOT_TOKEN }}
-          add_labels: ci_processing
-          remove_labels: ci_failed,ci_successful
-
       - name: Checkout PR merge code
         uses: checkout
         with:
@@ -108,7 +117,7 @@ post:
   jobs:
     report_result:
       name: Report result
-      runs-on: [ubuntu-latest, x64, small]
+      runs-on: [self-hosted, openeuler, x86, cpu=2]
       continue-on-error: true
       steps:
         - name: Set result label
