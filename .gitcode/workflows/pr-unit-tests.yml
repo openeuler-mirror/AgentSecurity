@@ -22,6 +22,7 @@ on:
 
 env:
   PR_ID: ${{ atomgit.event.pull_request.number }}
+  REPO_FULL_NAME: ${{ atomgit.event.repository.full_name }}
 
 defaults:
   run:
@@ -36,6 +37,27 @@ concurrency:
     events: [mr_id]
 
 jobs:
+  associate_pr_comment:
+    name: Associate PR comment
+    runs-on: [ubuntu-latest, x64, small]
+    continue-on-error: true
+    steps:
+      - name: Associate run with PR
+        uses: associate-pr-comment
+
+  mark_running:
+    name: Mark running
+    runs-on: [ubuntu-latest, x64, small]
+    continue-on-error: true
+    steps:
+      - name: Mark PR as running
+        if: ${{ atomgit.event.pull_request.number != '' }}
+        uses: openlibing/pr-label-action@v1.0.0
+        with:
+          token: ${{ secrets.OPENEULER_BOT_TOKEN }}
+          add_labels: ci_processing
+          remove_labels: ci_failed,ci_successful
+
   unit-tests:
     name: AgentMoss unit tests
     runs-on: [ubuntu-latest, x64, small]
@@ -59,5 +81,43 @@ jobs:
 
       - name: Run unit tests
         run: |
+          set -o pipefail
+          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh 2>&1 | tee /tmp/pytest.log
+
+      - name: Comment failure summary
+        if: failure()
+        continue-on-error: true
+        run: |
           set -euo pipefail
-          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh
+          summary="$(grep -E '^(FAILED|ERROR) ' /tmp/pytest.log 2>/dev/null | tail -20 || true)"
+          if [ -z "$summary" ]; then
+            summary="$(tail -40 /tmp/pytest.log 2>/dev/null || true)"
+          fi
+          if [ -z "$summary" ]; then
+            summary="未能提取失败摘要，请查看流水线运行日志。"
+          fi
+          {
+            echo "### AgentMoss CI 失败"
+            echo '```'
+            echo "$summary"
+            echo '```'
+          } > /tmp/comment.md
+          python3 -c 'import json; print(json.dumps({"body": open("/tmp/comment.md").read()}))' > /tmp/comment.json
+          curl -fsS -X POST \
+            -H "PRIVATE-TOKEN: ${{ secrets.OPENEULER_BOT_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            --data @/tmp/comment.json \
+            "https://api.gitcode.com/api/v5/repos/${REPO_FULL_NAME}/pulls/${PR_ID}/comments"
+
+post:
+  jobs:
+    report_result:
+      name: Report result
+      runs-on: [ubuntu-latest, x64, small]
+      continue-on-error: true
+      steps:
+        - name: Set result label
+          uses: openlibing/pr-label-action@v1.0.0
+          with:
+            token: ${{ secrets.OPENEULER_BOT_TOKEN }}
+            add_labels: ${{ pipeline.upstream_status == 'COMPLETED' && 'ci_successful' || 'ci_failed' }}
