@@ -82,13 +82,17 @@ jobs:
       - name: Run unit tests
         run: |
           set -o pipefail
-          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh 2>&1 | tee /tmp/pytest.log
+          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh 2>&1 | tee /tmp/pytest.log || {
+            touch /tmp/tests_failed
+            exit 1
+          }
 
       - name: Comment failure summary
-        if: failure()
+        if: ${{ always() }}
         continue-on-error: true
         run: |
           set -euo pipefail
+          [ -f /tmp/tests_failed ] || exit 0
           summary="$(grep -E '^(FAILED|ERROR) ' /tmp/pytest.log 2>/dev/null | tail -20 || true)"
           if [ -z "$summary" ]; then
             summary="$(tail -40 /tmp/pytest.log 2>/dev/null || true)"
