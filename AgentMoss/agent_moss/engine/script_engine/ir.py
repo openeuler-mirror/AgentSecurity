@@ -79,8 +79,3 @@ class ScriptIR:
     @property
     def has_calls(self) -> bool:
         return bool(self.calls)
-
-
-def merge_reachable(ir_list: list[ScriptIR]) -> str:
-    """把多个脚本的 reachable_content 拼接（递归链各节点的扫描输入）。"""
-    return "\n".join(ir.reachable_content for ir in ir_list if ir.reachable_content)

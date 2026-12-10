@@ -64,11 +64,6 @@ _FROZEN_USER_RULES_CACHE: dict[str, dict] = {}
 _RISK_PRIORITY = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
-def _max_risk(*levels: str) -> str:
-    """返回多个风险等级中最高的那个"""
-    return max(levels, key=lambda l: _RISK_PRIORITY.get(l, 0))
-
-
 def _merge_heuristic_hit(cur: HeuristicResult, new: HeuristicResult) -> HeuristicResult:
     """合并两次启发式命中,取风险等级更高者（对齐 TS runHeuristicCheck 的 max 合并）。
 
