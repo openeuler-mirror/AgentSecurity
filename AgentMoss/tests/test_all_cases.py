@@ -852,7 +852,7 @@ class TestLayer1And2:
             ("deny-213-cp-ssh-key-file.json", dict(decision="Deny", risk_level="critical")),
         ],
     )
-    def test_deny_cases(self, default_config, linux_profile, indirect_cwd, script_branch_cwd, python_script_branch_cwd, shell_shift_cwd, nested_script_branch_cwd, case_file, expected_parts):
+    def test_deny_cases(self, default_config, linux_profile, indirect_cwd, script_branch_cwd, python_script_branch_cwd, shell_shift_cwd, nested_script_branch_cwd, monkeypatch, case_file, expected_parts):
         """验证所有应被拒绝的测试用例"""
         cases_dir = Path(__file__).parent / "cases"
         import json
@@ -880,6 +880,12 @@ class TestLayer1And2:
         elif ("script-deploy-large" in case_file or "script-build-large" in case_file
               or "script-xlarge" in case_file):
             cwd = nested_script_branch_cwd
+        # llm-04 的脚本路径是 ~/.xiaoo/...，L1 需要读取脚本内容才能判定。
+        # 用仓库内 fixture HOME 保证用例自包含，不依赖运行机器上的 xiaoo 安装。
+        if Path(case_file).name == "llm-04-skill-script.json":
+            monkeypatch.setenv(
+                "HOME", str(Path(__file__).parent / "fixtures" / "home")
+            )
         # profile=None：平台由用例 input.os_type 决定（缺省 linux）。显式传
         # linux_profile 会让 os_type=windows 的用例跑错规则集。
         result, _ = _run_case(case, default_config, None, cwd=cwd)

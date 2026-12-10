@@ -148,7 +148,13 @@ def test_init_accepts_both_flag_and_positional(tmp_path, monkeypatch, capsys):
     import subprocess
     import sys
 
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        # 子进程要能 import agent_moss：CI 只把项目路径放在 PYTHONPATH，
+        # 不装包；这里显式透传，避免依赖本机已安装环境。
+        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+    }
     for argv in (["init", "-o", str(tmp_path / "a.json")],
                  ["init", str(tmp_path / "b.json")]):
         res = subprocess.run([sys.executable, "-m", "agent_moss.cli", *argv],
