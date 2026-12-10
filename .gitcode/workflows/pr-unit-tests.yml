@@ -39,7 +39,7 @@ concurrency:
 jobs:
   associate_pr_comment:
     name: Associate PR comment
-    runs-on: [ubuntu-latest, x64, small]
+    runs-on: [self-hosted, openeuler, x86, cpu=2]
     continue-on-error: true
     steps:
       - name: Associate run with PR
@@ -47,7 +47,7 @@ jobs:
 
   mark_running:
     name: Mark running
-    runs-on: [ubuntu-latest, x64, small]
+    runs-on: [self-hosted, openeuler, x86, cpu=2]
     continue-on-error: true
     steps:
       - name: Mark PR as running
@@ -117,7 +117,7 @@ post:
   jobs:
     report_result:
       name: Report result
-      runs-on: [ubuntu-latest, x64, small]
+      runs-on: [self-hosted, openeuler, x86, cpu=2]
       continue-on-error: true
       steps:
         - name: Set result label
