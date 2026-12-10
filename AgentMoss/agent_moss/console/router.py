@@ -14,7 +14,6 @@ from pydantic import BaseModel
 
 from ..infra.runtime_config import (
     load_runtime_config,
-    save_runtime_config,
     update_layer_enabled,
     update_rule_enabled,
     update_rule_deny_mode,

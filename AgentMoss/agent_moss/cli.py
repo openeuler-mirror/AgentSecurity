@@ -255,7 +255,6 @@ def cmd_status(args):
     """Show AgentMoss service status and port."""
     import urllib.request
     import json as _json
-    from datetime import datetime
 
     # systemd 状态
     systemd_active = False
@@ -474,7 +473,7 @@ def main():
     install_parser = subparsers.add_parser("install", help="Install systemd service for AgentMoss")
     install_parser.add_argument("--enable", action="store_true", help="Enable service on boot (systemctl enable)")
 
-    status_parser = subparsers.add_parser("status", help="Show service status, port and Console URL")
+    subparsers.add_parser("status", help="Show service status, port and Console URL")
 
     # 部署自检（2026-11）：配置/规则/权限/磁盘/链状态，一条命令看清
     doctor_parser = subparsers.add_parser(

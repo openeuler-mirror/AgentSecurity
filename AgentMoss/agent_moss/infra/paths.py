@@ -16,7 +16,6 @@ config / runtime 不按 instance 分（规则/配置是共享的），只跟随�
 
 import os
 import re
-import sys
 from pathlib import Path
 
 # 数据根目录环境变量（service/env 注入，解决 root→当前用户问题）

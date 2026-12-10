@@ -23,7 +23,6 @@ Configuration (environment variables):
 """
 
 import hashlib
-import json
 import logging
 import os
 import sqlite3

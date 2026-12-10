@@ -18,7 +18,6 @@ from .models import (
     AnalyzeResponse,
     GateAnalyzeResponse,
     HealthResponse,
-    ErrorResponse,
     ReviewRequest,
     ReviewResponse,
 )
@@ -237,7 +236,6 @@ def _get_brain_store():
 
 def _get_brain_skill_manager():
     from ..brain.skill_manager import BrainSkillManager
-    from pathlib import Path
     skills_dir = default_skills_dir()
     return BrainSkillManager(skills_dir=skills_dir)
 
