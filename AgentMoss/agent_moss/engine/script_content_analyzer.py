@@ -885,7 +885,7 @@ def scan_script_chain_with_l1(
         # 脚本语言上下文：非 shell 脚本（.py/.js/...）里的 `/` 是除法/正则，
         # 不是绝对路径；场景 `shell_only` 规则（bank 路径白名单）必须跳过
         # （2026-12 客户误报：python heredoc 正文按 shell 扫描被判越界）。
-        from ..heuristic import script_language_context
+        from .heuristic import script_language_context
 
         _ext = Path(node.script_path or "").suffix.lower()
         _lang = {

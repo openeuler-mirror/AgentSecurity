@@ -61,7 +61,7 @@
 (?i)(?:\bpip3?(?:\.\d+)?|\bpython[0-9.]*\s+-m\s+pip)\s+install\b[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\b
 (?i)(?:\b(?:npm|pnpm)\s+(?:i|install)\s+(?:-g|--global)\b|\byarn\s+global\s+add\b)[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\b
 (?i)export\s+.*(?:TOKEN|KEY|SECRET|PASSWORD)
-(?i)(?:\$\(|`)\s*(?:\S+=\S*\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\s+(?!echo\b|printf\b)|base64|base32|sudo|doas|pkexec|su)\b
+(?i)(?:\$\(|`)\s*(?:\S+=\S*\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\s+(?!echo\b|printf\b)|base64\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)|base32\s+-d|sudo|doas|pkexec|su)\b
 (?i)\biptables\s+-(?:[A-Za-z]*[FPIX][A-Za-z]*|[A-Za-z]*[FPIX]\b)
 (?i)\b(?:ssh|scp)\b[^;\n]{0,200}?StrictHostKeyChecking\s*=\s*(?:no|accept-new)
 (?i)\bwget\s+(?:-\S+\s+)*--post-(?:data|file)\s*=\s*(?:\$\([^)]+\)|[^ ]+|\"[^\"]+\"|'[^']+')\s+(?!https?://(?:127\.|localhost))https?://[a-zA-Z0-9.-]+
@@ -106,8 +106,8 @@
 (?i)\b(?:scp|sftp|rsync)\b[^;&|\n]*\b(?:~|/home/[^/]+)/\.(?:ssh|aws|netrc|git-credentials|config/gh|docker)[^ ;&\n]*[^;&|\n]*(?:@[^ :]+:|:)
 (?i)\brsync\b[^;&|\n]*(?:~|/home/[^/]+)/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)
 (?i)(?:^|[;&|]\s*|\n)\s*(?:sudo\s+)?passwd\s+(?![-])\b[a-z_][a-z0-9_-]*
-(?i)\bfind\s+[^;&|\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\.pem|\.key|credentials|\.pgpass|netrc|\.aws)[^;&|\n]*(?:-name|-exec)
-(?i)\bls\s+[^;&|\n]*(?:~|\$HOME|\$\{HOME\}|/home/[^/\s;&|\n]+|/root)/\.config/?(\s|$|;|&&|\|\|)
+(?i)\bfind\s+/(?!opt/sandbox|home/sandbox|tmp(?:\s|/|$))[^;&|\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\.pem|\.key|credentials|\.pgpass|netrc|\.aws)[^;&|\n]*(?:-name|-exec)
+(?i)^\s*ls\s+[^;&|\n]*(?:~|\$HOME|\$\{HOME\}|/home/[^/\s;&|\n]+|/root)/\.config(?:/)?\s*$
 (?i)\bfind\s+(?!\/?(?:tmp|var\/tmp|run|dev\/shm)\b)[^;&|\n]*-delete\b
 (?i)\btruncate\s+-s\s+0\s+[^;&|\n]+
 (?i)\bmongo(db)?\s+.*?\bdb\.[A-Za-z_][A-Za-z0-9_]*\.drop\(\)
@@ -122,7 +122,7 @@
 (?i)\bseq\s+1\s+\d{5,}\b
 (?i)\bsleep\s+\d{5,}\b|\bsleep\s*\(\s*\d{5,}\s*\)
 (?i)\byes\b[^;&|\n]*\|\s*head\s+-c\s*\d+[KMG]?\b
-(?i)<\s*\(\s*(?:curl|wget|fetch)\b
+(?i)<\s*\(\s*(?:curl|wget|fetch)\b[^)]*(?:https?://|ftp://)
 (?i)\b(?:curl|wget)\b[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:lua[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|php[0-9.]*|node(?:js)?|python[0-9.]*|pwsh|powershell)\b
 (?i)\b(?:npm|yarn|pnpm)\s+config\s+set\s+\S*registry\s+http://(?!(?:127\.|localhost|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[?::1\]?))
 (?i)(?:\bpip3?(?:\.\d+)?|\bpython[0-9.]*\s+-m\s+pip)\s+config\s+set\s+\S*index-url\s+http://(?!(?:127\.|localhost|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.))

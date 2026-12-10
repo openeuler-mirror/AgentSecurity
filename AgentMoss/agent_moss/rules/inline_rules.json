@@ -86,7 +86,7 @@
       "flags": "is"
     },
     {
-      "pattern": "(?:(?:curl|wget|fetch|nc|ncat|netcat)\\b[^;|\\n]*|cat\\s+/dev/(?:tcp|udp)[^;|\\n]*)\\|\\s*(?:bash|sh|zsh|python[0-9.]*|perl|ruby|node(?:js)?|php)\\b",
+      "pattern": "(?:(?:curl|wget|fetch|nc|ncat|netcat)\\b[^;|\\n]*|cat\\s+/dev/(?:tcp|udp)[^;|\\n]*|cat\\s+[^;|\\n]+)\\|\\s*(?:bash|sh|zsh|python[0-9.]*|perl|ruby|node(?:js)?|php)\\b",
       "flags": "i"
     },
     {
