@@ -36,6 +36,25 @@ concurrency:
     events: [mr_id]
 
 jobs:
+  associate_pr_comment:
+    name: Associate PR comment
+    runs-on: [ubuntu-latest, x64, small]
+    steps:
+      - name: Associate run with PR
+        uses: associate-pr-comment
+
+  mark_running:
+    name: Mark running
+    runs-on: [ubuntu-latest, x64, small]
+    steps:
+      - name: Mark PR as running
+        if: ${{ atomgit.event.pull_request.number != '' }}
+        uses: openlibing/pr-label-action@v1.0.0
+        with:
+          token: ${{ secrets.OPENEULER_BOT_TOKEN }}
+          add_labels: ci_processing
+          remove_labels: ci_failed,ci_successful
+
   unit-tests:
     name: AgentMoss unit tests
     runs-on: [ubuntu-latest, x64, small]
@@ -61,3 +80,15 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh
+
+post:
+  jobs:
+    report_result:
+      name: Report result
+      runs-on: [ubuntu-latest, x64, small]
+      steps:
+        - name: Set result label
+          uses: openlibing/pr-label-action@v1.0.0
+          with:
+            token: ${{ secrets.OPENEULER_BOT_TOKEN }}
+            add_labels: ${{ pipeline.upstream_status == 'COMPLETED' && 'ci_successful' || 'ci_failed' }}
