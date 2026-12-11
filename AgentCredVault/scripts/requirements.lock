@@ -1,0 +1,12 @@
+# CredVault SG backend Python runtime, installed into the AgentOS Python.
+# etcd3gw uses the etcd v3 HTTP gateway and has no protobuf/grpc dependency,
+# so it shares protobuf 6 with AgentOS.
+security-gateway==0.1.0
+etcd3gw==2.1.0
+futurist==3.5.0
+pbr==7.1.3
+debtcollector==3.2.0
+requests==2.34.2
+wrapt==2.2.2
+cryptography>=43
+PyYAML>=6

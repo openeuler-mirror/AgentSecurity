@@ -1,0 +1,8 @@
+.claude
+.agents
+target
+__pycache__/
+*.pyc
+credsvault-ca*/
+/ca/
+

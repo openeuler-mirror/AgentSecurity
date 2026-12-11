@@ -1,8 +1,10 @@
 [workspace]
 members = [
-    "crates/credstore",
-    "crates/credproxyd",
-    "crates/credclient",
+    "crates/ca-key",
+    "crates/credential-seed",
+    "crates/cvstore",
+    "crates/cvproxyd",
+    "crates/cvctl",
 ]
 resolver = "2"
 

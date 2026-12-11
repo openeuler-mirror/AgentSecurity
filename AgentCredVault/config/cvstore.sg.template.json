@@ -1,0 +1,22 @@
+{
+  "backend": "sg",
+  "backend_config": {
+    "python": "__CREDSVAULT_PYTHON__",
+    "script": "__CREDSVAULT_CURRENT__/lib/sgvaultd.py",
+    "data_dir": "__CREDSVAULT_DATA__/vault-sg",
+    "ready_timeout_ms": 30000,
+    "request_timeout_ms": 60000,
+    "vault_config": {
+      "etcd": {
+        "endpoints": "__CREDSVAULT_ENDPOINTS__",
+        "namespace": "credsvault-sg",
+        "node_id": "__CREDSVAULT_NODE_ID__",
+        "fetch_timeout": 30,
+        "dial_timeout": 5,
+        "identity_cert_file": "__CREDSVAULT_ETC__/etcd/node.crt",
+        "identity_key_file": "__CREDSVAULT_ETC__/etcd/node.key",
+        "identity_ca_file": "__CREDSVAULT_ETC__/etcd/node-ca.pem"
+      }
+    }
+  }
+}
