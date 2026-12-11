@@ -3,6 +3,8 @@
 use std::io;
 use std::process::{Command, Stdio};
 
+use zeroize::Zeroizing;
+
 use super::ffi::MAX_KEYS;
 
 const ASK: &str = "/usr/bin/systemd-ask-password";
@@ -24,8 +26,8 @@ pub(crate) fn ask_kek_index() -> io::Result<u32> {
     Ok(index)
 }
 
-pub(crate) fn ask_password() -> io::Result<Vec<u8>> {
-    let mut password = ask("cvstore-sdf-password", "SDF KEK password", false)?;
+pub(crate) fn ask_password() -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut password = Zeroizing::new(ask("cvstore-sdf-password", "SDF KEK password", false)?);
     while matches!(password.last(), Some(b'\n' | b'\r')) {
         password.pop();
     }

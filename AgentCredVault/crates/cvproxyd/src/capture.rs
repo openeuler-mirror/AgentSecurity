@@ -1,9 +1,11 @@
 //! Netfilter capture rules owned by the daemon (design §4.2.1).
 //!
-//! The daemon installs its rules in the dedicated `CREDSVAULT_PREROUTING`
-//! chain, jumped to from the top of `nat PREROUTING`. The validated
-//! deployment parameters live in `config::capture`; this module plans and
-//! applies the rules from them.
+//! The daemon owns a small chain tree in `nat`:
+//!
+//! * `CREDSVAULT_PREROUTING` is jumped to from the top of `PREROUTING`; it
+//!   dispatches by interface to the per-mode chains below;
+//! * `CREDSVAULT_BWRAP` holds `redirect` rules;
+//! * `CREDSVAULT_GVISOR` holds `dnat` rules.
 //!
 //! Rules are built from the `capture.rules` entries:
 //!
@@ -11,8 +13,15 @@
 //!   incoming veth gateway;
 //! * gVisor-style `dnat`: `DNAT --to-destination <gateway>:<listen>`.
 //!
+//! `skip_dest_cidrs` is emitted as `RETURN` rules before the capture
+//! rule in the same chain. A skipped packet keeps its original destination and
+//! continues through the rest of `PREROUTING`, so the sandbox ACL (gVisor) or
+//! netns policy (bwrap) remains the authority for those destinations.
+//!
 //! The sandbox ACL policy is responsible for allowing the proxy address/port;
-//! cvproxyd does not install INPUT/OUTPUT exceptions.
+//! cvproxyd does not install INPUT/OUTPUT exceptions, and the proxy itself does
+//! not re-check the original destination. Capture selection is the only
+//! destination policy.
 //!
 //! Install is clean-before-install: every run first removes the `CREDSVAULT_*`
 //! chains and jumps (idempotent uninstall), then builds the desired state. This
@@ -29,7 +38,7 @@
 //! goes direct instead of being black-holed. Deployments should restart the
 //! daemon promptly; a long outage means the capture scope is not proxied.
 //!
-//! Uninstall removes exactly the chain and jump created by `install`.
+//! Uninstall removes exactly the chains and jump created by `install`.
 //!
 //! V1 covers IPv4 TCP only, matching the design's capture boundary; the port
 //! set defaults to 443 and is configurable per rule.
@@ -45,6 +54,12 @@ use anyhow::{bail, Context, Result};
 use crate::config::{CaptureConfig, CaptureMode, CaptureRule};
 
 pub const CHAIN_PREROUTING: &str = "CREDSVAULT_PREROUTING";
+pub const CHAIN_GVISOR: &str = "CREDSVAULT_GVISOR";
+pub const CHAIN_BWRAP: &str = "CREDSVAULT_BWRAP";
+
+/// Every chain owned by the daemon.  `uninstall` flushes and deletes all of
+/// them, including chains left behind by an interrupted install.
+const CAPTURE_CHAINS: [&str; 3] = [CHAIN_PREROUTING, CHAIN_GVISOR, CHAIN_BWRAP];
 
 /// `multiport` accepts at most 15 ports per match; larger lists are split
 /// across rules in the same chain.
@@ -60,21 +75,20 @@ pub fn lock() -> Result<CaptureLock> {
     const PATH: &str = "/run/credsvault/capture.lock";
     let path = Path::new(PATH);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(path)
         .with_context(|| format!("open {PATH}"))?;
     // Blocking lock: a starting daemon waits for a previous instance (or a
     // running uninstall) instead of racing it.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("flock {PATH}"));
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("flock {PATH}"));
     }
     Ok(CaptureLock { _file: file })
 }
@@ -88,11 +102,7 @@ pub struct Rule {
 
 impl Rule {
     fn new(table: &'static str, chain: &'static str, spec: Vec<String>) -> Rule {
-        Rule {
-            table,
-            chain,
-            spec,
-        }
+        Rule { table, chain, spec }
     }
 }
 
@@ -184,20 +194,42 @@ impl Firewall for Iptables {
 
 fn plan(cfg: &CaptureConfig) -> Plan {
     let listen_port = cfg.listen().port().to_string();
+    let mut chains = vec![("nat", CHAIN_PREROUTING)];
     let mut rules = Vec::new();
+    let mut dispatchers: Vec<(String, &'static str)> = Vec::new();
 
     for rule in cfg.rules() {
+        let chain = match rule.mode() {
+            CaptureMode::Dnat => CHAIN_GVISOR,
+            CaptureMode::Redirect => CHAIN_BWRAP,
+        };
+        if !chains.iter().any(|(_, existing)| *existing == chain) {
+            chains.push(("nat", chain));
+        }
+        if !dispatchers.iter().any(|(interface, existing)| {
+            interface.as_str() == rule.interface() && *existing == chain
+        }) {
+            dispatchers.push((rule.interface().to_string(), chain));
+        }
+
+        for cidr in rule.skip_dest_cidrs() {
+            rules.push(Rule::new("nat", chain, skip_spec(rule, cidr)));
+        }
         for chunk in rule.ports().chunks(MULTIPORT_MAX) {
-            rules.push(Rule::new(
-                "nat",
-                CHAIN_PREROUTING,
-                nat_spec(rule, chunk, &listen_port),
-            ));
+            rules.push(Rule::new("nat", chain, nat_spec(rule, chunk, &listen_port)));
         }
     }
 
+    for (interface, chain) in dispatchers {
+        rules.push(Rule::new(
+            "nat",
+            CHAIN_PREROUTING,
+            dispatch_spec(&interface, chain),
+        ));
+    }
+
     Plan {
-        chains: vec![("nat", CHAIN_PREROUTING)],
+        chains,
         rules,
         jumps: vec![Jump {
             table: "nat",
@@ -205,6 +237,38 @@ fn plan(cfg: &CaptureConfig) -> Plan {
             chain: CHAIN_PREROUTING,
         }],
     }
+}
+
+fn skip_spec(rule: &CaptureRule, cidr: &str) -> Vec<String> {
+    vec![
+        "-i".to_string(),
+        rule.interface().to_string(),
+        "-s".to_string(),
+        rule.subnet().to_string(),
+        "-p".to_string(),
+        "tcp".to_string(),
+        "-d".to_string(),
+        cidr.to_string(),
+        "-m".to_string(),
+        "comment".to_string(),
+        "--comment".to_string(),
+        format!("credsvault:{}:skip", rule.name()),
+        "-j".to_string(),
+        "RETURN".to_string(),
+    ]
+}
+
+fn dispatch_spec(interface: &str, chain: &'static str) -> Vec<String> {
+    vec![
+        "-i".to_string(),
+        interface.to_string(),
+        "-m".to_string(),
+        "comment".to_string(),
+        "--comment".to_string(),
+        format!("credsvault:dispatch:{interface}"),
+        "-j".to_string(),
+        chain.to_string(),
+    ]
 }
 
 fn nat_spec(rule: &CaptureRule, ports: &[u16], listen_port: &str) -> Vec<String> {
@@ -231,17 +295,13 @@ fn nat_spec(rule: &CaptureRule, ports: &[u16], listen_port: &str) -> Vec<String>
                 .map(str::to_string),
         ),
         CaptureMode::Dnat => {
-            let gateway: Ipv4Addr = rule
-                .gateway()
-                .expect("validated dnat rule has a gateway");
-            spec.extend(
-                [
-                    "-j".to_string(),
-                    "DNAT".to_string(),
-                    "--to-destination".to_string(),
-                    format!("{gateway}:{listen_port}"),
-                ],
-            );
+            let gateway: Ipv4Addr = rule.gateway().expect("validated dnat rule has a gateway");
+            spec.extend([
+                "-j".to_string(),
+                "DNAT".to_string(),
+                "--to-destination".to_string(),
+                format!("{gateway}:{listen_port}"),
+            ]);
         }
     }
     spec
@@ -279,7 +339,11 @@ pub fn install(cfg: &CaptureConfig, fw: &dyn Firewall) -> Result<()> {
         // Verify the final state even though we just appended it: a rule can
         // be normalized differently by the kernel and silently not match.
         if !has_spec(fw, rule.table, rule.chain, &rule.spec)? {
-            bail!("rule did not install in {}: {}", rule.chain, rule.spec.join(" "));
+            bail!(
+                "rule did not install in {}: {}",
+                rule.chain,
+                rule.spec.join(" ")
+            );
         }
     }
 
@@ -296,7 +360,7 @@ pub fn install(cfg: &CaptureConfig, fw: &dyn Firewall) -> Result<()> {
     Ok(())
 }
 
-/// Removes exactly the capture chain and jump created by [`install`].
+/// Removes exactly the capture chains and jump created by [`install`].
 /// Idempotent. Used by the daemon's exit path, by the process reaper after an
 /// abnormal exit, and by the explicit `uninstall-capture` command.
 pub fn uninstall(fw: &dyn Firewall) -> Result<()> {
@@ -317,16 +381,21 @@ pub fn uninstall(fw: &dyn Firewall) -> Result<()> {
                 .with_context(|| format!("remove jump {parent} -> {chain}"))?;
         }
     }
-    let chains = [("nat", CHAIN_PREROUTING)];
-    for (table, chain) in chains {
-        if !fw.has_chain(table, chain)? {
+
+    // Flush every owned chain before deleting any of them: the dispatcher
+    // chain still references the per-mode chains until its rules are gone.
+    for chain in CAPTURE_CHAINS {
+        if !fw.has_chain("nat", chain)? {
             continue;
         }
-        // A chain that still has references cannot be deleted; the jump
-        // removal above covers ours. Flushing first makes the intent explicit.
-        fw.exec(table, &["-F", chain])
+        fw.exec("nat", &["-F", chain])
             .with_context(|| format!("flush chain {chain}"))?;
-        fw.exec(table, &["-X", chain])
+    }
+    for chain in CAPTURE_CHAINS {
+        if !fw.has_chain("nat", chain)? {
+            continue;
+        }
+        fw.exec("nat", &["-X", chain])
             .with_context(|| format!("delete chain {chain}"))?;
     }
     Ok(())
@@ -355,7 +424,7 @@ mod tests {
         config(
             r#"{"rules":[
                 {"name":"bwrap","interface":"jwbH+","subnet":"100.64.0.0/10","mode":"redirect","ports":[443]},
-                {"name":"gvisor","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","ports":[443]}
+                {"name":"gvisor","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","ports":[443],"skip_dest_cidrs":["192.168.0.0/16","10.0.0.0/8"]}
             ]}"#,
         )
     }
@@ -382,11 +451,11 @@ mod tests {
         }
 
         fn has(&self, table: &str, chain: &str, spec: &[&str]) -> bool {
-            self.state
-                .lock()
-                .unwrap()
-                .rules
-                .contains(&(table.to_string(), chain.to_string(), spec.join(" ")))
+            self.state.lock().unwrap().rules.contains(&(
+                table.to_string(),
+                chain.to_string(),
+                spec.join(" "),
+            ))
         }
     }
 
@@ -406,45 +475,33 @@ mod tests {
                 }
                 Some("-F") => {
                     let chain = args[1].to_string();
-                    state
-                        .rules
-                        .retain(|(t, c, _)| !(t == table && c == &chain));
+                    state.rules.retain(|(t, c, _)| !(t == table && c == &chain));
                 }
                 Some("-X") => {
                     let chain = args[1].to_string();
-                    state
-                        .chains
-                        .remove(&(table.to_string(), chain.clone()));
-                    state
-                        .rules
-                        .retain(|(t, c, _)| !(t == table && c == &chain));
+                    state.chains.remove(&(table.to_string(), chain.clone()));
+                    state.rules.retain(|(t, c, _)| !(t == table && c == &chain));
                 }
                 Some("-A") => {
                     let chain = args[1].to_string();
                     state.chains.insert((table.to_string(), chain.clone()));
-                    state.rules.insert((
-                        table.to_string(),
-                        chain,
-                        args[2..].join(" "),
-                    ));
+                    state
+                        .rules
+                        .insert((table.to_string(), chain, args[2..].join(" ")));
                 }
                 Some("-I") => {
                     // `-I parent 1 -j chain`
                     let parent = args[1].to_string();
                     let chain = args[4].to_string();
                     state.chains.insert((table.to_string(), chain.clone()));
-                    state.rules.insert((
-                        table.to_string(),
-                        parent,
-                        format!("-j {chain}"),
-                    ));
+                    state
+                        .rules
+                        .insert((table.to_string(), parent, format!("-j {chain}")));
                 }
                 Some("-D") => {
                     let parent = args[1].to_string();
                     let spec = args[2..].join(" ");
-                    state
-                        .rules
-                        .remove(&(table.to_string(), parent, spec));
+                    state.rules.remove(&(table.to_string(), parent, spec));
                 }
                 _ => {}
             }
@@ -460,9 +517,10 @@ mod tests {
                     .rules
                     .contains(&(table.to_string(), chain.to_string(), spec)));
             }
-            Ok(state
-                .chains
-                .contains(&(table.to_string(), args.get(1).copied().unwrap_or("").to_string())))
+            Ok(state.chains.contains(&(
+                table.to_string(),
+                args.get(1).copied().unwrap_or("").to_string(),
+            )))
         }
 
         fn has_chain(&self, table: &str, chain: &str) -> Result<bool> {
@@ -478,23 +536,80 @@ mod tests {
     #[test]
     fn plan_covers_redirect_and_dnat() {
         let planned = plan(&bwrap_gvisor());
-        assert_eq!(planned.chains, vec![("nat", CHAIN_PREROUTING)]);
-        assert_eq!(planned.rules.len(), 2);
+        assert_eq!(
+            planned.chains,
+            vec![
+                ("nat", CHAIN_PREROUTING),
+                ("nat", CHAIN_BWRAP),
+                ("nat", CHAIN_GVISOR)
+            ]
+        );
 
-        let bwrap = &planned.rules[0];
-        assert_eq!(bwrap.table, "nat");
-        assert_eq!(bwrap.chain, CHAIN_PREROUTING);
+        let bwrap = planned
+            .rules
+            .iter()
+            .find(|rule| rule.chain == CHAIN_BWRAP && rule.spec.join(" ").contains("-j REDIRECT"))
+            .expect("bwrap capture rule");
         assert_eq!(
             bwrap.spec.join(" "),
             "-i jwbH+ -s 100.64.0.0/10 -p tcp -m multiport --dports 443 \
              -m comment --comment credsvault:bwrap -j REDIRECT --to-ports 4100"
         );
 
-        let gvisor = &planned.rules[1];
+        let gvisor = planned
+            .rules
+            .iter()
+            .find(|rule| rule.chain == CHAIN_GVISOR && rule.spec.join(" ").contains("-j DNAT"))
+            .expect("gvisor capture rule");
         assert!(gvisor
             .spec
             .join(" ")
             .ends_with("-j DNAT --to-destination 10.88.0.1:4100"));
+
+        let gvisor_skip_count = planned
+            .rules
+            .iter()
+            .filter(|rule| rule.chain == CHAIN_GVISOR && rule.spec.join(" ").contains("-j RETURN"))
+            .count();
+        assert_eq!(gvisor_skip_count, 2);
+        assert!(!planned
+            .rules
+            .iter()
+            .any(|rule| rule.chain == CHAIN_BWRAP && rule.spec.join(" ").contains("-j RETURN")));
+
+        assert!(planned.rules.iter().any(|rule| {
+            rule.chain == CHAIN_PREROUTING
+                && rule.spec.join(" ")
+                    == "-i jwbH+ -m comment --comment credsvault:dispatch:jwbH+ -j CREDSVAULT_BWRAP"
+        }));
+        assert!(planned.rules.iter().any(|rule| {
+            rule.chain == CHAIN_PREROUTING
+                && rule.spec.join(" ") == "-i sandbox0 -m comment --comment credsvault:dispatch:sandbox0 -j CREDSVAULT_GVISOR"
+        }));
+    }
+
+    #[test]
+    fn skip_rules_precede_capture_rules_in_each_chain() {
+        let planned = plan(&bwrap_gvisor());
+        for chain in [CHAIN_BWRAP, CHAIN_GVISOR] {
+            let first_capture = planned
+                .rules
+                .iter()
+                .position(|rule| {
+                    rule.chain == chain
+                        && (rule.spec.join(" ").contains("-j DNAT")
+                            || rule.spec.join(" ").contains("-j REDIRECT"))
+                })
+                .expect("capture rule");
+            for (index, rule) in planned.rules.iter().enumerate() {
+                if rule.chain == chain && rule.spec.join(" ").contains("-j RETURN") {
+                    assert!(
+                        index < first_capture,
+                        "skip rule after capture rule in {chain}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -505,14 +620,16 @@ mod tests {
         .unwrap();
         // The config type owns the validated rules; planning sees the sorted,
         // deduplicated list.
-        let planned = plan(&CaptureConfig::from_file(
-            file,
-            "0.0.0.0:4100".parse().unwrap(),
-        )
-        .unwrap());
-        assert_eq!(planned.rules.len(), 2);
-        let first = planned.rules[0].spec.join(" ");
-        let second = planned.rules[1].spec.join(" ");
+        let planned =
+            plan(&CaptureConfig::from_file(file, "0.0.0.0:4100".parse().unwrap()).unwrap());
+        let captures: Vec<_> = planned
+            .rules
+            .iter()
+            .filter(|rule| rule.chain == CHAIN_GVISOR && rule.spec.join(" ").contains("-j DNAT"))
+            .collect();
+        assert_eq!(captures.len(), 2);
+        let first = captures[0].spec.join(" ");
+        let second = captures[1].spec.join(" ");
         assert_eq!(first.matches(',').count() + 1, 15);
         assert_eq!(second.matches(',').count() + 1, 2);
     }
@@ -525,9 +642,11 @@ mod tests {
             CHAIN_PREROUTING,
             &["-i", "stale0", "-j", "REDIRECT", "--to-ports", "9999"],
         );
+        fw.seed("nat", CHAIN_GVISOR, &["-j", "RETURN"]);
         fw.seed("nat", "PREROUTING", &["-j", CHAIN_PREROUTING]);
 
         install(&bwrap_gvisor(), &fw).unwrap();
+        assert!(!fw.has("nat", CHAIN_GVISOR, &["-j", "RETURN"]));
         assert!(!fw.has(
             "nat",
             CHAIN_PREROUTING,
@@ -535,11 +654,40 @@ mod tests {
         ));
         assert!(fw.has(
             "nat",
+            CHAIN_BWRAP,
+            &[
+                "-i",
+                "jwbH+",
+                "-s",
+                "100.64.0.0/10",
+                "-p",
+                "tcp",
+                "-m",
+                "multiport",
+                "--dports",
+                "443",
+                "-m",
+                "comment",
+                "--comment",
+                "credsvault:bwrap",
+                "-j",
+                "REDIRECT",
+                "--to-ports",
+                "4100"
+            ]
+        ));
+        assert!(fw.has(
+            "nat",
             CHAIN_PREROUTING,
             &[
-                "-i", "jwbH+", "-s", "100.64.0.0/10", "-p", "tcp", "-m",
-                "multiport", "--dports", "443", "-m", "comment", "--comment",
-                "credsvault:bwrap", "-j", "REDIRECT", "--to-ports", "4100"
+                "-i",
+                "jwbH+",
+                "-m",
+                "comment",
+                "--comment",
+                "credsvault:dispatch:jwbH+",
+                "-j",
+                CHAIN_BWRAP
             ]
         ));
         assert!(fw.has("nat", "PREROUTING", &["-j", CHAIN_PREROUTING]));
@@ -548,6 +696,24 @@ mod tests {
         // rules.
         install(&bwrap_gvisor(), &fw).unwrap();
         assert!(fw.has("nat", "PREROUTING", &["-j", CHAIN_PREROUTING]));
+    }
+
+    #[test]
+    fn uninstall_removes_all_capture_chains() {
+        let fw = FakeFirewall::default();
+        install(&bwrap_gvisor(), &fw).unwrap();
+        for chain in CAPTURE_CHAINS {
+            assert!(fw.has_chain("nat", chain).unwrap());
+        }
+
+        uninstall(&fw).unwrap();
+        for chain in CAPTURE_CHAINS {
+            assert!(
+                !fw.has_chain("nat", chain).unwrap(),
+                "{chain} was not removed"
+            );
+        }
+        assert!(!fw.has("nat", "PREROUTING", &["-j", CHAIN_PREROUTING]));
     }
 
     #[test]
@@ -587,6 +753,8 @@ mod tests {
         let fw = Failing(FakeFirewall::default());
         assert!(install(&bwrap_gvisor(), &fw).is_err());
         assert!(!fw.has_chain("nat", "PREROUTING").unwrap());
-        assert!(!fw.has_rule("nat", &["-C", "PREROUTING", "-j", CHAIN_PREROUTING]).unwrap());
+        assert!(!fw
+            .has_rule("nat", &["-C", "PREROUTING", "-j", CHAIN_PREROUTING])
+            .unwrap());
     }
 }

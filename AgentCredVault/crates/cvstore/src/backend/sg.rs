@@ -227,7 +227,7 @@ struct Call {
 
 /// The `security_gateway` storage backend.
 pub struct SgBackend {
-    tx: SyncSender<Event>,
+    tx: Option<SyncSender<Event>>,
     join: Mutex<Option<JoinHandle<()>>>,
     cfg: SgConfig,
     shutdown_stream: Arc<Mutex<Option<UnixStream>>>,
@@ -250,9 +250,9 @@ impl SgBackend {
             })
             .map_err(|_| BackendError::Internal)?;
 
-        match ready_rx.recv_timeout(cfg.ready_timeout) {
+        match ready_rx.recv_timeout(cfg.ready_timeout + Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(Self {
-                tx,
+                tx: Some(tx),
                 join: Mutex::new(Some(join)),
                 cfg,
                 shutdown_stream: slot,
@@ -260,7 +260,8 @@ impl SgBackend {
             }),
             Ok(Err(message)) => {
                 eprintln!("cvstore: security_gateway backend failed to start: {message}");
-                let _ = tx.send(Event::Stop);
+                let _ = tx.try_send(Event::Stop);
+                drop(tx);
                 wake(&slot);
                 let _ = join.join();
                 Err(BackendError::Io)
@@ -270,7 +271,8 @@ impl SgBackend {
                     "cvstore: security_gateway backend not ready within {:?}",
                     cfg.ready_timeout
                 );
-                let _ = tx.send(Event::Stop);
+                let _ = tx.try_send(Event::Stop);
+                drop(tx);
                 wake(&slot);
                 let _ = join.join();
                 Err(BackendError::Io)
@@ -282,6 +284,8 @@ impl SgBackend {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
+            .as_ref()
+            .ok_or(BackendError::Io)?
             .try_send(Event::Call(Call {
                 op,
                 id,
@@ -297,7 +301,11 @@ impl SgBackend {
 
 impl Drop for SgBackend {
     fn drop(&mut self) {
-        let _ = self.tx.send(Event::Stop);
+        // Take the sender so the supervisor also observes Disconnected when the
+        // queue was full and Stop could not be enqueued.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(Event::Stop);
+        }
         wake(&self.shutdown_stream);
         if let Some(join) = self.join.lock().expect("sg join lock").take() {
             let _ = join.join();
@@ -322,9 +330,17 @@ fn supervise(
     let mut conn: Option<Conn> = None;
     let mut backoff = Duration::from_millis(100);
     let mut first = true;
+    // The readiness deadline covers the whole first-start attempt: transient
+    // etcd/Vault startup failures are retried until it expires.
+    let ready_deadline = Instant::now() + cfg.ready_timeout;
+    let mut last_error = String::from("security_gateway backend not ready");
 
     'outer: loop {
         while conn.is_none() {
+            if first && Instant::now() >= ready_deadline {
+                let _ = ready.send(Err(last_error));
+                break 'outer;
+            }
             match spawn_and_hello(&cfg, &slot) {
                 Ok(child) => {
                     eprintln!(
@@ -339,12 +355,19 @@ fn supervise(
                     }
                 }
                 Err(message) => {
-                    if !first {
+                    if first {
+                        last_error = message.clone();
+                    } else {
                         eprintln!("cvstore: security_gateway backend restart failed: {message}");
                     }
-                    if first {
+                    if first && Instant::now() >= ready_deadline {
                         let _ = ready.send(Err(message));
-                        first = false;
+                        break 'outer;
+                    }
+                    if first {
+                        eprintln!(
+                            "cvstore: security_gateway backend not ready; retrying: {message}"
+                        );
                     }
                     if let Ok(mut guard) = slot.lock() {
                         *guard = None;

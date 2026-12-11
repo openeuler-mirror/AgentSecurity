@@ -18,7 +18,7 @@ cred 一旦落在 agent 侧，就落入一个处理不可信输入、理论可�
 **目标**
 
 通过本特性，让凭据真值不暴露给agent，消除凭据真值在运行环境中被泄漏的风险。
-- **cred 不进入 agent 进程**：agent 侧只有 fake-cred，real-cred 只存在与服务内存、和存储服务后端中
+- **cred 不进入 agent 进程**：agent 侧只有 fake-cred，real-cred 只存在于服务内存和存储服务后端中
 - **最小授权**：real-cred 只发往特定host
 - **存储机密性**：agent 进程读不到存储服务保存的real-cred
 
@@ -33,24 +33,25 @@ fakecred 替换成 cred。fakecred 只出现在 agent 与代理之间的本地�
 
 | 类别 | 内容 |
 |---|---|
-| **包括** | 通用 HTTPS 凭据替换（例如 git over HTTPS）；多 agent 共享一个 daemon；fakecred 生成、校验、管理；安全存储后端实现 ；统一管理面（`mgmt.sock`，HTTP/JSON，仅 root 可访问）；CA 文件加载与叶子证书签发 |
+| **包括** | 通用 HTTP/HTTPS 凭据替换（例如 git over HTTPS）；多 agent 共享一个 daemon；fakecred 生成、校验、管理；安全存储后端实现 ；统一管理面（`mgmt.sock`，HTTP/JSON，仅 root 可访问）；CA 文件加载与叶子证书签发 |
 | **不包括** | fakecred 与 CA 向 agent 的交付：CA 证书与私钥由部署方预置，系统只加载文件并签发叶子；fakecred 如何放进 agent 的 env/config/fakecred 文件/信任库由使用者自行决定并执行；不注入、不写 agent 侧文件、不提供注入工具 |
 
-### 1.4 设计准则
+### 1.3 设计准则
 
 1. 真凭据不直接触达 agent：agent 进程内、agent 可读的环境/配置/日志中不存在 cred。
 2. 代理不会把真凭据发给 allowlist 之外的 host：绑定检查是强制的，不是可选开关。
 3. fakecred 是本地能力：拿到 fakecred 能**使用**对应凭据（限绑定用途），但凭据值仍在代理手里；
    fakecred 泄漏不等于凭据泄漏。
-4. 协议层判定不了就拒绝（目标既不能由 SNI 也不能由原始目的地址确定、非 HTTP、内层 Host 与已判定
-   目标不一致）；认证层只做匹配替换：未登记、未绑定、非 fakecred 认证材料原样透传（§4.2.3、决策 38）。
+4. 协议层判定不了就拒绝（HTTPS 目标不能由 SNI 或原始目的地址确定、HTTP 目标不能由 Host 与
+   原始目的地址确定、非 HTTP/HTTPS）；认证层只做匹配替换：未登记、未绑定、非 fakecred
+   认证材料原样透传（§4.2.3、决策 38）。
 
-### 1.5 方案限制
+### 1.4 方案限制
 
 本方案不是对任意凭据、任意客户端、任意流量都成立，有以下限制：
 
 - **限制一：凭据是请求头里的静态常量。**
-- **限制二：当前仅支持HTTP/HTTPS协议**
+- **限制二：当前仅支持 HTTP/1.0、HTTP/1.1 和 HTTPS；HTTP/2、h2c、HTTP/3 不在本版本范围内。**
 
 ## 2. 需求分析
 
@@ -58,7 +59,7 @@ fakecred 替换成 cred。fakecred 只出现在 agent 与代理之间的本地�
 
 **覆盖的场景**
 
-- **通用 HTTPS 凭据替换**：HTTPS 客户端访问需认证的 host 时，
+- **通用 HTTP/HTTPS 凭据替换**：HTTP/HTTPS 客户端访问需认证的 host 时，
   代理截获/转发请求，把 `Authorization` 等认证 header 里的 fakecred 换成 cred；客户端无感知，
   看到的地址不变。
 - **多 agent / 多用户**：多个 agent 共享同一个代理进程；每个 agent 持有自己不同凭据的 fakecred。
@@ -71,9 +72,9 @@ agent 侧只持有 fakecred；CA 与 fakecred 如何交付给 agent 由部署方
 | ID | 模块 | 需求 |
 |---|---|---|
 | R1 | 凭据配置 | 提供凭据的创建、查询、修改、删除与导出（导出默认不含真实值）；创建时生成并返回对应的 fakecred；写入前校验，成功后立即生效、无需重启；支持 CA 的生成与轮换；管理面仅 root 可调用；P2 提供管理面凭据页。 |
-| R2 | 透明拦截 | 在不修改客户端地址与代理配置的前提下接管 agent/tool 的 HTTPS 出站流量，当前网桥粒度覆盖；代理按原始目标建立上游连接；无法确认请求目标时断开而不是放行。后续向精细化拦截演进 |
+| R2 | 透明拦截 | 在不修改客户端地址与代理配置的前提下接管 agent/tool 的 HTTP/HTTPS 出站流量，当前网桥粒度覆盖；代理按原始目标建立上游连接；无法确认请求目标时断开而不是放行。后续向精细化拦截演进 |
 | R3 | 消息替换 | 识别请求头中携带的 fakecred，在转发前替换为对应 cred；替换只对绑定到该凭据的目标生效；未登记、未绑定或非 fakecred 的认证材料原样转发；请求目标或协议无法判定时拒绝；逐请求记录审计。 |
-| R4 | 凭据存储服务 | 持久化保存每条凭据（目标、认证方式、定义与真实值）；仅代理进程可读写；提供原子写入、权限控制与可选加密；不解析业务内容、不联网、不参与策略判断与替换。 |
+| R4 | 凭据存储服务 | 持久化保存每条凭据（目标、认证方式、定义与真实值）；仅与 cvstore 同 uid 的进程可读写（V1 为 root，默认客户端为 cvproxyd）；提供原子写入、权限控制与可选加密；不解析业务内容、不联网、不参与策略判断与替换。 |
 | R5 | OPT 前端 | 提供命令行管理入口，把凭据与配置操作提交给代理执行；自身不保存凭据；以退出码区分成功、操作失败、用法错误与校验违规。 |
 
 ### 2.3 非功能性需求
@@ -110,7 +111,7 @@ agent 侧只持有 fakecred；CA 与 fakecred 如何交付给 agent 由部署方
 |---|---|
 | **agent tool** | 非安全组件，向远端发起网络访问，被 `cvproxyd` 数据面拦截并处理，不直接访问 `cvstore`、`cvctl` |
 | **网关 / 管理客户端** | 经 `mgmt.sock`（以 root 接入）与 `cvproxyd` 交互，进行凭据等配置 |
-| **netfilter（内核）** | 捕获规则由 `cvproxyd` 启动时写入；内核按规则把目标 TCP 443 DNAT 到 `cvproxyd` 的 `4100` 入口 |
+| **netfilter（内核）** | 捕获规则由 `cvproxyd` 启动时写入；内核按规则把目标 TCP 80/443（按 capture 配置）DNAT 到 `cvproxyd` 的 `4100` 入口 |
 
 **模块间关系**
 
@@ -123,7 +124,7 @@ agent 侧只持有 fakecred；CA 与 fakecred 如何交付给 agent 由部署方
 ```mermaid
 flowchart TB
     subgraph Agent[agent tool sandbox]
-        a_tool["HTTPS访问<br/>（git / curl）"]
+        a_tool["HTTP/HTTPS访问<br/>（git / curl）"]
     end
 
     subgraph Manager[管理面]
@@ -146,7 +147,7 @@ flowchart TB
         s_store["后端存储"]
     end
 
-    up["远端 HTTPS 服务"]
+    up["远端 HTTP/HTTPS 服务"]
 
     a_tool -- 网络访问 --> k_nf
     k_nf .-> up
@@ -239,8 +240,9 @@ sequenceDiagram
 | 异常场景 | 处理策略 |
 |---|---|
 | TLS 通道异常 | 断开连接 |
-| HTTP 报文凭据匹配异常 | 透传 |
-| 远端 HOST 未命中 | 不替换，透传 |
+| HTTP 报文格式错误 | 400 / 关闭连接 |
+| fakecred 匹配异常 | 不替换，透传 |
+| Host 与目标不一致 | 403，拒绝转发 |
 | 上游异常 | 透传错误 |
 | 存储进程未启动/未就绪 | daemon 重试超时后退出（fail closed） |
 | 启动加载失败 | daemon 退出；不启动缺 cred 或只加载部分 cred 的实例 |
@@ -266,7 +268,7 @@ sequenceDiagram
 ##### 4.1.1.2 管理面入站 mgmt.sock
 
 `/run/credsvault/mgmt.sock`：本需求唯一管理入口，HTTP/1.1 + JSON 协议工作；只开 AF_UNIX，不做 TCP/跨机。
-socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可读写），父目录 `/run/credsvault` 权限为 `0755 root:root`。该接口仅接受 root uid 访问，服务端在 `accept` 后以 `SO_PEERCRED` 校验对端 uid。
+socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可读写），父目录 `/run/credsvault` 权限为 `0750 root:root`。该接口仅接受 root uid 访问，服务端在 `accept` 后以 `SO_PEERCRED` 校验对端 uid。
 
 **接口列表**
 
@@ -282,7 +284,7 @@ socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可�
 | GET | `/v1/dump` | 结构快照；默认打码 `real_cred`，`secrets=true` 输出真值；CA 私钥永不输出，`redacted=true` 裁剪 | `secrets`（query，可选，bool）<br>`redacted`（query，可选，bool） | `config`<br>`credentials` |
 
 credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cred`、`allowed_hosts`、`rules`，
-不含 `real_cred` 与 `schema_version`。`fake_cred` 是存储与接口标识，生成后不可指定、不可修改；
+不含 `real_cred` 与 `schema_version`。`fake_cred` 是存储与接口标识，可在创建时显式指定，创建后不可修改；
 `name` 必填、全局唯一、可改，改名不影响 `fake_cred`。
 
 #### 4.1.2 cvstore 接口
@@ -323,19 +325,21 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 
 | 命令 | 功能 | 入参 | 出参 | 管理面接口 |
 |---|---|---|---|---|
+| `health` | 查询 daemon 健康状态 | — | `/v1/health` 结果 | `GET /v1/health` |
 | `credential add` | 创建一条 credential：目标 + 认证方式 + `real_cred`；`name` 同名拒绝；`fake_cred` 可显式指定，省略时由 daemon 生成 | `--name`<br>`--type`（只允许 `https`）<br>`--user-id`<br>`--user-name`<br>`--allow-host`（可重复，非空）<br>`--fake-cred`（可选）<br>`--value-file` 或 `--value-stdin`（`real_cred`，不经 argv）<br>`--rule`（可重复，JSON，v1 只接受空） | credential 投影（含 `fake_cred`） | `POST /v1/credential/add` |
 | `credential import` | 从 seed 文件批量导入（add-missing；每条调用一次 add） | `--file`（seed 文件，0600/root）<br>`--ignore-fake-cred`（可选，忽略 seed 中的 fake_cred） | `imported[]`、`skipped[]`、`failed[]`；有失败退出码 1 | `GET /v1/credentials/list` + `POST /v1/credential/add`（每条一次） |
 | `credential update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `--fake-cred`<br>`--name`（可选，同名拒绝）<br>`--user-id`（可选）<br>`--user-name`（可选）<br>`--allow-host`（可选，可重复）<br>`--rule`（可选，可重复，v1 只接受空） | credential 投影 | `POST /v1/credential/update?fake_cred=` |
 | `credential remove` | 按 `fake_cred` 删除 credential 及其 `real_cred`（轮换的前半程） | `--fake-cred` | `fake_cred` | `POST /v1/credential/remove?fake_cred=` |
 | `validate` | 重读全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]`；有违规退出码 3 | `GET /v1/validate` |
 | `dump` | 结构快照；默认打码 `real_cred`，CA 私钥永不输出 | `--secrets`<br>`--redacted`<br>`--format json` | `config`、`credentials` | `GET /v1/dump` |
+| `ca` | 离线生成或重包裹 MITM CA，不经过 daemon | `--out-dir`<br>`--cn`<br>`--days`<br>`--curve`<br>`--s2`<br>`--oldkey` 或 `--newkey` | CA 文件路径与操作结果 | —（本地操作） |
 
 CA 不在 daemon 中生成：证书与私钥由 `cvctl ca` 离线生成（Rust，密钥对和
 自签证书在内存中生成，私钥直接包裹后落盘，不产生明文 PEM）。`ca.key` 不存在时生成新 CA；
 已存在时同一条命令重写分片（需要 `--oldkey`）；`--newkey` 强制生成新的 CA 密钥对和证书
 （需要重新分发 `ca.pem`）。`cvproxyd` 启动时只从 `ca_cert_file` / `ca_key_file` 加载并解包。
-仓库保留 `scripts/generate-ca.sh` 作为 `cvctl ca` 的薄包装，也可用企业 PKI 生成证书并自行
-完成包裹。
+仓库保留 `scripts/credsvault-ca.sh` 作为 CA 统一入口（`generate` 子命令包装 `cvctl ca`），
+也可用企业 PKI 生成证书并自行完成包裹。
 
 
 ### 4.2 功能设计
@@ -358,7 +362,7 @@ flowchart TB
     D["cvproxyd<br/>0.0.0.0:4100"]
     DNS["DHCP / DNS"]
   end
-  UP["网络 HTTPS 服务"]
+  UP["网络 HTTP/HTTPS 服务"]
 
   AG --IP--> BR
   BR --> NF
@@ -371,24 +375,28 @@ flowchart TB
 
 | 钩子 / 链 | 规则语义 |
 |---|---|
-| `nat PREROUTING -> CREDSVAULT_PREROUTING` | 按 `capture.rules` 匹配接口、子网和端口：bwrap 使用 `jwbH+` / `100.64.0.0/10` + REDIRECT；gVisor 使用 `sandbox0` / `10.88.0.0/22` + DNAT 到 `10.88.0.1:4100` |
+| `nat PREROUTING -> CREDSVAULT_PREROUTING` | 按接口分发到 `CREDSVAULT_BWRAP` / `CREDSVAULT_GVISOR` |
+| `CREDSVAULT_BWRAP` | bwrap `jwbH+` / `100.64.0.0/10`：REDIRECT 到 4100；不配置 skip，允许的 80/443 全部 capture |
+| `CREDSVAULT_GVISOR` | gVisor `sandbox0` / `10.88.0.0/22`：先 `skip_dest_cidrs` RETURN，再 DNAT 到 `10.88.0.1:4100` |
 | `filter FORWARD` | 不由 cvproxyd 管理；继续由 jiuwenbox、sandboxd 或 CNI 负责 |
 | `nat POSTROUTING` | 不由 cvproxyd 管理；继续由既有网络组件负责源 NAT |
 | `filter INPUT` / `OUTPUT` | 不由 cvproxyd 管理；gVisor 的代理入口由 sandboxd ACL policy 放行 `10.88.0.1:4100` |
 
-cvproxyd 只创建自己的 `CREDSVAULT_PREROUTING` 链和 `PREROUTING` 跳转；`uninstall` 严格只删除这一组规则。
+cvproxyd 只创建自己的 `CREDSVAULT_*` 链和 `PREROUTING` 跳转；`uninstall` 严格只删除这一组规则。
+`skip_dest_cidrs` 中的目的地不进入代理，继续走 ACL / bwrap netns 策略；代理本身不再
+检查原始目的地是否为私网。
 先校验再安装，重复启动幂等；规则安装失败则 daemon 启动失败。正常退出时 daemon 自行删除规则；
 异常退出（崩溃、SIGKILL、`process::exit`）由 systemd `ExecStopPost` 或 supervisor 删除；
 `cvproxyd uninstall-capture` 作为手工兜底。该选择是 fail-open：daemon 不在时捕获流量会直连而不是
 被黑洞，部署方应尽快重启 daemon。
 
-#### 4.2.2 MITM 信任
+#### 4.2.2 传输与信任
 
 透明捕获把 TCP 连接改投到 cvproxyd 后，cvproxyd需要处理TLS通道带来的消息机密性问题。
 代理要让客户端接受自己出示的证书，才能读到明文请求；同时又必须保持对上游站点的证书校验。
 
 方案是使用本地 CA 签发叶子证书，`cvproxyd` 用叶子证书与客户端建立TLS通道，再以独立 TLS
-连接访上游HTTPS服务，并用标准信任根校验证书。
+连接访问上游 HTTPS 服务，并用标准信任根校验证书。
 该方案的前提是客户端信任本地CA。
 
 **证书与信任规则**
@@ -398,8 +406,9 @@ cvproxyd 只创建自己的 `CREDSVAULT_PREROUTING` 链和 `PREROUTING` 跳转�
 - **CA 私钥不以明文落盘**：`ca_key_file` 默认是一个带格式标识的 JSON 容器，使用
   AES-256-GCM 加密 PKCS#8 私钥；KEK 由两份 32 字节随机分片与一个编译期域分离常量经
   PBKDF2-HMAC-SHA256（10 万次）派生。S1 是容器同目录的 `1.bin`，S2 固定在
-  `/etc/credsvault/2.bin`；三者都要求 `0600`、属主为运行 uid、拒绝 symlink。
+  `/var/lib/credsvault/2.bin`；三者都要求 `0600`、属主为运行 uid、拒绝 symlink。
   明文 PEM 私钥在启动时被拒绝，部署必须先运行 `cvctl ca` 生成容器；
+  启动时还会校验 `ca.crt` 的公钥与解出的私钥是否匹配，不匹配直接拒绝启动；
   `cvctl ca --oldkey` 可在 `ca.key` 已存在时重写分片（不更换 CA 密钥）；
   `cvctl ca --newkey` 强制生成新的 CA 密钥对和证书（需要重新分发 `ca.pem`）。
   rewrap 不是多文件原子操作：它会先删除旧 `ca.key`/`1.bin`/`2.bin`，再写新集合；中断时
@@ -415,6 +424,16 @@ cvproxyd 只创建自己的 `CREDSVAULT_PREROUTING` 链和 `PREROUTING` 跳转�
 - TLS 两侧都只协商 ALPN `http/1.1`：`cvproxyd` 作服务端时只提供 `http/1.1`，作客户端时也只向
   上游提供 `http/1.1`。两侧都按 HTTP/1.1 解析和转发。
 
+**明文 HTTP**
+
+- 原始目的端口为 443 时强制 TLS；为 80 时强制 HTTP；其他端口读取首字节，`0x16` 按 TLS，
+  否则按 HTTP。
+- `capture.rules[].ports` 必须包含 80/443（或其他需要探测的端口），流量才会进入代理。
+- 明文 HTTP 不建立 MITM、不加载 CA；目标由每个请求的 Host 推导。
+- IP Host 必须等于原始目的 IP；域名 Host 必须解析到原始目的 IP，否则只透传、不替换凭据。
+- 明文 HTTP 的 `real_cred` 会在网络链路上以明文传输，只应在可信网络或测试场景使用。
+- 当前只支持 HTTP/1.0 和 HTTP/1.1；HTTP/2、HTTP/3 不在本版本范围内。
+
 #### 4.2.3 凭据处理过程
 
 当单个 HTTP 请求到达代理后，需要判定两件事：是否携带 fakecred；命中的 fakecred 是否满足替换
@@ -425,13 +444,15 @@ cvproxyd 只创建自己的 `CREDSVAULT_PREROUTING` 链和 `PREROUTING` 跳转�
 
 **匹配规则**
 
-透明 HTTPS 入口下，一个请求被替换，必须同时满足以下条件：
+透明 HTTP/HTTPS 入口下，一个请求被替换，必须同时满足以下条件：
 
-1. 已判定 TLS 目标：有域名 SNI 时目标为 SNI；无 SNI 时目标为 `SO_ORIGINAL_DST` 的原始目的 IP；
-   SNI 为 IP 字面量时必须与原始目的 IP 一致。两者都没有或互相矛盾则断开。
+1. 已判定目标：TLS 有域名 SNI 时目标为 SNI；无 SNI 时目标为 `SO_ORIGINAL_DST` 的原始目的 IP；
+   SNI 为 IP 字面量时必须与原始目的 IP 一致。明文 HTTP 使用 Host 推导目标；IP Host 必须与原始
+   目的 IP 一致，域名 Host 必须能解析到原始目的 IP（否则只透传、不替换）。两者都没有或互相
+   矛盾则断开。
 2. 请求头识别到已登记 fakecred。
-3. 内层 Host 与已判定目标一致：域名按大小写不敏感比较，IP 按字面量比较；端口只接受空或 `443`。
-   Host 不一致时拒绝，不做替换。
+3. 内层 Host 与已判定目标一致：域名按大小写不敏感比较，IP 按字面量比较；端口为空或等于原始
+   目的端口。Host 不一致时拒绝，不做替换。
 4. 该 fakecred 的 `allowed_hosts` 包含已判定目标；不包含时原样透传，不替换。
 
 #### 4.2.4 凭据格式
@@ -454,10 +475,12 @@ agent 侧看到的值。
 | `type` | 类型字段；当前只允许 `https`，接口与加载都校验 |
 | `user_id` | 归属用户 id，1–128 字符，`[a-z0-9_-]` |
 | `user_name` | 归属用户名，1–128 字符，`[a-z0-9_-]`；必填 |
-| `fake_cred` | fakecred 本体（格式见上文）：`fcred-` 加 32 个小写 hex 字符，全局唯一，作为存储键与 API 标识 |
+| `fake_cred` | fakecred 本体（格式见上文）：`fcred-` 加 32 个小写 hex 字符，全局唯一，作为存储键与 API 标识；创建时可显式指定，之后不可修改 |
 | `real_cred` | 真值，内联在本对象：1–1024 字符、≤4096 字节、不含 NUL、必须是合法 HTTP header 值；不要求全库唯一 |
 | `allowed_hosts` | 非空数组；每项为域名或 IP 字面量（V1 捕获面仅 IPv4）；不写端口、scheme、路径，不允许通配符；域名大小写不敏感，IP 精确匹配 |
-| `rules` | 仅 `https`；省略或 `null` 表示无操作级限制；v1 拒绝非空值 |
+| `rules` | 可省略或 `null`（表示无操作级限制）；v1 拒绝非空值 |
+
+`name`、`user_id`、`user_name` 的字符集均为 ASCII，字符数等于字节数。
 
 `schema_version` 不是 1 的对象整体拒绝；旧 schema 3 的 `data/credential.<id>` 不读取、不迁移、
 不兼容，升级流程在 daemon 启动前删除旧对象后重建。
@@ -520,7 +543,7 @@ agent 侧看到的值。
 或管理面 `GET /v1/credentials/list` 获取后交给 agent。
 
 两种凭据配置方式（启动 seed 与 admin 管理面）的完整说明见
-[`credential-management.md`](./credential-management.md)。
+[`credential-management.md`](../credential-management.md)。
 
 #### 4.2.5 凭据存储
 
@@ -547,6 +570,21 @@ content 中是否含 cred，所有“不得输出 `real_cred`”的投影由 dae
 backend 只接收逻辑路径与不透明字节，不解释业务语义。
 具体存储后端通过配置文件配置。
 
+**多后端支持**
+
+所有后端编入同一个 `cvstore` 二进制，运行时由 `cvstore.json` 的 `backend`
+字段选择。当前支持：
+
+| backend | 存储形态 | 典型用途 |
+|---|---|---|
+| `file` | 本地明文文件 | 开发、测试 |
+| `sdf` | 本地 SDF/TEE 国密加密文件 | 需要 TEE/国密落盘加密 |
+| `sg` | security_gateway + etcd | 正式部署 |
+
+具体后端的协议、数据映射、密钥管理和配置见：
+
+- [`cvstore-backend-design.md`](./cvstore-backend-design.md)
+
 backend 必须实现以下原语。
 
 | 原语 | 约定 |
@@ -555,9 +593,8 @@ backend 必须实现以下原语。
 | `write` | 整体替换写；单 path 原子；成功返回前完成持久化 |
 | `delete` | 删除对象 |
 | `list` | 枚举对象，只返回元数据（名字），不返回 content |
-| `stat` | 只返回单对象元数据，不返回 content |
 
-**路径**：由若干非空段组成；段不能是 `.`/`..`、不能含 NULL。
+**路径**：由若干非空段组成；段不能是 `.`/`..`，不能含 NULL 或 `/`。
 
 ##### 4.2.5.2 数据在运行过程中的流向
 
@@ -583,78 +620,13 @@ flowchart TB
   DP -.->|"内存 registry 查询"| CT
 ```
 
-#### 4.2.6 基于 TEE 的内生国密凭据存储
+#### 4.2.6 后端实现文档
 
-本节描述"敏感凭证保护方案"中凭证加密存储的一种实现：基于鲲鹏内生国密的凭据加密方案。
+具体后端的实现细节见：
 
-##### 4.2.6.1 组成与调用关系
+- [`cvstore-backend-design.md`](./cvstore-backend-design.md)
 
-| 层 | 组件 | 职责 |
-|---|---|---|
-| 用户态 | 凭据存储服务（cvstore） | 调用鉴权、凭证增删改查、凭证加密存储 |
-| 用户态 | `libsdf.so` | 凭证保险箱服务动态链接 `/lib64/libsdf.so`，提供 SDF 接口 |
-| TEE | `SDF TA` | 提供内生国密（SDF）能力 |
-| TEE | `加解密服务` | TEE内提供的加解密、秘钥派生能力 |
-
-```mermaid
-flowchart TB
-  subgraph U["用户态"]
-    SV["敏感凭证保险箱（Agent 凭证服务）<br/>调用鉴权 / 凭证增删改查 / 凭证加密存储"]
-    SO["libsdf.so<br/>/lib64/libsdf.so"]
-  end
-  subgraph T["TEE"]
-    TA["SDF TA"]
-    OS["加解密服务"]
-  end
-  SV -->|"动态链接"| SO
-  SO -->|"SDF 接口"| TA
-  TA --- OS
-```
-
-cvstore服务动态加载 `"/lib64/libsdf.so"`，使用内生国密（SDF）提供的接口生成密钥，
-对凭据加密存储；解密时使用 SDF 接口获取密钥。
-
-当前实现采用 SM4-CBC + HMAC-SM3（两把独立 DEK），每个 data 对象一个 JSON 密文文件。
-KEK 索引和访问密码在启动时通过 `systemd-ask-password` 临时获取。
-
-##### 4.2.6.2 SDF 国密加密流程
-
-1. `init_sdf_provider("/lib64/libsdf.so")`：加载 SDF 动态库
-2. `SDF_OpenDevice()` → `device_handle`
-3. `SDF_OpenSession()` → `session_handle`
-4. `SDF_GetKEKAccessRight()`：获取 KEK 权限
-5. `SDF_GenerateKeyWithKEK()`：分别生成加密 DEK 和 MAC DEK，并用 KEK 加密导出
-6. `SDF_Encrypt(SGD_SM4_CBC)`：使用加密 DEK 对 zero-padded 明文进行加密
-7. `SDF_CalculateMAC(SGD_SM3_MAC)`：对 ciphertext 计算 HMAC
-8. 写入 `data/<name>` JSON（wrapped keys + IV + ciphertext + MAC）
-9. `SDF_DestroyKey()`：销毁两把会话密钥
-10. `SDF_ReleaseKEKAccessRight()`：释放权限
-11. `SDF_CloseSession()`
-12. `SDF_CloseDevice()`
-
-##### 4.2.6.3 SDF 国密解密流程
-
-1. 读取 `data/<name>` JSON
-2. `init_sdf_provider("/lib64/libsdf.so")`
-3. `SDF_OpenDevice()` → `device_handle`
-4. `SDF_OpenSession()` → `session_handle`
-5. `SDF_GetKEKAccessRight()`：获取 KEK 权限
-6. `SDF_ImportKeyWithKEK()`：导入 MAC DEK，计算 HMAC 并校验 ciphertext
-7. `SDF_ImportKeyWithKEK()`：导入加密 DEK
-8. `SDF_Decrypt(SGD_SM4_CBC)`：解密并去除 zero padding
-9. `SDF_DestroyKey()`：销毁两把会话密钥
-10. `SDF_ReleaseKEKAccessRight()`：释放权限
-11. `SDF_CloseSession()`
-12. `SDF_CloseDevice()`
-
-##### 4.2.6.4 要点
-
-- 密钥由 SDF 接口生成，KEK 在 TEE 内提供；会话密钥以 KEK 加密后与密文一起落盘，
-  落盘内容不含明文密钥与明文凭据。
-- 每个对象使用独立的加密 DEK 和 MAC DEK；会话密钥句柄按需创建，使用后销毁。
-- 当前 HMAC 只覆盖 ciphertext；IV、`plaintext_len` 和头部字段不在 MAC 内。
-- `plaintext_len` 用于 zero padding 截断；它未纳入 MAC，篡改可导致拒绝服务或截断。
-- 当前允许 cvproxyd 在运行时缓存解密后的 `real_cred`；本方案定位为落盘加密。
+本文只约定 `Backend` 契约、多后端选择和通用存储语义。
 
 
 ### 4.3 部署方式
@@ -667,10 +639,18 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 | `cvstore` | 存储进程：AF_UNIX IPC + backend | root（V1；独立用户为后续） |
 | `cvctl` | 管理 OPT | 管理员（root），无常驻进程 |
 
-部署时应由 `cvproxyd-supervisor` 包裹 `cvproxyd`：daemon 正常退出时自行删除捕获规则，异常退出后
-由 supervisor 执行 `cvproxyd uninstall-capture`。systemd 部署可用
-`ExecStopPost=/opt/credsvault/bin/cvproxyd uninstall-capture` 达到同样效果。若 supervisor 自身
-被 SIGKILL，清理不会发生，此时以 `uninstall-capture` 手工兜底。
+部署方式分两种：
+
+- **systemd**：使用 `config/systemd/cvstore.service.tmpl` 和
+  `cvproxyd.service.tmpl`，按部署路径渲染后安装；
+  `ExecStopPost=-... cvproxyd uninstall-capture` 负责 SIGKILL/OOM 后的规则清理。
+- **非 systemd**：由 `credsvault-supervisor.sh` 统一拉起和维护：
+  `up` 以 nohup 启动监督进程，依次启动 `cvstore`、等待 `store.sock`、启动 `cvproxyd`；
+  任一进程异常退出后按退避重启（连续失败 5 次后放弃）。
+  `down` 先停 `cvproxyd`（正常退出时 daemon 自行删除捕获规则），兜底执行
+  `cvproxyd uninstall-capture`，再停 `cvstore`。
+  supervisor 收到 TERM/INT 时执行同样的清理顺序；若 supervisor 自身被 SIGKILL，
+  `down` 会依据 PID 文件停止遗留子进程并清理捕获规则。
 
 审计记录默认追加到 `/var/log/credsvault/audit.log`（目录 `0700`、文件 `0600`），同时写 stderr；
 `CREDSVAULT_AUDIT_LOG` 可覆盖文件路径（测试或重定向部署使用）。文件打开失败时审计仍写 stderr。
@@ -683,8 +663,8 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 
 - Jiuwen AgentOS 场景，支持单物理机多用户和沙箱隔离；
 - 每个用户当前有两个沙箱：bwrap 沙箱（进程级，运行 agent）与 gVisor 工具沙箱（runsc/sandboxd，执行工具）；
-- 两类沙箱的出站 HTTPS 都在本方案范围内：bwrap 通过独立 netns + `jwbH*` veth，gVisor 通过 `sandbox0` 网桥 + tap；
-- bwrap 由 jiuwenbox 管理，gVisor 由 ADX/sandboxd 管理；cvproxyd 只负责把匹配的 443 流量交给代理，不接管两者的转发、过滤或源 NAT。
+- 两类沙箱的出站 HTTP/HTTPS 都在本方案范围内：bwrap 通过独立 netns + `jwbH*` veth，gVisor 通过 `sandbox0` 网桥 + tap；
+- bwrap 由 jiuwenbox 管理，gVisor 由 ADX/sandboxd 管理；cvproxyd 只负责把匹配的 80/443 流量交给代理，不接管两者的转发、过滤或源 NAT。
 
 ### 5.2 透明捕获机制适配
 
@@ -699,7 +679,7 @@ Jiuwen 场景中，cvproxyd 通过 `capture.rules` 同时覆盖 bwrap 与 gVisor
         "interface": "jwbH+",
         "subnet": "100.64.0.0/10",
         "mode": "redirect",
-        "ports": [443]
+        "ports": [80, 443]
       },
       {
         "name": "gvisor",
@@ -707,29 +687,39 @@ Jiuwen 场景中，cvproxyd 通过 `capture.rules` 同时覆盖 bwrap 与 gVisor
         "subnet": "10.88.0.0/22",
         "mode": "dnat",
         "gateway": "10.88.0.1",
-        "ports": [443]
+        "ports": [80, 443],
+        "skip_dest_cidrs": ["10.0.0.0/8", "169.254.0.0/16"]
       }
     ]
   }
 }
 ```
 
-对应的 NAT 规则只存在于 `CREDSVAULT_PREROUTING`：
+对应的 NAT 规则：
 
 ```text
--A CREDSVAULT_PREROUTING -s 100.64.0.0/10 -i jwbH+ -p tcp --dport 443 \
+-A CREDSVAULT_PREROUTING -i jwbH+  -j CREDSVAULT_BWRAP
+-A CREDSVAULT_PREROUTING -i sandbox0 -j CREDSVAULT_GVISOR
+
+-A CREDSVAULT_BWRAP -s 100.64.0.0/10 -i jwbH+ -p tcp -m multiport --dports 80,443 \
   -j REDIRECT --to-ports 4100
--A CREDSVAULT_PREROUTING -s 10.88.0.0/22 -i sandbox0 -p tcp --dport 443 \
+
+-A CREDSVAULT_GVISOR -i sandbox0 -s 10.88.0.0/22 -p tcp -d 10.0.0.0/8 -j RETURN
+-A CREDSVAULT_GVISOR -i sandbox0 -s 10.88.0.0/22 -p tcp -d 169.254.0.0/16 -j RETURN
+-A CREDSVAULT_GVISOR -s 10.88.0.0/22 -i sandbox0 -p tcp -m multiport --dports 80,443 \
   -j DNAT --to-destination 10.88.0.1:4100
 ```
 
-gVisor 的 DNAT 目标位于本机；sandboxd ACL 必须通过 policy 放行 `10.88.0.1:4100`。cvproxyd 不再安装 `CREDSVAULT_INPUT/OUTPUT`。
+bwrap 的访问控制在 jiuwenbox netns 内、capture 之前完成，因此 bwrap 规则不配置
+`skip_dest_cidrs`：bwrap policy 允许的 80/443 全部进入代理；不允许的包到不了宿主 nat。
+gVisor 的 DNAT 目标位于本机；sandboxd ACL 必须通过 policy 放行 `10.88.0.1:4100`。
+cvproxyd 不再安装 `CREDSVAULT_INPUT/OUTPUT`，代理也不再检查原始目的地是否为私网。
 
 ### 5.3 凭据管理和格式适配
 
 
 - 凭据相关字段：AgentOS 场景下，每个物理机上可能有多个用户，通过 `user_id` 与 `user_name`
-  区分，每个用户当前仅一个 agent。两者都是 credential 的必填字段：1–128 字符，字符集
+  区分，每个用户当前仅一个 agent。两者都是 credential 的必填字段：1–128 个 ASCII 字符，字符集
   `[a-z0-9_-]`；用户多 agent 场景另行设计。
 
 - 凭据配置：凭据由用户在管理面进行配置，设置 `real_cred`、`type` 等相关字段，用户隔离；
@@ -743,7 +733,7 @@ gVisor 的 DNAT 目标位于本机；sandboxd ACL 必须通过 policy 放行 `10
 
 - Git over SSH协议支持；
 - 每用户/每沙箱的细粒度捕获（bwrap 与 gVisor 的基础捕获已实现）；
-- TrustedZone 安全存储（V1 见 §4.2.6 基于鲲鹏内生国密的凭据加密方案）
+- TrustedZone 安全存储（V1 支持 file/SDF/SG 多后端，见各后端文档）
 
 ## 7. 系统依赖
 
@@ -753,13 +743,16 @@ gVisor 的 DNAT 目标位于本机；sandboxd ACL 必须通过 policy 放行 `10
 |---|---|---|
 | 信任注入通道 | 客户端能信任本地 CA，或使用系统信任库 | 本方案依赖客户端信任本地CA处理TLS通道 |
 
+存储后端自身的依赖（本地文件系统 / Python + etcd / libsdf + TEE）由所选后端决定，
+见 [`cvstore-backend-design.md`](./cvstore-backend-design.md)。
+
 ## 附录
 
 ### A. 术语表
 
 | 术语 | 定义 |
 |---|---|
-| fakecred | 假凭据值，暴露给agent使用，泄漏无安全风险 |
+| fakecred | 假凭据值，暴露给agent使用，泄漏到网络上无安全风险 |
 | real_cred | 真实凭据值，不应该暴露给agent |
 | 透明捕获 | 在网络层把 agent 的出站连接转移到代理端口，客户端无感知 |
 | MITM | 代理用本地 CA 与客户端创建TLS通道，再以独立 TLS 连接上游 |

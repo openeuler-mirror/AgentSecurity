@@ -3,7 +3,7 @@
 - 日期：2026-12-07
 - 状态：历史分析存档；当前方案为方案三（2026-12-08）
 - 关联文档：
-  - `docs/credsvault-design.md`
+  - `docs/design/credsvault-design.md`
 - 现场快照：`iptables-rules-20261207-113600.txt`
 - 分析对象：gVisor 工具沙箱 `10.88.0.226`（`0A5800E2`），tap `tap.0a5800e2`，网桥 `sandbox0` / `10.88.0.1/22`
 
@@ -13,6 +13,10 @@
 > **当前实现（方案三）**：sandboxd ACL policy 放行 `10.88.0.1:4100`；cvproxyd 只安装
 > `CREDSVAULT_PREROUTING` 的 NAT 规则，不生成 `CREDSVAULT_INPUT/OUTPUT`。
 > 下文关于方案五的章节仅保留为历史分析，不代表当前代码。
+>
+> **2026-12-10 更新**：capture 规则新增 `skip_dest_cidrs`，在 DNAT 前用
+> `RETURN` 把私网/保留/部署 blocked 地址留在原始路径；代理侧的
+> `destination_allowed()` 已删除，目的地选择由 capture 配置负责。
 
 ---
 
@@ -21,7 +25,7 @@
 1. **ACL 和 CredVault 不是同一层策略**：ACL 管 L3/L4 网络可达性，CredVault 管 L7 凭据使用；capture 只是把 443 流量交给代理的管道机制。
 2. **请求路径**：gVisor 的 443 被 DNAT 到 `10.88.0.1:4100` 后进入本机 `INPUT`；由 sandboxd ACL policy 放行 `10.88.0.1:4100`，不再由 cvproxyd 安装 `CREDSVAULT_INPUT`。
 3. **回包路径**：代理回包由 sandboxd 的 stateful allow 处理；不再需要 `CREDSVAULT_OUTPUT`。
-4. **目的地策略**：capture 不区分原始目的地，代理必须拒绝私网/保留地址；当前 `destination_allowed()` 已实现该检查。
+4. **目的地策略**：capture 通过 `skip_dest_cidrs` 在 DNAT 前 RETURN；代理不再检查原始目的地。
 5. **次序冲突**：方案三不修改 `INPUT/OUTPUT` 链，因此不存在与 sandboxd ACL 的链首次序竞争。
 6. **安全边界**：代理仍必须拒绝直连并执行 host/port 允许列表；ACL 继续是 L3/L4 的权威策略。
 
@@ -791,7 +795,7 @@ L239 -A OUTPUT -m physdev --physdev-out tap.0a5800e2 --physdev-is-bridged -j DRO
 
 ## 13. 参考
 
-- `docs/credsvault-design.md`
+- `docs/design/credsvault-design.md`
 - `iptables-rules-20261207-113600.txt`
 - `crates/cvproxyd/src/capture.rs`
 - `crates/cvproxyd/src/config/capture.rs`

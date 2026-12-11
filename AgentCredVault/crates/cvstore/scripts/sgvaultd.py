@@ -317,7 +317,7 @@ def build_etcd_config(raw: object, data_dir: str) -> Config:
         trusted_cert_sha256=tuple(trusted),
         fetch_timeout=fetch_timeout,
     )
-    return Config(data_dir=data_dir, rotation_period=0.0, etcd=etcd)
+    return Config(data_dir=data_dir, rotation_period=0.0, etcd=etcd, multi_process=True)
 
 
 # -- dispatch --------------------------------------------------------------

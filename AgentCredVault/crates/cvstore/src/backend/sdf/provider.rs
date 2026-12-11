@@ -4,6 +4,8 @@ use std::io;
 use std::ptr;
 use std::sync::Arc;
 
+use zeroize::Zeroizing;
+
 use crate::backend::BackendError;
 
 use super::api::SdfApi;
@@ -16,11 +18,11 @@ const WRAPPED_CAPACITY: usize = 512;
 pub(crate) struct SdfProvider {
     api: Arc<SdfApi>,
     kek_index: u32,
-    password: Vec<u8>,
+    password: Zeroizing<Vec<u8>>,
 }
 
 impl SdfProvider {
-    pub(crate) fn new(kek_index: u32, password: Vec<u8>) -> io::Result<SdfProvider> {
+    pub(crate) fn new(kek_index: u32, password: Zeroizing<Vec<u8>>) -> io::Result<SdfProvider> {
         Ok(SdfProvider {
             api: SdfApi::load(SDF_LIB_PATH)?,
             kek_index,

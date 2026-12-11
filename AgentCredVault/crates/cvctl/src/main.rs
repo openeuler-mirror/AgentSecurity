@@ -15,15 +15,13 @@
 mod wire;
 
 use std::collections::HashSet;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use ca_key::{CaOutcome, Curve, GenerateOptions};
 use clap::{Args, Parser, Subcommand};
-use serde::Deserialize;
+use credential_seed::SeedCredential;
 use serde_json::{json, Map, Value};
 
 const DEFAULT_MGMT_SOCKET: &str = "/run/credsvault/mgmt.sock";
@@ -69,6 +67,9 @@ struct CaArgs {
     /// Curve for a newly generated CA (ignored when re-wrapping)
     #[arg(long, value_parser = ["P-256", "P-384"])]
     curve: Option<String>,
+    /// Directory for the S2 shard; the file name is always 2.bin
+    #[arg(long = "s2", value_name = "DIR", default_value = ca_key::S2_DIR)]
+    s2_dir: PathBuf,
     /// Reuse the existing CA private key and refresh its shards (required when
     /// ca.key exists); also allows replacing partial output
     #[arg(long = "oldkey", conflicts_with = "new_key")]
@@ -209,9 +210,10 @@ fn run_ca(args: CaArgs) -> Result<ExitCode> {
         "P-384" => Curve::P384,
         other => bail!("unsupported curve {other:?}"),
     };
+    let s2 = args.s2_dir.join(ca_key::S2_NAME);
     let outcome = ca_key::ensure_ca(&GenerateOptions {
         out_dir: &args.out_dir,
-        s2_path: Path::new(ca_key::S2_PATH),
+        s2_path: &s2,
         common_name: &cn,
         days,
         curve,
@@ -229,7 +231,7 @@ fn run_ca(args: CaArgs) -> Result<ExitCode> {
         "ca_pem": args.out_dir.join("ca.pem").display().to_string(),
         "ca_key": args.out_dir.join("ca.key").display().to_string(),
         "s1": args.out_dir.join(ca_key::S1_NAME).display().to_string(),
-        "s2": ca_key::S2_PATH,
+        "s2": s2.display().to_string(),
     }))
 }
 
@@ -262,53 +264,24 @@ async fn credential(client: &Client, command: CredentialCmd) -> Result<ExitCode>
     }
 }
 
-const SEED_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeedFile {
-    schema_version: u32,
-    credentials: Vec<SeedCredential>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeedCredential {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default = "default_actor")]
-    user_id: String,
-    #[serde(default = "default_actor")]
-    user_name: String,
-    real_cred: String,
-    allowed_hosts: Vec<String>,
-    #[serde(default)]
-    fake_cred: Option<String>,
-    #[serde(default)]
-    rules: Option<Value>,
-}
-
-fn default_actor() -> String {
-    "bootstrap".to_string()
-}
-
-#[derive(Debug)]
-struct SeedPlan {
-    to_import: Vec<SeedCredential>,
-    skipped: Vec<String>,
-}
-
 /// `credential import`: add-missing semantics implemented on top of the
 /// existing `credential add` API. Nothing here mutates the daemon directly;
 /// every entry becomes one POST.
 async fn import(client: &Client, args: ImportArgs) -> Result<ExitCode> {
-    let bytes = read_seed_file(&args.file)?;
-    let seed: SeedFile = serde_json::from_slice(&bytes)
+    let Some(bytes) = credential_seed::read_file(&args.file)? else {
+        bail!("seed file {} not found", args.file.display());
+    };
+    let seed = credential_seed::parse(&bytes)
         .with_context(|| format!("parse seed file {}", args.file.display()))?;
     let existing = existing_names(client).await?;
-    let plan = plan_seed(seed, &existing, args.ignore_fake_cred)
+    let plan = credential_seed::plan(seed, &existing, args.ignore_fake_cred)
         .with_context(|| format!("seed file {}", args.file.display()))?;
+
+    for ignored in &plan.ignored_fake_creds {
+        eprintln!(
+            "cvctl: warning: {ignored}: ignoring fake_cred; the daemon will allocate a new one"
+        );
+    }
 
     let mut imported = Vec::new();
     let mut skipped = plan.skipped;
@@ -359,46 +332,6 @@ async fn existing_names(client: &Client) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Validates the seed and decides what to add. A name that already exists is
-/// skipped, matching the daemon's startup seed semantics.
-fn plan_seed(
-    seed: SeedFile,
-    existing: &HashSet<String>,
-    ignore_fake_cred: bool,
-) -> Result<SeedPlan> {
-    if seed.schema_version != SEED_SCHEMA_VERSION {
-        bail!(
-            "unsupported schema_version {} (want {})",
-            seed.schema_version,
-            SEED_SCHEMA_VERSION
-        );
-    }
-
-    let mut seen_names = HashSet::new();
-    let mut to_import = Vec::new();
-    let mut skipped = Vec::new();
-    for (index, mut entry) in seed.credentials.into_iter().enumerate() {
-        let label = format!("credential #{} ({:?})", index + 1, entry.name);
-        if !seen_names.insert(entry.name.clone()) {
-            bail!("{label}: duplicate name in the seed file");
-        }
-        if existing.contains(&entry.name) {
-            skipped.push(entry.name);
-            continue;
-        }
-        if ignore_fake_cred {
-            if let Some(fake) = entry.fake_cred.take() {
-                eprintln!(
-                    "cvctl: warning: {label}: ignoring fake_cred {fake:?}; the daemon will \
-                     allocate a new one"
-                );
-            }
-        }
-        to_import.push(entry);
-    }
-    Ok(SeedPlan { to_import, skipped })
-}
-
 fn add_body(entry: &SeedCredential) -> Value {
     let mut body = Map::new();
     body.insert("name".into(), Value::String(entry.name.clone()));
@@ -421,41 +354,6 @@ fn add_body(entry: &SeedCredential) -> Value {
 /// Reads the seed file after enforcing the same rules as the daemon's startup
 /// seed: regular file (no symlinks), owned by the effective uid, no group or
 /// other permission bits.
-fn read_seed_file(path: &Path) -> Result<Vec<u8>> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("open seed file {}", path.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("stat seed file {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!("seed file {} is not a regular file", path.display());
-    }
-    let mode = meta.mode() & 0o7777;
-    if mode & 0o077 != 0 {
-        bail!(
-            "seed file {} has mode {:o}; expected no group/other permission bits (0600)",
-            path.display(),
-            mode
-        );
-    }
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid {
-        bail!(
-            "seed file {} is owned by uid {}, expected {}",
-            path.display(),
-            meta.uid(),
-            euid
-        );
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .with_context(|| format!("read seed file {}", path.display()))?;
-    Ok(bytes)
-}
-
 fn add_args(a: CredentialAddArgs) -> Result<Value> {
     if a.allow_host.is_empty() {
         bail!("credential add needs at least one --allow-host");
@@ -586,8 +484,8 @@ fn read_secret(file: Option<PathBuf>, stdin_flag: bool) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn seed(json: &str) -> SeedFile {
-        serde_json::from_str(json).expect("valid seed json")
+    fn seed(json: &str) -> credential_seed::SeedFile {
+        credential_seed::parse(json.as_bytes()).expect("valid seed json")
     }
 
     #[test]
@@ -601,18 +499,18 @@ mod tests {
                 ]
             }"#,
         );
-        let err = plan_seed(seed, &HashSet::new(), false).unwrap_err();
+        let err = credential_seed::plan(seed, &HashSet::new(), false).unwrap_err();
         assert!(err.to_string().contains("duplicate name"));
     }
 
     #[test]
     fn rejects_unknown_schema_version() {
-        let seed = seed(
-            r#"{"schema_version": 2, "credentials": [
+        let err = credential_seed::parse(
+            br#"{"schema_version": 2, "credentials": [
                 {"name": "a", "type": "https", "real_cred": "x", "allowed_hosts": ["a.com"]}
             ]}"#,
-        );
-        let err = plan_seed(seed, &HashSet::new(), false).unwrap_err();
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("schema_version"));
     }
 
@@ -631,7 +529,7 @@ mod tests {
             }"#,
         );
         let existing = HashSet::from(["existing".to_string()]);
-        let plan = plan_seed(seed, &existing, false).expect("plan");
+        let plan = credential_seed::plan(seed, &existing, false).expect("plan");
         assert_eq!(plan.skipped, ["existing"]);
         assert_eq!(plan.to_import.len(), 1);
         assert_eq!(plan.to_import[0].name, "fresh");
@@ -651,10 +549,10 @@ mod tests {
                 ]
             }}"#
         );
-        let plan = plan_seed(seed(&json), &HashSet::new(), false).expect("kept");
+        let plan = credential_seed::plan(seed(&json), &HashSet::new(), false).expect("kept");
         assert_eq!(plan.to_import[0].fake_cred.as_deref(), Some(fake));
 
-        let plan = plan_seed(seed(&json), &HashSet::new(), true).expect("ignored");
+        let plan = credential_seed::plan(seed(&json), &HashSet::new(), true).expect("ignored");
         assert!(plan.to_import[0].fake_cred.is_none());
     }
 
@@ -671,7 +569,7 @@ mod tests {
             }"#,
         );
         let existing = HashSet::from(["existing".to_string()]);
-        let plan = plan_seed(seed, &existing, false).expect("skipped");
+        let plan = credential_seed::plan(seed, &existing, false).expect("skipped");
         assert!(plan.to_import.is_empty());
         assert_eq!(plan.skipped, ["existing"]);
     }
@@ -688,7 +586,7 @@ mod tests {
                 ]
             }"#,
         );
-        let entry = &plan_seed(seed, &HashSet::new(), false)
+        let entry = &credential_seed::plan(seed, &HashSet::new(), false)
             .expect("plan")
             .to_import[0];
         let body = add_body(entry);

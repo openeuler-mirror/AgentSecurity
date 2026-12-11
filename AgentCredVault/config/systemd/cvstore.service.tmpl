@@ -1,0 +1,30 @@
+[Unit]
+Description=CredsVault credential store (security_gateway backend)
+After=local-fs.target network-online.target
+Before=cvproxyd.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/
+UMask=0077
+ExecStartPre=/usr/bin/install -d -o root -g root -m 0700 __CREDSVAULT_DATA__/vault-sg
+ExecStart=__CREDSVAULT_CURRENT__/bin/cvstore run --socket /run/cvstore/store.sock --config __CREDSVAULT_ETC__/cvstore.json
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+RuntimeDirectory=cvstore
+RuntimeDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=__CREDSVAULT_DATA__
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

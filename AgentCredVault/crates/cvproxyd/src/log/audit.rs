@@ -22,6 +22,7 @@ static AUDIT_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 #[derive(Debug, Clone, Copy)]
 pub struct Audit<'a> {
     pub ingress: &'a str,
+    pub protocol: &'a str,
     pub user_id: &'a str,
     pub user_name: &'a str,
     pub name: &'a str,
@@ -98,9 +99,10 @@ fn format_line(a: &Audit<'_>) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!(
-        "audit ts={ts} ingress={} user_id={} user_name={} name={} fake_cred={} host={} \
+        "audit ts={ts} ingress={} protocol={} user_id={} user_name={} name={} fake_cred={} host={} \
          method={} path={} status={} decision={}",
         encode(a.ingress),
+        encode(a.protocol),
         encode(a.user_id),
         encode(a.user_name),
         encode(a.name),

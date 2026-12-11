@@ -366,7 +366,7 @@ sudo cvctl credential import --file /etc/credsvault/credentials.seed.json
 | seed 文件 | `/etc/credsvault/credentials.seed.json` | 0600 root |
 | CA 私钥（包裹容器） | `/etc/credsvault/tls/ca.key` | 0600 root |
 | CA 私钥分片 S1 | `/etc/credsvault/tls/1.bin` | 0600 root |
-| CA 私钥分片 S2 | `/etc/credsvault/2.bin` | 0600 root |
+| CA 私钥分片 S2 | `/var/lib/credsvault/2.bin` | 0600 root |
 
 `/var/lib/credsvault/daemon.json` 已移除：cvproxyd 不再持久化自身配置，
 MITM CA 必须通过 `ca_cert_file` / `ca_key_file` 提供。`cvctl dump` 里的
@@ -431,4 +431,4 @@ journalctl -u cvproxyd.service -f
 | CLI | `crates/cvctl/src/main.rs` |
 | 管理面路由 | `crates/cvproxyd/src/admin.rs` |
 | 存储服务 | `crates/cvstore/` |
-| seed 示例 | `scripts/credentials.seed.example.json` |
+| seed 示例 | `config/credentials.seed.example.json` |

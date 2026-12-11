@@ -42,8 +42,12 @@ use zeroize::Zeroizing;
 /// the container identifies the key set; the shard is just its first half.
 pub const S1_NAME: &str = "1.bin";
 
-/// S2 lives outside the container's directory, under the daemon's config tree.
-pub const S2_PATH: &str = "/etc/credsvault/2.bin";
+/// Directory that holds the S2 shard by default.
+pub const S2_DIR: &str = "/var/lib/credsvault";
+/// Fixed S2 file name inside [`S2_DIR`].
+pub const S2_NAME: &str = "2.bin";
+/// Default full S2 path, used by the daemon.
+pub const S2_PATH: &str = "/var/lib/credsvault/2.bin";
 
 const FORMAT: &str = "agentcredsvault-ca-key-wrap";
 const VERSION: u32 = 1;
@@ -294,10 +298,6 @@ fn ensure_owned_dir(dir: &Path) -> Result<()> {
 }
 
 /// Paths derived from the container: S1 is its sibling, S2 is fixed.
-pub fn shard_paths(container: &Path) -> Result<(PathBuf, PathBuf)> {
-    shard_paths_with(container, Path::new(S2_PATH))
-}
-
 fn shard_paths_with(container: &Path, s2: &Path) -> Result<(PathBuf, PathBuf)> {
     if !container.is_absolute() {
         bail!(
@@ -786,10 +786,14 @@ mod tests {
 
     #[test]
     fn shard_paths_are_absolute_and_derived() {
-        let (s1, s2) = shard_paths(Path::new("/etc/credsvault/tls/ca.key")).expect("paths");
-        assert_eq!(s1, Path::new("/etc/credsvault/tls/1.bin"));
+        let (s1, s2) = shard_paths_with(
+            Path::new("/var/lib/credsvault/tls/ca.key"),
+            Path::new(S2_PATH),
+        )
+        .expect("paths");
+        assert_eq!(s1, Path::new("/var/lib/credsvault/tls/1.bin"));
         assert_eq!(s2, Path::new(S2_PATH));
-        assert!(shard_paths(Path::new("ca.key")).is_err());
+        assert!(shard_paths_with(Path::new("ca.key"), Path::new(S2_PATH)).is_err());
     }
 
     #[test]

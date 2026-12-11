@@ -8,12 +8,20 @@
 //!
 //! The bootstrap shape is:
 //!
-//! * rules: `{ rules: [ { name, interface, subnet, mode, gateway?, ports? },
-//!   ... ] }`.
+//! * rules: `{ rules: [ { name, interface, subnet, mode, gateway?, ports?,
+//!   skip_dest_cidrs? }, ... ] }`.
+//!
+//! `skip_dest_cidrs` lists IPv4 destinations that must keep their
+//! original path instead of being redirected to the proxy. An empty list is
+//! valid: every destination matching the rule is captured.
 //!
 //! The rules form is what bwrap (`redirect`) and gVisor (`dnat`) use. The
 //! previous single-object form (`interface/subnet/gateway`) is not accepted;
 //! a deployment upgrading to this build must move to `rules`.
+//!
+//! Interface names must be unique: capture chains are dispatched by
+//! interface, and a shared chain would let one rule's `RETURN` skip another
+//! rule's traffic.
 //!
 //! Proxy-path ACL exceptions are intentionally not part of cvproxyd anymore:
 //! the formal deployment lets sandboxd's network policy allow the proxy
@@ -44,6 +52,10 @@ pub struct CaptureRuleConfig {
     pub gateway: Option<String>,
     #[serde(default = "default_ports")]
     pub ports: Vec<u16>,
+    /// Destinations that must not be captured.  An empty list means every
+    /// destination matching this rule is captured.
+    #[serde(default)]
+    pub skip_dest_cidrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -74,6 +86,7 @@ pub struct CaptureRule {
     mode: CaptureMode,
     gateway: Option<Ipv4Addr>,
     ports: Vec<u16>,
+    skip_dest_cidrs: Vec<String>,
 }
 
 impl CaptureRule {
@@ -100,6 +113,10 @@ impl CaptureRule {
     pub fn ports(&self) -> &[u16] {
         &self.ports
     }
+
+    pub fn skip_dest_cidrs(&self) -> &[String] {
+        &self.skip_dest_cidrs
+    }
 }
 
 /// Validated capture configuration bound to one listen address.
@@ -124,10 +141,21 @@ impl CaptureConfig {
             .collect::<Result<Vec<_>>>()?;
 
         let mut names = HashSet::new();
+        let mut interfaces = HashSet::new();
         let mut shapes = HashSet::new();
         for rule in &rules {
             if !names.insert(rule.name.clone()) {
                 bail!("capture rule name {:?} is duplicated", rule.name);
+            }
+            // A single capture chain is dispatched by interface; two rules on
+            // the same interface would share that chain and a RETURN in one
+            // rule's skip set could bypass the other rule.
+            if !interfaces.insert(rule.interface.clone()) {
+                bail!(
+                    "capture rule {:?} reuses interface {:?}",
+                    rule.name,
+                    rule.interface
+                );
             }
             if !shapes.insert((
                 rule.interface.clone(),
@@ -161,7 +189,10 @@ impl CaptureRule {
             if config.name.trim().is_empty() {
                 format!("capture.rules[{index}].{field} {value:?}")
             } else {
-                format!("capture.rules[{index}] ({}): {field} {value:?}", config.name)
+                format!(
+                    "capture.rules[{index}] ({}): {field} {value:?}",
+                    config.name
+                )
             }
         };
 
@@ -183,10 +214,12 @@ impl CaptureRule {
                 (CaptureMode::Redirect, None)
             }
             CaptureModeFile::Dnat => {
-                let raw = config
-                    .gateway
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("{}: gateway is required for mode=dnat", context("gateway", "")))?;
+                let raw = config.gateway.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}: gateway is required for mode=dnat",
+                        context("gateway", "")
+                    )
+                })?;
                 let gateway: Ipv4Addr = raw
                     .trim()
                     .parse()
@@ -207,9 +240,18 @@ impl CaptureRule {
         }
         ports.sort_unstable();
         ports.dedup();
-        if ports.iter().any(|port| *port == 0) {
+        if ports.contains(&0) {
             bail!("{}: ports must be 1..=65535", context("ports", ""));
         }
+
+        let mut skip_dest_cidrs = Vec::with_capacity(config.skip_dest_cidrs.len());
+        for value in &config.skip_dest_cidrs {
+            let (canonical, _) =
+                parse_subnet(value).with_context(|| context("skip_dest_cidrs", value))?;
+            skip_dest_cidrs.push(canonical);
+        }
+        skip_dest_cidrs.sort();
+        skip_dest_cidrs.dedup();
 
         Ok(CaptureRule {
             name,
@@ -219,6 +261,7 @@ impl CaptureRule {
             mode,
             gateway,
             ports,
+            skip_dest_cidrs,
         })
     }
 }
@@ -283,7 +326,10 @@ fn parse_subnet(value: &str) -> Result<(String, Ipv4Cidr)> {
         );
     }
     let network = Ipv4Cidr { addr, prefix };
-    Ok((format!("{}/{}", Ipv4Addr::from(bits & mask), prefix), network))
+    Ok((
+        format!("{}/{}", Ipv4Addr::from(bits & mask), prefix),
+        network,
+    ))
 }
 
 fn validate_listen(listen: SocketAddr, rules: &[CaptureRule]) -> Result<()> {
@@ -310,14 +356,10 @@ fn validate_listen(listen: SocketAddr, rules: &[CaptureRule]) -> Result<()> {
     gateways.sort_unstable();
     gateways.dedup();
     if !listen_ip.is_unspecified() && !gateways.contains(&listen_ip) {
-        bail!(
-            "capture listener {listen} must bind 0.0.0.0 or a rule gateway"
-        );
+        bail!("capture listener {listen} must bind 0.0.0.0 or a rule gateway");
     }
     if !listen_ip.is_unspecified() && gateways.len() > 1 {
-        bail!(
-            "capture listener {listen} cannot serve multiple DNAT gateways; bind 0.0.0.0"
-        );
+        bail!("capture listener {listen} cannot serve multiple DNAT gateways; bind 0.0.0.0");
     }
     Ok(())
 }
@@ -380,7 +422,10 @@ mod tests {
         .unwrap();
         assert_eq!(config.rules().len(), 2);
         assert_eq!(config.rules()[0].interface(), "jwbH+");
-        assert_eq!(config.rules()[1].gateway(), Some("10.88.0.1".parse().unwrap()));
+        assert_eq!(
+            config.rules()[1].gateway(),
+            Some("10.88.0.1".parse().unwrap())
+        );
     }
 
     #[test]
@@ -435,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_interface_subnet_ports_are_rejected() {
+    fn duplicate_interfaces_are_rejected() {
         let err = CaptureConfig::from_file(
             rules(
                 r#"{"rules":[
@@ -446,6 +491,37 @@ mod tests {
             listen(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("duplicates another rule"));
+        assert!(err.to_string().contains("reuses interface"));
+    }
+
+    #[test]
+    fn skip_dest_cidrs_are_canonicalized_and_deduplicated() {
+        let config = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"gvisor","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","skip_dest_cidrs":["192.168.0.0/16","10.0.0.0/8","10.0.0.0/8"]}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.rules()[0].skip_dest_cidrs(),
+            &["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
+        );
+    }
+
+    #[test]
+    fn invalid_skip_destination_cidr_is_rejected() {
+        let err = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"gvisor","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","skip_dest_cidrs":["10.1.2.3/8"]}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("host bits set"));
     }
 }

@@ -7,7 +7,6 @@ edition.workspace = true
 anyhow = "1"
 ca-key = { path = "../ca-key" }
 clap = { version = "4", features = ["derive", "env"] }
-libc = "0.2"
-serde = { version = "1", features = ["derive"] }
+credential-seed = { path = "../credential-seed" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process"] }

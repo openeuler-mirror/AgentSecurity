@@ -2,7 +2,7 @@
 install 时生成，key分片加密存储
 
 2. iptables    需要修改acl规则
-acl规则up时候进行，默认IP就是10.88吗
+acl规则up时候进行，默认IP就是10.88.0.1吗
 
 3. 维测
 
@@ -12,5 +12,14 @@ acl规则up时候进行，默认IP就是10.88吗
 
 5. etcd3的依赖版本问题
 protobuf 6 refuses etcd3's generated descriptors
-
 集成构建
+
+6. cvproxyd 新增dst 黑名单配置
+done
+
+7. module.sh 测试
+打包+单机版vm测试
+
+多机版本测试（2个vm）
+
+8. 适配openjiuwen构建

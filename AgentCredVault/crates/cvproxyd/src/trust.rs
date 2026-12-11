@@ -224,10 +224,29 @@ fn parse_ca(ca: &CaMaterial) -> Result<(Certificate, KeyPair)> {
     let ca_params = CertificateParams::from_ca_cert_pem(&ca.cert)
         .context("parse CA certificate from the daemon configuration")?;
     let ca_key = parse_pkcs8_key(&ca.key)?;
+    verify_key_matches_cert(&ca.cert, &ca_key)?;
     let ca_cert = ca_params
         .self_signed(&ca_key)
         .context("rebuild CA issuer params")?;
     Ok((ca_cert, ca_key))
+}
+
+/// Rejects a certificate/private-key pair that does not belong together. This
+/// is checked at startup so a deployment mistake fails closed instead of
+/// producing leaves the agents cannot validate.
+fn verify_key_matches_cert(cert_pem: &str, key: &KeyPair) -> Result<()> {
+    let mut pem = cert_pem.as_bytes();
+    let der = rustls_pemfile::certs(&mut pem)
+        .next()
+        .transpose()
+        .context("parse CA certificate PEM")?
+        .context("CA certificate PEM contains no certificate")?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(der.as_ref())
+        .map_err(|e| anyhow::anyhow!("parse CA certificate: {e}"))?;
+    if parsed.tbs_certificate.subject_pki.raw != key.public_key_der().as_slice() {
+        bail!("CA certificate does not match the CA private key");
+    }
+    Ok(())
 }
 
 /// The wrapped container carries PKCS#8 DER with no algorithm label. Try the
@@ -290,4 +309,41 @@ fn read_public_pem(path: &Path, role: &str) -> Result<String> {
         bail!("{role} {} is empty", path.display());
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ca_material(key: &KeyPair) -> CaMaterial {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("certificate params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let cert = params.self_signed(key).expect("self-signed CA");
+        CaMaterial {
+            cert: cert.pem(),
+            key: Zeroizing::new(key.serialize_der()),
+        }
+    }
+
+    #[test]
+    fn matching_cert_and_key_are_accepted() {
+        let key = KeyPair::generate().expect("key");
+        parse_ca(&ca_material(&key)).expect("matching pair");
+    }
+
+    #[test]
+    fn mismatched_cert_and_key_are_rejected() {
+        let cert_key = KeyPair::generate().expect("cert key");
+        let other_key = KeyPair::generate().expect("other key");
+        let mut material = ca_material(&cert_key);
+        material.key = Zeroizing::new(other_key.serialize_der());
+        let error = match parse_ca(&material) {
+            Ok(_) => panic!("mismatched cert/key must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("does not match"),
+            "unexpected error: {error}"
+        );
+    }
 }

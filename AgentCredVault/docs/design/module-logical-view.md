@@ -148,6 +148,7 @@ sequenceDiagram
 - 管理面写路径是“写 `cvstore` → 构建新 `Runtime` → 原子替换 `Shared`”；数据面每连接 `snapshot()` 读取一次，服务过程中不加锁。
 - `credential` 不再依赖 `trust`：`Runtime` 只包含可随凭据替换的状态（凭据、Registry、上游 TLS），不包含 MITM 签名器。
 - MITM 是进程级不可变资源：由 `main` 通过 `trust::Mitm::new` 构造一次，经 `ingress` 传入 `proxy`；凭据变更不重建、不替换。
+- 数据面按原始目的端口选择传输：443 强制 TLS、80 强制 HTTP、其他端口读取首字节（`0x16` 为 TLS，否则 HTTP）；明文 HTTP 不使用 MITM，目标由每请求 Host 推导。
 - `trust` 的使用者变为 `main`（加载/构造）、`admin`（CA 校验与 dump）、`proxy`（按 host 取/签 leaf）。
 - `ingress` 与 `capture` 是适配层：前者只做 accept 和原始目的地址解析，并把连接交给 `proxy::DataPlane`，不持有 `Shared`；后者只被 `main` 调用。
 - `config`、`trust` 是叶子模块，没有对其它业务模块的出向调用。
@@ -239,7 +240,7 @@ sequenceDiagram
 |---|---|---|
 | `CaMaterial { cert, key: Zeroizing<Vec<u8>> }` | CA 证书 PEM 与从包裹容器解出的 PKCS#8 私钥 | `main`、`CaState`、tests |
 | `CaState { ca: CaMaterial, cert_file, key_file }` | CA 材料与部署文件路径；`validate()` 重新执行启动时的 CA 校验 | `main`、`admin` |
-| `load_ca(cert_path, key_path) -> Result<CaMaterial>` | 读取证书；密钥只接受包裹容器（`1.bin` + `/etc/credsvault/2.bin`），明文 PEM 被拒绝 | `main`、`CaState::validate` |
+| `load_ca(cert_path, key_path) -> Result<CaMaterial>` | 读取证书；密钥只接受包裹容器（`1.bin` + `/var/lib/credsvault/2.bin`），明文 PEM 被拒绝 | `main`、`CaState::validate` |
 | `ca_key::ensure_ca` | 单条流水线：`ca.key` 不存在则生成密钥对/证书/容器/分片，存在则重包裹；返回 Generated/Rewrapped | `cvctl ca` |
 | `ca_key::load_ca_key` | 读取容器与分片、派生 KEK、解出 PKCS#8 私钥 | `trust::load_ca` |
 | `Mitm::new(&CaMaterial) -> Result<Mitm>` | 解析 CA；生成**进程级固定 leaf 密钥对**；初始化空缓存 | `main`、tests |
@@ -267,11 +268,11 @@ sequenceDiagram
 
 | 接口 | 功能 | 使用模块 |
 |---|---|---|
-| `install(&CaptureConfig, fw: &dyn Firewall) -> Result<()>` | 探测 iptables、创建 `CREDSVAULT_PREROUTING`、写入/校验规则；幂等 | `main` |
-| `uninstall(fw: &dyn Firewall) -> Result<()>` | 只删除 `install` 创建的 `CREDSVAULT_PREROUTING` 链及其跳转 | `main`、`CaptureGuard` |
+| `install(&CaptureConfig, fw: &dyn Firewall) -> Result<()>` | 探测 iptables、创建 `CREDSVAULT_*` 链、写入/校验规则；幂等 | `main` |
+| `uninstall(fw: &dyn Firewall) -> Result<()>` | 只删除 `install` 创建的 `CREDSVAULT_*` 链及其跳转 | `main`、`CaptureGuard` |
 | `Iptables` | `Firewall` 的宿主机实现 | `main` |
 | `Firewall` | 规则操作抽象（probe/exec/has_rule/has_chain） | `install`/`uninstall`；测试用 `FakeFirewall` |
-| `Plan`, `Rule`, `Jump`, `CHAIN_PREROUTING` | 规则规划模型与当前链名 | 当前仅 `capture` 内部 |
+| `Plan`, `Rule`, `Jump`, `CHAIN_PREROUTING`, `CHAIN_GVISOR`, `CHAIN_BWRAP` | 规则规划模型与当前链名 | 当前仅 `capture` 内部 |
 
 ### 1.7 当前实现的使用关系
 
@@ -528,7 +529,7 @@ frame(response: &Response, opcode: u8, request_id: u64) -> Vec<u8>;
 
 **行为**
 
-- `UnixListener::bind` 后 `chmod 0660`；
+- `UnixListener::bind` 后 `chmod 0600`；
 - 信号量限制并发连接；
 - 每连接用 `SO_PEERCRED` 校验 uid，不匹配静默关闭；
 - 读 header 超时 60 s，读 payload 超时 30 s；
@@ -614,9 +615,9 @@ sequenceDiagram
    - `serde_json` 未被 cvstore 使用；
    - `clap` 启用了 `env` feature，但没有 `#[arg(env = ...)]`。
 
-3. **socket 权限与设计文档不一致**
-   `server::run` 把 socket 设置为 `0660`，设计文档要求 `0600`、父目录 `/run/cvstore` 为 `0750`。
-   实际访问控制主要依赖 `SO_PEERCRED`，但权限位应对齐。
+3. **socket 权限已对齐**
+   `server::run` 把 socket 设置为 `0600`，与设计文档一致；父目录 `/run/cvstore` 由
+   systemd `RuntimeDirectoryMode=0750` 创建。
 
 4. **`allow_uid` 默认总是 `Some`**
    `ServerConfig` 注释中的 `None` 分支在当前装配方式下不可达。

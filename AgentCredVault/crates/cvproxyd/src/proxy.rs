@@ -1,12 +1,12 @@
-//! Data plane: transparent TLS capture.
+//! Data plane: transparent TLS and plaintext HTTP capture.
 //!
-//! SNI (or the original destination IP when SNI is absent) determines the
-//! target. The inner Host must agree with it. Every header is scanned for a
-//! registered fakecred bound to the target; bound fakecreds are replaced by
-//! their inline `real_cred` (including inside an `Authorization: Basic`
-//! credential), and everything else is forwarded unchanged. A fakecred the
-//! daemon substituted never leaves it (headers only; body and query are not
-//! scanned by design).
+//! For TLS, SNI (or the original destination IP when SNI is absent) determines
+//! the target. For HTTP, the Host header determines it. The inner Host must
+//! agree with the target. Every header is scanned for a registered fakecred
+//! bound to the target; bound fakecreds are replaced by their inline
+//! `real_cred` (including inside an `Authorization: Basic` credential), and
+//! everything else is forwarded unchanged. A fakecred the daemon substituted
+//! never leaves it (headers only; body and query are not scanned by design).
 
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -22,16 +22,24 @@ use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue, AUTHORIZATION, HOST};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::credential::{
-    contains_anchor, matches_any, BoxError, Entry, ResBody, Runtime, Shared, DISCOVERY_ANCHORS,
+    contains_anchor, matches_any, BoxError, Entry, HostPattern, ResBody, Runtime, Shared,
+    DISCOVERY_ANCHORS,
 };
 use crate::log::{self, Audit};
 use crate::trust::Mitm;
+
+const TLS_PORT: u16 = 443;
+const HTTP_PORT: u16 = 80;
+const TLS_HANDSHAKE: u8 = 0x16;
+const DNS_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+const PROTOCOL_DETECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub enum ProxyError {
     Reject(StatusCode, &'static str),
@@ -47,6 +55,30 @@ impl From<anyhow::Error> for ProxyError {
 // ---------------------------------------------------------------------------
 // Target selection
 // ---------------------------------------------------------------------------
+
+/// Transport used for one captured connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    Tls,
+    Http,
+}
+
+impl Protocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Tls => "tls",
+            Protocol::Http => "http",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TargetSource {
+    /// TLS: the target is fixed by SNI for the whole connection.
+    Fixed(Target),
+    /// HTTP: each request carries its own Host.
+    Request,
+}
 
 /// The origin identity for one captured connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +109,26 @@ impl Target {
         }
     }
 
+    /// Host header target for plaintext HTTP. An IP Host must equal the
+    /// original destination IP; a DNS Host is validated as a bare host.
+    fn from_host(orig: SocketAddr, value: &str) -> Result<Target, &'static str> {
+        let (host, port) = parse_host_header(value).ok_or("invalid Host header")?;
+        if port.is_some_and(|port| port != orig.port()) {
+            return Err("Host port does not match the original destination");
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if ip != orig.ip() {
+                return Err("IP Host does not match the original destination");
+            }
+            return Ok(Target::Ip(ip));
+        }
+        if host.is_empty() {
+            return Err("empty Host header");
+        }
+        HostPattern::parse(host).map_err(|_| "invalid Host header")?;
+        Ok(Target::Dns(host.trim_end_matches('.').to_ascii_lowercase()))
+    }
+
     fn host(&self) -> String {
         match self {
             Target::Dns(host) => host.clone(),
@@ -84,18 +136,18 @@ impl Target {
         }
     }
 
-    /// Host header / authority for the origin. The port is omitted at 443 and
-    /// IPv6 literals are bracketed.
+    /// Host header / authority for the origin. The port is omitted at the
+    /// default HTTP/HTTPS ports and IPv6 literals are bracketed.
     fn authority(&self, port: u16) -> String {
         match self {
             Target::Dns(host) => {
-                if port == 443 {
+                if port == HTTP_PORT || port == TLS_PORT {
                     host.clone()
                 } else {
                     format!("{host}:{port}")
                 }
             }
-            Target::Ip(ip) if port == 443 => {
+            Target::Ip(ip) if port == HTTP_PORT || port == TLS_PORT => {
                 if ip.is_ipv6() {
                     format!("[{ip}]")
                 } else {
@@ -160,6 +212,10 @@ impl DataPlane {
     }
 
     pub async fn handle(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, orig: SocketAddr) {
+        let protocol = match select_protocol(&stream, orig, self.ingress).await {
+            Some(protocol) => protocol,
+            None => return,
+        };
         handle_transparent_conn(
             stream,
             peer,
@@ -169,8 +225,43 @@ impl DataPlane {
                 mitm: self.mitm.clone(),
                 ingress: self.ingress,
             },
+            protocol,
         )
         .await;
+    }
+}
+
+/// Chooses the transport for one captured connection. Ports 443 and 80 are
+/// unambiguous; any other port is classified by the first byte a TLS
+/// ClientHello starts with 0x16, everything else is treated as HTTP.
+async fn select_protocol(stream: &TcpStream, orig: SocketAddr, ingress: &str) -> Option<Protocol> {
+    match orig.port() {
+        TLS_PORT => Some(Protocol::Tls),
+        HTTP_PORT => Some(Protocol::Http),
+        _ => {
+            let mut first = [0u8; 1];
+            let peeked =
+                tokio::time::timeout(PROTOCOL_DETECT_TIMEOUT, stream.peek(&mut first)).await;
+            match peeked {
+                Ok(Ok(1)) => Some(if first[0] == TLS_HANDSHAKE {
+                    Protocol::Tls
+                } else {
+                    Protocol::Http
+                }),
+                Ok(Ok(_)) => {
+                    eprintln!("{ingress}: protocol detection saw EOF before any byte; closing");
+                    None
+                }
+                Ok(Err(e)) => {
+                    eprintln!("{ingress}: protocol detection peek failed: {e}; closing");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("{ingress}: protocol detection timed out; closing");
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -179,16 +270,121 @@ impl DataPlane {
 /// `orig` is the `SO_ORIGINAL_DST` result resolved by the ingress; the ingress
 /// also rejects direct connections to the listener before calling this. The
 /// stream is generic so tests can drive the data plane over a socket pair.
-pub async fn handle_transparent_conn<S>(
+pub(crate) async fn handle_transparent_conn<S>(
     stream: S,
     peer: SocketAddr,
     orig: SocketAddr,
     conn: Transparent,
+    protocol: Protocol,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    eprintln!("{}: peer={peer} original_dst={orig}", conn.ingress);
-    serve_mitm(stream, orig, conn).await;
+    eprintln!(
+        "{}: peer={peer} original_dst={orig} protocol={protocol:?}",
+        conn.ingress
+    );
+    match protocol {
+        Protocol::Tls => serve_mitm(stream, orig, conn).await,
+        Protocol::Http => serve_http(stream, orig, conn).await,
+    }
+}
+
+/// Serves a plaintext HTTP/1.x connection. The target is derived from the Host
+/// header of each request because HTTP has no connection-level SNI.
+pub(crate) async fn serve_http<S>(stream: S, orig: SocketAddr, conn: Transparent)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Transparent {
+        shared,
+        mitm: _,
+        ingress,
+    } = conn;
+    serve_h1(
+        TokioIo::new(stream),
+        orig,
+        shared,
+        ingress,
+        Protocol::Http,
+        TargetSource::Request,
+    )
+    .await;
+}
+
+fn target_from_http_request(
+    req: &Request<Incoming>,
+    orig: SocketAddr,
+) -> Result<Target, &'static str> {
+    if req.method() == Method::CONNECT {
+        return Err("CONNECT is not supported");
+    }
+    if req.uri().scheme().is_some() || req.uri().authority().is_some() {
+        return Err("absolute-form request URI is not supported");
+    }
+    let mut hosts = req.headers().get_all(HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (Some(value), None) => {
+            let host = value.to_str().map_err(|_| "non-ascii Host header")?;
+            Target::from_host(orig, host)
+        }
+        (None, None) if req.version() == hyper::Version::HTTP_10 => Ok(Target::Ip(orig.ip())),
+        (None, None) => Err("missing Host header"),
+        _ => Err("duplicate Host header"),
+    }
+}
+
+/// Plaintext HTTP has no certificate to bind the Host to the destination IP.
+/// Before substituting a real credential, require the Host to resolve to the
+/// original destination; otherwise an agent could connect to an attacker IP
+/// and send `Host: <allowed_host>` to receive the real secret.
+async fn http_dns_matches(host: &str, orig: SocketAddr) -> bool {
+    match tokio::time::timeout(
+        DNS_VERIFY_TIMEOUT,
+        tokio::net::lookup_host((host, orig.port())),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.into_iter().any(|addr| addr.ip() == orig.ip()),
+        Ok(Err(_)) | Err(_) => false,
+    }
+}
+
+async fn serve_h1<S>(
+    io: TokioIo<S>,
+    orig: SocketAddr,
+    shared: Shared,
+    ingress: &'static str,
+    protocol: Protocol,
+    source: TargetSource,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let svc = service_fn(move |req| {
+        let shared = shared.clone();
+        let source = source.clone();
+        async move {
+            let target = match source {
+                TargetSource::Fixed(target) => Ok(target),
+                TargetSource::Request => target_from_http_request(&req, orig),
+            };
+            let target = match target {
+                Ok(target) => target,
+                Err(message) => {
+                    eprintln!("{ingress}: {message}; sending 400");
+                    return Ok::<_, Infallible>(text_response(StatusCode::BAD_REQUEST, message));
+                }
+            };
+            let rt = crate::credential::snapshot(&shared).await;
+            handle_transparent_request(req, rt, target, orig, ingress, protocol).await
+        }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_TIMEOUT);
+    if let Err(e) = builder.serve_connection(io, svc).await {
+        eprintln!("{ingress}: inner HTTP connection error: {e}");
+    }
 }
 
 pub(crate) async fn serve_mitm<S>(stream: S, orig: SocketAddr, conn: Transparent)
@@ -230,21 +426,15 @@ where
     };
     eprintln!("{ingress}: target={} alpn=http/1.1", target.host());
 
-    let io = TokioIo::new(tls);
-    let svc = service_fn(move |req| {
-        let shared = shared.clone();
-        let target = target.clone();
-        async move {
-            let rt = crate::credential::snapshot(&shared).await;
-            handle_transparent_request(req, rt, target, orig, ingress).await
-        }
-    });
-    if let Err(e) = hyper::server::conn::http1::Builder::new()
-        .serve_connection(io, svc)
-        .await
-    {
-        eprintln!("{ingress}: inner HTTP connection error: {e}");
-    }
+    serve_h1(
+        TokioIo::new(tls),
+        orig,
+        shared,
+        ingress,
+        Protocol::Tls,
+        TargetSource::Fixed(target),
+    )
+    .await;
 }
 
 async fn handle_transparent_request(
@@ -253,10 +443,11 @@ async fn handle_transparent_request(
     target: Target,
     orig: SocketAddr,
     ingress: &'static str,
+    protocol: Protocol,
 ) -> Result<Response<ResBody>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    match transparent_dispatch(req, &rt, &target, orig, method, path, ingress).await {
+    match transparent_dispatch(req, &rt, &target, orig, method, path, ingress, protocol).await {
         Ok(resp) => Ok(resp),
         Err(ProxyError::Reject(code, msg)) => Ok(text_response(code, msg)),
         Err(ProxyError::Internal(e)) => {
@@ -266,6 +457,7 @@ async fn handle_transparent_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transparent_dispatch(
     req: Request<Incoming>,
     rt: &Runtime,
@@ -274,19 +466,8 @@ async fn transparent_dispatch(
     method: Method,
     path: String,
     ingress: &'static str,
+    protocol: Protocol,
 ) -> Result<Response<ResBody>, ProxyError> {
-    // ACLs deny private/reserved destinations before the proxy in a normal
-    // path, but the transparent DNAT rewrites the packet to the proxy address
-    // before that check. Re-check the original destination here so the proxy
-    // cannot become a route into the host/private network.
-    if !destination_allowed(orig.ip()) {
-        eprintln!("{ingress}: reject private/reserved destination {orig}");
-        return Err(ProxyError::Reject(
-            StatusCode::FORBIDDEN,
-            "destination address is not allowed",
-        ));
-    }
-
     // The inner Host must agree with the handshake target. HTTP/1.0 may omit
     // it. Exactly one Host is accepted; duplicates are a smuggling shape.
     let host_values: Vec<_> = req.headers().get_all(HOST).iter().collect();
@@ -367,6 +548,22 @@ async fn transparent_dispatch(
         }
     }
 
+    if protocol == Protocol::Http && !candidates.is_empty() {
+        if let Target::Dns(host) = target {
+            if !http_dns_matches(host, orig).await {
+                eprintln!(
+                    "{ingress}: HTTP Host {host} does not resolve to {}; skipping credential substitution",
+                    orig.ip()
+                );
+                candidates.clear();
+            }
+        }
+    }
+
+    if protocol == Protocol::Http && !candidates.is_empty() {
+        eprintln!("{ingress}: warning: substituting credentials over plaintext HTTP");
+    }
+
     let substitutions: Vec<Substitution> = candidates
         .into_iter()
         .map(|entry| Substitution {
@@ -387,6 +584,7 @@ async fn transparent_dispatch(
         &path,
         &substitutions,
         ingress,
+        protocol,
     )
     .await
 }
@@ -401,6 +599,7 @@ async fn forward_transparent(
     path: &str,
     rewrite: &[Substitution],
     ingress: &'static str,
+    protocol: Protocol,
 ) -> Result<Response<ResBody>, ProxyError> {
     let headers = rewrite_headers(&req, rewrite)?;
     reject_anchor_left(ingress, &headers, rewrite)?;
@@ -429,6 +628,7 @@ async fn forward_transparent(
         uri,
         body,
         ingress,
+        protocol,
     )
     .await
     {
@@ -436,6 +636,7 @@ async fn forward_transparent(
         Err(e) => {
             log::audit(&Audit {
                 ingress,
+                protocol: protocol.as_str(),
                 user_id: &user_ids,
                 user_name: &user_names,
                 name: &names,
@@ -461,6 +662,7 @@ async fn forward_transparent(
     }
     log::audit(&Audit {
         ingress,
+        protocol: protocol.as_str(),
         user_id: &user_ids,
         user_name: &user_names,
         name: &names,
@@ -647,8 +849,8 @@ fn relay_response(upstream: Response<Incoming>) -> Result<Response<ResBody>, Pro
         .map_err(|e| anyhow!("build response: {e}").into())
 }
 
-/// Connects to the original destination over verified TLS and sends the
-/// rewritten request. Errors are surfaced to the caller, which audits them.
+/// Connects to the original destination over TLS or plaintext TCP and sends
+/// the rewritten request. Errors are surfaced to the caller, which audits them.
 #[allow(clippy::too_many_arguments)]
 async fn send_origin(
     rt: &Runtime,
@@ -660,6 +862,7 @@ async fn send_origin(
     uri: hyper::Uri,
     body: ResBody,
     ingress: &'static str,
+    protocol: Protocol,
 ) -> anyhow::Result<Response<Incoming>> {
     let mut builder = Request::builder().method(method.clone()).uri(uri);
     for (name, value) in headers {
@@ -674,13 +877,29 @@ async fn send_origin(
         .await
         .map_err(|_| anyhow!("origin connect timed out ({orig})"))?
         .map_err(|e| anyhow!("origin connect failed ({orig}): {e}"))?;
-    let server_name = target.server_name()?;
-    let tls = tokio_rustls::TlsConnector::from(rt.upstream_tls.clone())
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| anyhow!("origin TLS failed ({}): {e}", target.host()))?;
 
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+    match protocol {
+        Protocol::Tls => {
+            let server_name = target.server_name()?;
+            let tls = tokio_rustls::TlsConnector::from(rt.upstream_tls.clone())
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| anyhow!("origin TLS failed ({}): {e}", target.host()))?;
+            send_h1(TokioIo::new(tls), outbound, ingress).await
+        }
+        Protocol::Http => send_h1(TokioIo::new(tcp), outbound, ingress).await,
+    }
+}
+
+async fn send_h1<S>(
+    io: TokioIo<S>,
+    outbound: Request<ResBody>,
+    ingress: &'static str,
+) -> anyhow::Result<Response<Incoming>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| anyhow!("origin h1 handshake failed: {e}"))?;
     tokio::spawn(async move {
@@ -694,64 +913,30 @@ async fn send_origin(
         .map_err(|e| anyhow!("origin request failed: {e}"))
 }
 
-fn destination_allowed(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let o = ip.octets();
-            !(o[0] == 0
-                || o[0] == 10
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || o[0] == 127
-                || (o[0] == 169 && o[1] == 254)
-                || (o[0] == 172 && (o[1] & 0xf0) == 16)
-                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-                || o[0] >= 224)
-        }
-        IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return destination_allowed(IpAddr::V4(v4));
-            }
-            let o = ip.octets();
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (o[0] & 0xfe) == 0xfc
-                || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80))
-        }
-    }
-}
-
-fn host_header_matches(value: &str, target: &Target, orig_port: u16) -> bool {
+fn parse_host_header(value: &str) -> Option<(&str, Option<u16>)> {
     let value = value.trim();
-    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
-        };
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
         let host = &rest[..end];
         let after = &rest[end + 1..];
         let port = if after.is_empty() {
             None
         } else {
-            match after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) {
-                Some(p) => Some(p),
-                None => return false,
-            }
+            Some(after.strip_prefix(':')?.parse::<u16>().ok()?)
         };
-        (host, port)
-    } else {
-        match value.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
-                Ok(port) => (h, Some(port)),
-                Err(_) => return false,
-            },
-            _ => (value, None),
-        }
+        return Some((host, port));
+    }
+    match value.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => Some((host, Some(port.parse::<u16>().ok()?))),
+        _ => Some((value, None)),
+    }
+}
+
+fn host_header_matches(value: &str, target: &Target, orig_port: u16) -> bool {
+    let Some((host, port)) = parse_host_header(value) else {
+        return false;
     };
-    if port.is_some_and(|p| p != orig_port) {
+    if port.is_some_and(|port| port != orig_port) {
         return false;
     }
     match target {
@@ -813,4 +998,179 @@ fn text_response(code: StatusCode, msg: &'static str) -> Response<ResBody> {
         .header("content-type", "text/plain; charset=utf-8")
         .body(body)
         .expect("static response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn orig(ip: &str, port: u16) -> SocketAddr {
+        format!("{ip}:{port}").parse().expect("socket address")
+    }
+
+    #[test]
+    fn host_target_accepts_dns_and_default_port() {
+        assert_eq!(
+            Target::from_host(orig("10.0.0.1", 80), "Example.COM.").unwrap(),
+            Target::Dns("example.com".to_string())
+        );
+        assert_eq!(
+            Target::from_host(orig("10.0.0.1", 80), "example.com:80").unwrap(),
+            Target::Dns("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn host_target_rejects_wrong_port() {
+        assert!(Target::from_host(orig("10.0.0.1", 80), "example.com:443").is_err());
+    }
+
+    #[test]
+    fn host_target_checks_ip_literals() {
+        assert_eq!(
+            Target::from_host(orig("10.0.0.1", 80), "10.0.0.1").unwrap(),
+            Target::Ip("10.0.0.1".parse().unwrap())
+        );
+        assert!(Target::from_host(orig("10.0.0.1", 80), "10.0.0.2").is_err());
+        assert_eq!(
+            Target::from_host(orig("[::1]", 80), "[::1]:80").unwrap(),
+            Target::Ip("::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn host_target_rejects_invalid_hosts() {
+        assert!(Target::from_host(orig("10.0.0.1", 80), "").is_err());
+        assert!(Target::from_host(orig("10.0.0.1", 80), "bad host").is_err());
+        assert!(Target::from_host(orig("10.0.0.1", 80), "*.example.com").is_err());
+        assert!(Target::from_host(orig("10.0.0.1", 80), "example.com:bad").is_err());
+    }
+
+    #[test]
+    fn authority_omits_default_ports() {
+        let dns = Target::Dns("example.com".to_string());
+        assert_eq!(dns.authority(80), "example.com");
+        assert_eq!(dns.authority(443), "example.com");
+        assert_eq!(dns.authority(8080), "example.com:8080");
+    }
+
+    #[test]
+    fn host_header_parser_handles_brackets_and_ports() {
+        assert_eq!(
+            parse_host_header("example.com"),
+            Some(("example.com", None))
+        );
+        assert_eq!(
+            parse_host_header("example.com:8080"),
+            Some(("example.com", Some(8080)))
+        );
+        assert_eq!(parse_host_header("[::1]"), Some(("::1", None)));
+        assert_eq!(parse_host_header("[::1]:443"), Some(("::1", Some(443))));
+        assert_eq!(parse_host_header("example.com:bad"), None);
+        assert_eq!(parse_host_header("[::1"), None);
+    }
+
+    #[tokio::test]
+    async fn protocol_selection_honors_ports_and_first_byte() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            (client, server)
+        }
+
+        let (client, server) = pair().await;
+        let addr = server.local_addr().unwrap();
+        assert_eq!(
+            select_protocol(&server, SocketAddr::new(addr.ip(), HTTP_PORT), "test").await,
+            Some(Protocol::Http)
+        );
+        assert_eq!(
+            select_protocol(&server, SocketAddr::new(addr.ip(), TLS_PORT), "test").await,
+            Some(Protocol::Tls)
+        );
+        drop(client);
+
+        let (mut client, server) = pair().await;
+        let addr = server.local_addr().unwrap();
+        client.write_all(&[TLS_HANDSHAKE]).await.unwrap();
+        assert_eq!(
+            select_protocol(&server, SocketAddr::new(addr.ip(), 8443), "test").await,
+            Some(Protocol::Tls)
+        );
+
+        let (mut client, server) = pair().await;
+        let addr = server.local_addr().unwrap();
+        client.write_all(b"G").await.unwrap();
+        assert_eq!(
+            select_protocol(&server, SocketAddr::new(addr.ip(), 8443), "test").await,
+            Some(Protocol::Http)
+        );
+    }
+
+    #[tokio::test]
+    async fn http_request_is_forwarded_to_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with("GET / HTTP/1.1\r\n"));
+            assert!(
+                request.contains(&format!("host: 127.0.0.1:{}\r\n", addr.port()))
+                    || request.contains(&format!("Host: 127.0.0.1:{}\r\n", addr.port()))
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let runtime =
+            crate::credential::Runtime::build(crate::credential::CredentialSet::new(), None)
+                .unwrap();
+        let shared = crate::credential::shared(runtime);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let proxy = tokio::spawn(serve_http(
+            server,
+            addr,
+            Transparent {
+                shared,
+                mitm: None,
+                ingress: "test",
+            },
+        ));
+
+        client
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("proxy response timed out")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains("200 OK"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+
+        proxy.await.unwrap();
+        upstream.await.unwrap();
+    }
 }

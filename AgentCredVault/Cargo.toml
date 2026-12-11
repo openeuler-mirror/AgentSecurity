@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ca-key",
+    "crates/credential-seed",
     "crates/cvstore",
     "crates/cvproxyd",
     "crates/cvctl",

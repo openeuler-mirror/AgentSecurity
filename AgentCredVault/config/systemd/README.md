@@ -7,6 +7,11 @@ Two units:
 | `cvstore.service` | `/opt/credsvault/bin/cvstore` | **security_gateway backend** (`vault-sg`) |
 | `cvproxyd.service` | `/opt/credsvault/bin/cvproxyd` | transparent credential proxy |
 
+For deployments that install into a versioned release directory, the RPM
+also ships `config/systemd/*.service.tmpl`; those are the same units with
+`__CREDSVAULT_CURRENT__`, `__CREDSVAULT_ETC__` and `__CREDSVAULT_DATA__`
+placeholders for the deployment layer to render.
+
 They assume the following path layout:
 
 | Path | Purpose |
@@ -17,13 +22,18 @@ They assume the following path layout:
 | `/run/cvstore/store.sock` | cvstore CSIP socket |
 | `/etc/credsvault/cvproxyd.json` | cvproxyd bootstrap config |
 | `/etc/credsvault/cvstore.json` | cvstore backend config (`sg`) |
-| `/etc/credsvault/tls/ca.crt`, `ca.key`, `1.bin`, `/etc/credsvault/2.bin` | MITM CA (wrapped key + shards) |
+| `/etc/credsvault/tls/ca.crt`, `ca.key`, `1.bin`, `/var/lib/credsvault/2.bin` | MITM CA (wrapped key + shards) |
 | `/run/credsvault/`, `/var/log/credsvault/` | cvproxyd sockets and audit log |
 
 The backend is selected at **runtime** by `/etc/credsvault/cvstore.json`.
 All backends are compiled into the same `cvstore` binary; there are no
 backend feature flags. `cvstore.service` is configured for SG and allows
 `AF_UNIX AF_INET AF_INET6` so the SG child can reach etcd.
+
+On hosts without systemd, use `scripts/credsvault-supervisor.sh up` instead:
+it starts `cvstore`, waits for `store.sock`, starts `cvproxyd`, and restarts
+either process if it exits. `down` stops both and cleans up the capture
+rules. `status` reports the local process state.
 
 ## 1. Build and install (SG backend)
 
@@ -46,7 +56,7 @@ sudo /opt/credsvault/bin/cvctl ca --out-dir /etc/credsvault/tls
 ```
 
 This creates `ca.crt`, `ca.pem`, the wrapped `ca.key`, `1.bin` and the fixed
-`/etc/credsvault/2.bin`; the private key is generated in memory and never
+`/var/lib/credsvault/2.bin`; the private key is generated in memory and never
 written as PEM. Running the same command when `ca.key` already exists
 re-wraps that CA under fresh shards instead of generating a new key; pass
 `--oldkey` to do so. Pass `--newkey` to force a new CA key pair and certificate
@@ -63,13 +73,22 @@ Defaults: ECDSA P-256 / SHA-256, 10-year validity, CN
 agents/guests; the private key stays at 0600.
 
 `cvproxyd` needs `/etc/credsvault/cvproxyd.json` and the CA files. Create the
-config from `scripts/cvproxyd.deploy.json` and provision the CA files yourself.
+config from `config/cvproxyd.deploy.json` and provision the CA files yourself.
 
 ## 2. Install and start
 
+The canonical units are the templates in `config/systemd/`; render the
+deployment paths before installing:
+
 ```bash
-sudo install -m 0644 scripts/systemd/cvstore.service  /etc/systemd/system/cvstore.service
-sudo install -m 0644 scripts/systemd/cvproxyd.service /etc/systemd/system/cvproxyd.service
+render_unit() {
+    sed -e 's|__CREDSVAULT_CURRENT__|/opt/credsvault|g' \
+        -e 's|__CREDSVAULT_ETC__|/etc/credsvault|g' \
+        -e 's|__CREDSVAULT_DATA__|/var/lib/cvstore|g' "$1"
+}
+render_unit config/systemd/cvstore.service.tmpl  | sudo tee /etc/systemd/system/cvstore.service  >/dev/null
+render_unit config/systemd/cvproxyd.service.tmpl | sudo tee /etc/systemd/system/cvproxyd.service >/dev/null
+sudo chmod 0644 /etc/systemd/system/cvstore.service /etc/systemd/system/cvproxyd.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now cvstore.service
 sudo systemctl enable --now cvproxyd.service
@@ -101,11 +120,9 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
 1. Install the Python bridge and pin its dependencies:
 
    ```bash
-   sudo python3 -m venv /opt/cvstore/venv
-   sudo /opt/cvstore/venv/bin/pip install 'security-gateway==<pinned>'
-   sudo /opt/cvstore/venv/bin/pip install 'protobuf==3.20.3' etcd3==0.12.0
-   sudo install -d -m 0755 /opt/cvstore/lib
-   sudo install -m 0644 crates/cvstore/scripts/sgvaultd.py /opt/cvstore/lib/sgvaultd.py
+   sudo python3.11 -m pip install 'security-gateway==<pinned>' etcd3gw
+   sudo install -d -m 0755 /opt/credsvault/current/lib
+   sudo install -m 0644 crates/cvstore/scripts/sgvaultd.py /opt/credsvault/current/lib/sgvaultd.py
    ```
 
    The `sg` child currently runs as root. A dedicated uid/gid can be set with
@@ -115,7 +132,7 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
 2. Install the SG config and its etcd node identity:
 
    ```bash
-   sudo install -m 0600 scripts/cvstore.sg.example.json /etc/credsvault/cvstore.json
+   sudo install -m 0600 config/cvstore.sg.example.json /etc/credsvault/cvstore.json
    sudo install -d -o root -g root -m 0700 /etc/credsvault/etcd
    # /etc/credsvault/etcd/node.crt, node.key, node-ca.pem: ECDSA P-256
    ```
@@ -125,7 +142,7 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
    reusing a namespace that still holds mint/handover state can make
    `Vault.open` hang.
 
-3. Install `scripts/cvstore.sg.example.json` as
+3. Install `config/cvstore.sg.example.json` as
    `/etc/credsvault/cvstore.json` (mode 0600) and adjust the paths and etcd
    settings. The unit expects this file to exist; a missing config makes
    `cvstore` fail closed.
@@ -145,7 +162,7 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
 ```
 
 The seed file is a separate 0600 root-owned document (a template lives at
-`scripts/credentials.seed.example.json`):
+`config/credentials.seed.example.json`):
 
 ```json
 {
@@ -229,5 +246,5 @@ allows reading it from `/etc`.
 - Unit syntax can be checked with:
 
   ```bash
-  systemd-analyze verify scripts/systemd/cvstore.service scripts/systemd/cvproxyd.service
+  systemd-analyze verify /etc/systemd/system/cvstore.service /etc/systemd/system/cvproxyd.service
   ```

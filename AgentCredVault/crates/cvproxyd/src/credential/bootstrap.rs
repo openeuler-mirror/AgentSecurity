@@ -5,6 +5,10 @@
 //! `bootstrap_credentials_file`, read once at startup, before the runtime
 //! snapshot is built.
 //!
+//! Parsing, file-permission checks and the add-missing plan are shared with
+//! `cvctl credential import` in the `credential-seed` crate. This module only
+//! converts accepted seed entries into validated `Credential` objects.
+//!
 //! Semantics (v1):
 //! * add missing credentials every startup; a name that already exists is
 //!   skipped, so the admin remains authoritative;
@@ -20,43 +24,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
-use serde_json::Value;
+use credential_seed::SeedFile;
 
 use super::model::{self, Credential, CredentialSet, CredentialType, SCHEMA_VERSION};
 use super::placeholder;
 use super::store_client::{credential_object, StoreClient};
-
-const SEED_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeedFile {
-    schema_version: u32,
-    credentials: Vec<SeedCredential>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeedCredential {
-    name: String,
-    #[serde(rename = "type")]
-    kind: CredentialType,
-    #[serde(default = "default_actor")]
-    user_id: String,
-    #[serde(default = "default_actor")]
-    user_name: String,
-    real_cred: String,
-    allowed_hosts: Vec<String>,
-    #[serde(default)]
-    fake_cred: Option<String>,
-    #[serde(default)]
-    rules: Option<Value>,
-}
-
-fn default_actor() -> String {
-    "bootstrap".to_string()
-}
 
 #[derive(Debug)]
 struct Plan {
@@ -71,12 +43,16 @@ pub async fn apply_bootstrap_credentials(
     credentials: &mut CredentialSet,
     path: &Path,
 ) -> Result<()> {
-    let Some(bytes) = read_seed_file(path)? else {
+    let Some(bytes) = credential_seed::read_file(path)? else {
+        eprintln!(
+            "cvproxyd: warning: bootstrap credentials file {} not found; skipping",
+            path.display()
+        );
         return Ok(());
     };
-    let seed: SeedFile = serde_json::from_slice(&bytes)
+    let seed = credential_seed::parse(&bytes)
         .with_context(|| format!("parse bootstrap credentials file {}", path.display()))?;
-    let plan = plan(credentials, seed)
+    let plan = build_plan(credentials, seed)
         .with_context(|| format!("bootstrap credentials file {}", path.display()))?;
 
     for credential in &plan.new {
@@ -99,77 +75,15 @@ pub async fn apply_bootstrap_credentials(
     Ok(())
 }
 
-/// Reads and validates the file metadata. `Ok(None)` means "no seed file".
-fn read_seed_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "cvproxyd: warning: bootstrap credentials file {} not found; skipping",
-                path.display()
-            );
-            return Ok(None);
-        }
-        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
-    };
-    if !meta.file_type().is_file() {
-        bail!(
-            "bootstrap credentials file {} is not a regular file",
-            path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let mode = meta.mode() & 0o7777;
-        if mode & 0o077 != 0 {
-            bail!(
-                "bootstrap credentials file {} has mode {:o}; expected no group/other \
-                 permission bits (0600)",
-                path.display(),
-                mode
-            );
-        }
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            bail!(
-                "bootstrap credentials file {} is owned by uid {}, expected {}",
-                path.display(),
-                meta.uid(),
-                euid
-            );
-        }
-    }
-    std::fs::read(path)
-        .with_context(|| format!("read {}", path.display()))
-        .map(Some)
-}
+/// Converts the shared add-missing plan into validated credential objects.
+fn build_plan(existing: &CredentialSet, seed: SeedFile) -> Result<Plan> {
+    let existing_names: HashSet<String> = existing.values().map(|c| c.name.clone()).collect();
+    let planned = credential_seed::plan(seed, &existing_names, false)?;
 
-fn plan(existing: &CredentialSet, seed: SeedFile) -> Result<Plan> {
-    if seed.schema_version != SEED_SCHEMA_VERSION {
-        bail!(
-            "unsupported schema_version {} (want {})",
-            seed.schema_version,
-            SEED_SCHEMA_VERSION
-        );
-    }
-
-    let mut seen_names = HashSet::new();
     let mut reserved_fake = HashSet::new();
     let mut new = Vec::new();
-    let mut skipped = 0;
-
-    for (index, entry) in seed.credentials.into_iter().enumerate() {
+    for (index, entry) in planned.to_import.into_iter().enumerate() {
         let label = format!("credential #{} ({:?})", index + 1, entry.name);
-        if !seen_names.insert(entry.name.clone()) {
-            bail!("{label}: duplicate name in the seed file");
-        }
-        // The admin is authoritative: an existing name is never touched.
-        if existing.name_taken(&entry.name, None) {
-            skipped += 1;
-            continue;
-        }
-
         let fake_cred = match entry.fake_cred {
             Some(fake) => {
                 if !placeholder::valid_key(&fake) {
@@ -187,10 +101,16 @@ fn plan(existing: &CredentialSet, seed: SeedFile) -> Result<Plan> {
         };
         reserved_fake.insert(fake_cred.clone());
 
+        let kind = match entry.kind.as_str() {
+            "https" => CredentialType::Https,
+            other => {
+                bail!("{label}: unsupported credential type {other:?}; only \"https\" is accepted")
+            }
+        };
         let credential = Credential {
             schema_version: SCHEMA_VERSION,
             name: entry.name,
-            kind: entry.kind,
+            kind,
             user_id: entry.user_id,
             user_name: entry.user_name,
             fake_cred,
@@ -211,7 +131,10 @@ fn plan(existing: &CredentialSet, seed: SeedFile) -> Result<Plan> {
     }
     merged.validate().context("merged credential set")?;
 
-    Ok(Plan { new, skipped })
+    Ok(Plan {
+        new,
+        skipped: planned.skipped.len(),
+    })
 }
 
 fn allocate_key(
@@ -233,7 +156,7 @@ mod tests {
     use super::*;
 
     fn parse(json: &str) -> SeedFile {
-        serde_json::from_str(json).expect("valid seed json")
+        credential_seed::parse(json.as_bytes()).expect("valid seed json")
     }
 
     fn credential(name: &str, fake_cred: &str) -> Credential {
@@ -278,7 +201,7 @@ mod tests {
                 ]
             }"#,
         );
-        let plan = plan(&existing, seed).expect("plan");
+        let plan = build_plan(&existing, seed).expect("plan");
         assert_eq!(plan.skipped, 1);
         assert_eq!(plan.new.len(), 1);
         assert_eq!(plan.new[0].name, "anthropic-prod");
@@ -298,7 +221,7 @@ mod tests {
                 ]
             }"#,
         );
-        let err = plan(&CredentialSet::new(), seed).unwrap_err();
+        let err = build_plan(&CredentialSet::new(), seed).unwrap_err();
         assert!(err.to_string().contains("duplicate name"));
     }
 
@@ -314,7 +237,7 @@ mod tests {
                 ]
             }}"#
         ));
-        let plan = plan(&CredentialSet::new(), seed).expect("plan");
+        let plan = build_plan(&CredentialSet::new(), seed).expect("plan");
         assert_eq!(plan.new[0].fake_cred, fake);
     }
 
@@ -332,7 +255,7 @@ mod tests {
                 ]
             }}"#
         ));
-        let err = plan(&existing, seed).unwrap_err();
+        let err = build_plan(&existing, seed).unwrap_err();
         assert!(err.to_string().contains("collides"));
     }
 
@@ -347,7 +270,7 @@ mod tests {
                 ]
             }"#,
         );
-        assert!(plan(&CredentialSet::new(), seed).is_err());
+        assert!(build_plan(&CredentialSet::new(), seed).is_err());
     }
 
     #[test]
@@ -361,32 +284,20 @@ mod tests {
                 ]
             }"#,
         );
-        assert!(plan(&CredentialSet::new(), seed).is_err());
+        assert!(build_plan(&CredentialSet::new(), seed).is_err());
     }
 
     #[test]
-    fn missing_file_is_skipped() {
-        let path =
-            std::env::temp_dir().join(format!("cvproxyd-bootstrap-missing-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        assert!(read_seed_file(&path).expect("missing is ok").is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn file_permissions_are_enforced() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path =
-            std::env::temp_dir().join(format!("cvproxyd-bootstrap-perm-{}", std::process::id()));
-        std::fs::write(&path, b"{}").expect("write");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        assert!(read_seed_file(&path).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        assert_eq!(
-            read_seed_file(&path).expect("0600 is ok"),
-            Some(b"{}".to_vec())
+    fn rejects_non_https_type() {
+        let seed = parse(
+            r#"{
+                "schema_version": 1,
+                "credentials": [
+                    {"name": "a", "type": "http", "real_cred": "x",
+                     "allowed_hosts": ["a.com"]}
+                ]
+            }"#,
         );
-        let _ = std::fs::remove_file(&path);
+        assert!(build_plan(&CredentialSet::new(), seed).is_err());
     }
 }

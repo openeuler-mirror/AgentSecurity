@@ -8,6 +8,7 @@ anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 ca-key = { path = "../ca-key" }
+credential-seed = { path = "../credential-seed" }
 clap = { version = "4", features = ["derive", "env"] }
 globset = "0.4"
 http-body-util = "0.1"
@@ -19,6 +20,7 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
+x509-parser = "0.16"
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }

@@ -1,9 +1,9 @@
 {
   "backend": "sg",
   "backend_config": {
-    "python": "/opt/cvstore/venv/bin/python",
-    "script": "/opt/cvstore/lib/sgvaultd.py",
-    "data_dir": "/var/lib/cvstore/vault",
+    "python": "/usr/bin/python3.11",
+    "script": "/opt/credsvault/current/lib/sgvaultd.py",
+    "data_dir": "/var/lib/cvstore/vault-sg",
     "ready_timeout_ms": 30000,
     "request_timeout_ms": 60000,
     "vault_config": {
@@ -11,7 +11,7 @@
         "endpoints": [
           "http://127.0.0.1:32379"
         ],
-        "namespace": "credsvault",
+        "namespace": "credsvault-sg",
         "node_id": "node-a",
         "fetch_timeout": 30,
         "dial_timeout": 5,
