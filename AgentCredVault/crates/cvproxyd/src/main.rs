@@ -34,7 +34,7 @@ enum Command {
     /// Normal exit removes the rules itself, and a hard kill is cleaned up by
     /// the process reaper. This command is the manual recovery path for
     /// leftover rules; capture is fail-open while no daemon is running.
-    UninstallCapture,
+    UninstallCapture(RunArgs),
 }
 
 /// The only bootstrap input on the command line is the config file path.
@@ -66,8 +66,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Run(args) => run_daemon(args),
-        Command::UninstallCapture => {
-            let _lock = capture::lock().context("lock capture rules")?;
+        Command::UninstallCapture(args) => {
+            let settings = args.settings()?;
+            let _lock = capture::lock(&lock_path(&settings, "capture.lock"))
+                .context("lock capture rules")?;
             capture::uninstall(&Iptables).context("uninstall netfilter capture rules")?;
             eprintln!("cvproxyd: capture rules removed");
             Ok(())
@@ -81,9 +83,9 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // Bootstrap parameters are resolved before the lock and before the vault is
     // touched: a bad config file must fail without side effects.
     let settings = args.settings()?;
-    // One daemon per machine: the lock file is fixed, not derived from any
-    // per-deployment path.
-    let _lock = DaemonLock::acquire(Path::new(DEFAULT_LOCK_FILE))?;
+    // The daemon lock lives next to the management socket, so relocating the
+    // runtime directory moves the socket and every lock file together.
+    let _lock = DaemonLock::acquire(&lock_path(&settings, "cvproxyd.lock"))?;
 
     let store = Arc::new(
         StoreClient::connect_with_retry(
@@ -164,7 +166,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // reaper. Declare it before the guard: Rust drops in reverse order, so the
     // guard removes the rules while the lock is still held.
     let _capture_lock = match capture_cfg {
-        Some(_) => Some(capture::lock().context("lock capture rules")?),
+        Some(_) => Some(
+            capture::lock(&lock_path(&settings, "capture.lock"))
+                .context("lock capture rules")?,
+        ),
         None => None,
     };
     let mut capture_guard = capture_cfg.map(|_| CaptureGuard::armed());
@@ -260,11 +265,13 @@ async fn shutdown_signal() {
     }
 }
 
-/// The daemon is unique per machine; this file is not derived from any
-/// per-deployment path.
-const DEFAULT_LOCK_FILE: &str = "/run/credsvault/cvproxyd.lock";
+/// Runtime lock files are derived from the management socket path, so a
+/// relocated runtime directory moves the socket and locks together.
+fn lock_path(settings: &Settings, name: &str) -> PathBuf {
+    settings.mgmt_socket.with_file_name(name)
+}
 
-/// `flock` on the global lock file; a second daemon exits before touching the
+/// `flock` on the daemon lock; a second daemon exits before touching the
 /// store.
 struct DaemonLock {
     _file: std::fs::File,

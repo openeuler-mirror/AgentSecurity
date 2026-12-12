@@ -11,19 +11,24 @@ User=root
 Group=root
 WorkingDirectory=/
 UMask=0077
-ExecStartPre=/usr/bin/install -d -o root -g root -m 0700 __CREDSVAULT_DATA__/vault-sg
-ExecStart=__CREDSVAULT_CURRENT__/bin/cvstore run --socket /run/cvstore/store.sock --config __CREDSVAULT_ETC__/cvstore.json
+ExecStartPre=/usr/bin/install -d -o root -g root -m 0700 __DATA__/vault-sg
+ExecStart=__EXEC__/bin/cvstore run --socket __RUN__/store.sock --config __CONFIG__/cvstore.json
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
-RuntimeDirectory=cvstore
+# Shared with cvproxyd.service: one runtime directory holds store.sock and
+# mgmt.sock. Preserve it across restarts so restarting cvstore never unlinks
+# the live management socket. systemd creates RuntimeDirectory under /run, so
+# RUN_NAME is __RUN__ relative to /run.
+RuntimeDirectory=__RUN_NAME__
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=__CREDSVAULT_DATA__
+ReadWritePaths=__DATA__
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]

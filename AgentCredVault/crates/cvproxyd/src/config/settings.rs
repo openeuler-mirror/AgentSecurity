@@ -28,7 +28,7 @@ use serde::Deserialize;
 
 use super::capture::{CaptureConfig, CaptureFileConfig};
 
-pub const DEFAULT_STORE_SOCKET: &str = "/run/cvstore/store.sock";
+pub const DEFAULT_STORE_SOCKET: &str = "/run/credsvault/store.sock";
 pub const DEFAULT_MGMT_SOCKET: &str = "/run/credsvault/mgmt.sock";
 pub const DEFAULT_STORE_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/credsvault/cvproxyd.json";
@@ -105,13 +105,28 @@ impl Settings {
             ),
             None => None,
         };
+        let store_socket = file
+            .store_socket
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_SOCKET));
+        let mgmt_socket = file
+            .mgmt_socket
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MGMT_SOCKET));
+        // The management socket also anchors the runtime lock files, so a
+        // relative path would put them in the process working directory.
+        for (field, path) in [
+            ("store_socket", store_socket.as_path()),
+            ("mgmt_socket", mgmt_socket.as_path()),
+        ] {
+            if !path.is_absolute() {
+                anyhow::bail!("{field} must be an absolute path: {}", path.display());
+            }
+        }
+        if store_socket == mgmt_socket {
+            anyhow::bail!("store_socket and mgmt_socket must differ");
+        }
         Ok(Settings {
-            store_socket: file
-                .store_socket
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_SOCKET)),
-            mgmt_socket: file
-                .mgmt_socket
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_MGMT_SOCKET)),
+            store_socket,
+            mgmt_socket,
             store_wait_ms: file.store_wait_ms.unwrap_or(DEFAULT_STORE_WAIT_MS),
             upstream_ca: file.upstream_ca,
             ca_cert_file,

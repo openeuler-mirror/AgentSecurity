@@ -370,8 +370,8 @@ SQLite/etcd/连接错误       → UNAVAILABLE
 }
 ```
 
-完整字段（TLS、节点身份、超时等）见
-`config/cvstore.sg.example.json`。
+完整字段（含占位符）见
+`config/cvstore.sg.template.json`。
 
 ### 7.5 后端切换限制
 
@@ -389,4 +389,4 @@ SQLite/etcd/连接错误       → UNAVAILABLE
 | SDF 后端 | `crates/cvstore/src/backend/sdf.rs`、`crates/cvstore/src/backend/sdf/` |
 | SG 后端 | `crates/cvstore/src/backend/sg.rs` |
 | SG Python 桥 | `crates/cvstore/scripts/sgvaultd.py` |
-| 配置示例 | `config/cvstore.sg.example.json`、`config/cvstore.etcd.example.json` |
+| 配置模板 | `config/cvstore.sg.template.json` |

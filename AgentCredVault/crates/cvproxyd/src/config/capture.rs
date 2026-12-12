@@ -201,7 +201,7 @@ impl CaptureRule {
         let interface = validate_interface(&config.interface)
             .with_context(|| context("interface", &config.interface))?;
         let (subnet, network) =
-            parse_subnet(&config.subnet).with_context(|| context("subnet", &config.subnet))?;
+            parse_subnet(&config.subnet, 8).with_context(|| context("subnet", &config.subnet))?;
 
         let (mode, gateway) = match config.mode {
             CaptureModeFile::Redirect => {
@@ -247,7 +247,7 @@ impl CaptureRule {
         let mut skip_dest_cidrs = Vec::with_capacity(config.skip_dest_cidrs.len());
         for value in &config.skip_dest_cidrs {
             let (canonical, _) =
-                parse_subnet(value).with_context(|| context("skip_dest_cidrs", value))?;
+                parse_subnet(value, 1).with_context(|| context("skip_dest_cidrs", value))?;
             skip_dest_cidrs.push(canonical);
         }
         skip_dest_cidrs.sort();
@@ -304,7 +304,7 @@ fn validate_interface(interface: &str) -> Result<String> {
     Ok(interface.to_string())
 }
 
-fn parse_subnet(value: &str) -> Result<(String, Ipv4Cidr)> {
+fn parse_subnet(value: &str, min_prefix: u8) -> Result<(String, Ipv4Cidr)> {
     let (addr, prefix) = value
         .split_once('/')
         .with_context(|| format!("{value:?}: expected address/prefix"))?;
@@ -314,8 +314,8 @@ fn parse_subnet(value: &str) -> Result<(String, Ipv4Cidr)> {
     let prefix: u8 = prefix
         .parse()
         .with_context(|| format!("{value:?}: invalid prefix length"))?;
-    if !(8..=32).contains(&prefix) {
-        bail!("{value:?}: prefix length must be 8..=32");
+    if !(min_prefix..=32).contains(&prefix) {
+        bail!("{value:?}: prefix length must be {min_prefix}..=32");
     }
     let mask = prefix_mask(prefix);
     let bits = u32::from(addr);
@@ -509,6 +509,39 @@ mod tests {
             config.rules()[0].skip_dest_cidrs(),
             &["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()]
         );
+    }
+
+    #[test]
+    fn skip_dest_cidrs_accept_short_prefixes() {
+        // The ACL drops multicast/reserved destinations with /4 rules; the skip
+        // list mirrors them so DNAT never hides those addresses from the ACL.
+        let config = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"gvisor","interface":"sandbox0","subnet":"10.88.0.0/22","mode":"dnat","gateway":"10.88.0.1","skip_dest_cidrs":["224.0.0.0/4","240.0.0.0/4"]}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.rules()[0].skip_dest_cidrs(),
+            &["224.0.0.0/4".to_string(), "240.0.0.0/4".to_string()]
+        );
+    }
+
+    #[test]
+    fn subnet_still_requires_a_prefix_of_at_least_eight() {
+        let err = CaptureConfig::from_file(
+            rules(
+                r#"{"rules":[
+                    {"name":"gvisor","interface":"sandbox0","subnet":"10.0.0.0/4","mode":"dnat","gateway":"10.0.0.1"}
+                ]}"#,
+            ),
+            listen(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("prefix length must be 8..=32"));
     }
 
     #[test]

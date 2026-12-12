@@ -294,7 +294,7 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 
 ##### 4.1.2.1 凭据接口（store.sock）
 
-`/run/cvstore/store.sock`：AF_UNIX `SOCK_STREAM`。socket 属主与属组为 `root:root`，socket 权限为 `0600`，父目录 `/run/cvstore` 权限为 `0750 root:root`。`cvstore` 在 `accept` 后以 `SO_PEERCRED` 校验对端 uid，要求对端 uid 等于 `cvstore` 进程 uid。
+`/run/credsvault/store.sock`：AF_UNIX `SOCK_STREAM`。socket 属主与属组为 `root:root`，socket 权限为 `0600`，父目录 `/run/credsvault` 权限为 `0750 root:root`。`cvstore` 在 `accept` 后以 `SO_PEERCRED` 校验对端 uid，要求对端 uid 等于 `cvstore` 进程 uid。
 
 **接口列表**
 
@@ -643,7 +643,7 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 
 - **systemd**：使用 `config/systemd/cvstore.service.tmpl` 和
   `cvproxyd.service.tmpl`，按部署路径渲染后安装；
-  `ExecStopPost=-... cvproxyd uninstall-capture` 负责 SIGKILL/OOM 后的规则清理。
+  `ExecStopPost=-... cvproxyd uninstall-capture --config /etc/credsvault/cvproxyd.json` 负责 SIGKILL/OOM 后的规则清理。
 - **非 systemd**：由 `credsvault-supervisor.sh` 统一拉起和维护：
   `up` 以 nohup 启动监督进程，依次启动 `cvstore`、等待 `store.sock`、启动 `cvproxyd`；
   任一进程异常退出后按退避重启（连续失败 5 次后放弃）。
@@ -665,6 +665,9 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 - 每个用户当前有两个沙箱：bwrap 沙箱（进程级，运行 agent）与 gVisor 工具沙箱（runsc/sandboxd，执行工具）；
 - 两类沙箱的出站 HTTP/HTTPS 都在本方案范围内：bwrap 通过独立 netns + `jwbH*` veth，gVisor 通过 `sandbox0` 网桥 + tap；
 - bwrap 由 jiuwenbox 管理，gVisor 由 ADX/sandboxd 管理；cvproxyd 只负责把匹配的 80/443 流量交给代理，不接管两者的转发、过滤或源 NAT。
+
+完整的 OpenJiuwen 场景适配方案见
+[`openjiuwen-credvault-integration.md`](./openjiuwen-credvault-integration.md)。
 
 ### 5.2 透明捕获机制适配
 
