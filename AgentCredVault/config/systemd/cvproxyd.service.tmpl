@@ -11,13 +11,16 @@ User=root
 Group=root
 WorkingDirectory=/
 UMask=0077
-ExecStart=__CREDSVAULT_CURRENT__/bin/cvproxyd run --config __CREDSVAULT_ETC__/cvproxyd.json
-ExecStopPost=-__CREDSVAULT_CURRENT__/bin/cvproxyd uninstall-capture
+ExecStart=__EXEC__/bin/cvproxyd run --config __CONFIG__/cvproxyd.json
+ExecStopPost=-__EXEC__/bin/cvproxyd uninstall-capture --config __CONFIG__/cvproxyd.json
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
-RuntimeDirectory=credsvault
+# systemd creates RuntimeDirectory under /run, so this is __RUN__
+# relative to /run.
+RuntimeDirectory=__RUN_NAME__
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 LogsDirectory=credsvault
 LogsDirectoryMode=0700
 LimitNOFILE=65536

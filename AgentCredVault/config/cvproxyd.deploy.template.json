@@ -1,10 +1,10 @@
 {
-  "store_socket": "/run/cvstore/store.sock",
-  "mgmt_socket": "/run/credsvault/mgmt.sock",
+  "store_socket": "__RUN__/store.sock",
+  "mgmt_socket": "__RUN__/mgmt.sock",
   "listen_transparent": "0.0.0.0:4100",
-  "ca_cert_file": "__CREDSVAULT_ETC__/tls/ca.crt",
-  "ca_key_file": "__CREDSVAULT_ETC__/tls/ca.key",
-  "bootstrap_credentials_file": "__CREDSVAULT_ETC__/credentials.seed.json",
+  "ca_cert_file": "__CONFIG__/tls/ca.crt",
+  "ca_key_file": "__CONFIG__/tls/ca.key",
+  "bootstrap_credentials_file": "__CONFIG__/credentials.seed.json",
   "capture": {
     "rules": [
       {
@@ -20,9 +20,9 @@
       {
         "name": "gvisor",
         "interface": "sandbox0",
-        "subnet": "__CREDSVAULT_GVISOR_SUBNET__",
+        "subnet": "__GVISOR_SUBNET__",
         "mode": "dnat",
-        "gateway": "__CREDSVAULT_GVISOR_GATEWAY__",
+        "gateway": "__GVISOR_GATEWAY__",
         "ports": [
           80,
           443

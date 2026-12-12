@@ -23,7 +23,7 @@
 #   --run-dir DIR        default /run/credsvault
 #   --log-dir DIR        default /var/log/credsvault
 #   --data-dir DIR       default /var/lib/cvstore (SG vault lives in vault-sg/)
-#   --store-socket PATH  default /run/cvstore/store.sock
+#   --store-socket PATH  default /run/credsvault/store.sock
 #   --mgmt-socket PATH   default /run/credsvault/mgmt.sock
 #   --store-config FILE  default <config-dir>/cvstore.json
 #   --proxy-config FILE  default <config-dir>/cvproxyd.json
@@ -38,7 +38,7 @@ CONFIG_DIR="${CREDSVAULT_CONFIG_DIR:-/etc/credsvault}"
 RUN_DIR="${CREDSVAULT_RUN_DIR:-/run/credsvault}"
 LOG_DIR="${CREDSVAULT_LOG_DIR:-/var/log/credsvault}"
 DATA_DIR="${CREDSVAULT_DATA_DIR:-/var/lib/cvstore}"
-STORE_SOCKET="${CREDSVAULT_STORE_SOCKET:-/run/cvstore/store.sock}"
+STORE_SOCKET="${CREDSVAULT_STORE_SOCKET:-/run/credsvault/store.sock}"
 MGMT_SOCKET="${CREDSVAULT_MGMT_SOCKET:-/run/credsvault/mgmt.sock}"
 STORE_CONFIG="${CREDSVAULT_STORE_CONFIG:-}"
 PROXY_CONFIG="${CREDSVAULT_PROXY_CONFIG:-}"
@@ -185,7 +185,11 @@ stop_pidfile() {
 
 uninstall_capture() {
     if [ -x "${BIN_DIR}/cvproxyd" ]; then
-        "${BIN_DIR}/cvproxyd" uninstall-capture >/dev/null 2>&1 || true
+        if [ -n "${PROXY_CONFIG:-}" ] && [ -r "${PROXY_CONFIG}" ]; then
+            "${BIN_DIR}/cvproxyd" uninstall-capture --config "$PROXY_CONFIG" >/dev/null 2>&1 || true
+        else
+            "${BIN_DIR}/cvproxyd" uninstall-capture >/dev/null 2>&1 || true
+        fi
     fi
 }
 

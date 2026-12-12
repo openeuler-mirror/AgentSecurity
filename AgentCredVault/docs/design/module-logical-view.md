@@ -616,7 +616,7 @@ sequenceDiagram
    - `clap` 启用了 `env` feature，但没有 `#[arg(env = ...)]`。
 
 3. **socket 权限已对齐**
-   `server::run` 把 socket 设置为 `0600`，与设计文档一致；父目录 `/run/cvstore` 由
+   `server::run` 把 socket 设置为 `0600`，与设计文档一致；父目录 `/run/credsvault` 由
    systemd `RuntimeDirectoryMode=0750` 创建。
 
 4. **`allow_uid` 默认总是 `Some`**

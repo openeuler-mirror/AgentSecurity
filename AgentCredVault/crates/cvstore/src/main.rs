@@ -1,6 +1,6 @@
 //! cvstore binary: `cvstore run`.
 //!
-//! Defaults: `/run/cvstore/store.sock` and a data directory owned by the
+//! Defaults: `/run/credsvault/store.sock` and a data directory owned by the
 //! vault uid. Runtime behavior comes from CLI flags and the `--config` file;
 //! cvstore does not consult environment variables.
 
@@ -51,7 +51,7 @@ enum Command {
 #[derive(clap::Args)]
 struct RunArgs {
     /// AF_UNIX socket to bind.
-    #[arg(long, default_value = "/run/cvstore/store.sock")]
+    #[arg(long, default_value = "/run/credsvault/store.sock")]
     socket: PathBuf,
     /// Peer uid accepted on the socket. Defaults to the uid running cvstore.
     #[arg(long)]

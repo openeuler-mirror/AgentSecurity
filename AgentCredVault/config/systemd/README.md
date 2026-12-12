@@ -9,8 +9,10 @@ Two units:
 
 For deployments that install into a versioned release directory, the RPM
 also ships `config/systemd/*.service.tmpl`; those are the same units with
-`__CREDSVAULT_CURRENT__`, `__CREDSVAULT_ETC__` and `__CREDSVAULT_DATA__`
-placeholders for the deployment layer to render.
+`__EXEC__`, `__CONFIG__`, `__RUN__`,
+`__RUN_NAME__` and `__DATA__` placeholders for the
+deployment layer to render. `RUN_NAME` is `RUN` relative to `/run`, because
+systemd creates `RuntimeDirectory` under `/run`.
 
 They assume the following path layout:
 
@@ -19,11 +21,11 @@ They assume the following path layout:
 | `/opt/credsvault/bin/` | binaries |
 | `/var/lib/cvstore/vault-sg/` | SG-backend encrypted Vault |
 | `/var/lib/cvstore/data/` | legacy file-backend records, not used by SG |
-| `/run/cvstore/store.sock` | cvstore CSIP socket |
+| `/run/credsvault/store.sock` | cvstore CSIP socket |
 | `/etc/credsvault/cvproxyd.json` | cvproxyd bootstrap config |
 | `/etc/credsvault/cvstore.json` | cvstore backend config (`sg`) |
 | `/etc/credsvault/tls/ca.crt`, `ca.key`, `1.bin`, `/var/lib/credsvault/2.bin` | MITM CA (wrapped key + shards) |
-| `/run/credsvault/`, `/var/log/credsvault/` | cvproxyd sockets and audit log |
+| `/run/credsvault/`, `/var/log/credsvault/` | CredsVault sockets and audit log |
 
 The backend is selected at **runtime** by `/etc/credsvault/cvstore.json`.
 All backends are compiled into the same `cvstore` binary; there are no
@@ -72,8 +74,9 @@ Defaults: ECDSA P-256 / SHA-256, 10-year validity, CN
 `--oldkey` are available. `ca.pem` is the certificate to distribute to
 agents/guests; the private key stays at 0600.
 
-`cvproxyd` needs `/etc/credsvault/cvproxyd.json` and the CA files. Create the
-config from `config/cvproxyd.deploy.json` and provision the CA files yourself.
+`cvproxyd` needs `/etc/credsvault/cvproxyd.json` and the CA files. Render
+`config/cvproxyd.deploy.template.json` (replace the `__*` and gVisor
+placeholders) and provision the CA files yourself.
 
 ## 2. Install and start
 
@@ -82,9 +85,11 @@ deployment paths before installing:
 
 ```bash
 render_unit() {
-    sed -e 's|__CREDSVAULT_CURRENT__|/opt/credsvault|g' \
-        -e 's|__CREDSVAULT_ETC__|/etc/credsvault|g' \
-        -e 's|__CREDSVAULT_DATA__|/var/lib/cvstore|g' "$1"
+    sed -e 's|__EXEC__|/opt/credsvault|g' \
+        -e 's|__CONFIG__|/etc/credsvault|g' \
+        -e 's|__RUN__|/run/credsvault|g' \
+        -e 's|__RUN_NAME__|credsvault|g' \
+        -e 's|__DATA__|/var/lib/cvstore|g' "$1"
 }
 render_unit config/systemd/cvstore.service.tmpl  | sudo tee /etc/systemd/system/cvstore.service  >/dev/null
 render_unit config/systemd/cvproxyd.service.tmpl | sudo tee /etc/systemd/system/cvproxyd.service >/dev/null
@@ -105,14 +110,14 @@ management/write path fails.
 systemctl status cvstore.service cvproxyd.service
 journalctl -u cvstore.service -f
 journalctl -u cvproxyd.service -f
-test -S /run/cvstore/store.sock && echo store-ok
+test -S /run/credsvault/store.sock && echo store-ok
 test -S /run/credsvault/mgmt.sock && echo mgmt-ok
 ```
 
 Expected cvstore log:
 
 ```text
-cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend ready)
+cvstore: listening on /run/credsvault/store.sock (allow_uid=Some(0), data backend ready)
 ```
 
 ## 4. SG backend setup (formal deployment)
@@ -129,10 +134,9 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
    `backend_config.uid` / `backend_config.gid`; omitted values keep the child
    at cvstore's uid.
 
-2. Install the SG config and its etcd node identity:
+2. Install the etcd node identity:
 
    ```bash
-   sudo install -m 0600 config/cvstore.sg.example.json /etc/credsvault/cvstore.json
    sudo install -d -o root -g root -m 0700 /etc/credsvault/etcd
    # /etc/credsvault/etcd/node.crt, node.key, node-ca.pem: ECDSA P-256
    ```
@@ -142,10 +146,10 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
    reusing a namespace that still holds mint/handover state can make
    `Vault.open` hang.
 
-3. Install `config/cvstore.sg.example.json` as
-   `/etc/credsvault/cvstore.json` (mode 0600) and adjust the paths and etcd
-   settings. The unit expects this file to exist; a missing config makes
-   `cvstore` fail closed.
+3. Generate `/etc/credsvault/cvstore.json` from
+   `config/cvstore.sg.template.json` (mode 0600), replacing its placeholders
+   with the current paths and etcd settings. The unit expects this file to exist;
+   a missing config makes `cvstore` fail closed.
 
    The two backends use different data sets (`data/` vs `vault-sg/`) and
    switching does not migrate automatically; there is no migration tool.
@@ -162,7 +166,7 @@ cvstore: listening on /run/cvstore/store.sock (allow_uid=Some(0), data backend r
 ```
 
 The seed file is a separate 0600 root-owned document (a template lives at
-`config/credentials.seed.example.json`):
+`config/creds.seed.example.json`):
 
 ```json
 {
@@ -224,9 +228,11 @@ allows reading it from `/etc`.
   `ca_cert_file` / `ca_key_file`. The legacy inline-CA fallback has been
   removed.
 - **Capture cleanup.** `cvproxyd` removes its netfilter rules on normal exit,
-  but a SIGKILL/OOM bypasses that; `ExecStopPost=-... uninstall-capture` is the
-  safety net. The leading `-` prevents a cleanup failure from marking a
-  successful stop as failed.
+  but a SIGKILL/OOM bypasses that;
+  `ExecStopPost=-... uninstall-capture --config /etc/credsvault/cvproxyd.json`
+  is the safety net. The leading `-` prevents a cleanup failure from marking a
+  successful stop as failed. `capture.lock` and `cvproxyd.lock` are placed next
+  to `mgmt_socket`, so moving the runtime directory moves the locks with it.
 - **Root is required in V1.** `cvstore` needs root because `FsApi::open`
   requires the data root to be owned by the service uid; `cvproxyd` needs root
   for the transparent listener and iptables.

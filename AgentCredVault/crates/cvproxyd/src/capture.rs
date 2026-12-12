@@ -71,9 +71,10 @@ pub struct CaptureLock {
     _file: File,
 }
 
-pub fn lock() -> Result<CaptureLock> {
-    const PATH: &str = "/run/credsvault/capture.lock";
-    let path = Path::new(PATH);
+/// `path` is the lock file to use. Callers derive it from the management
+/// socket path, so a relocated runtime directory keeps socket and lock files
+/// together.
+pub fn lock(path: &Path) -> Result<CaptureLock> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -83,12 +84,13 @@ pub fn lock() -> Result<CaptureLock> {
         .create(true)
         .truncate(false)
         .open(path)
-        .with_context(|| format!("open {PATH}"))?;
+        .with_context(|| format!("open {}", path.display()))?;
     // Blocking lock: a starting daemon waits for a previous instance (or a
     // running uninstall) instead of racing it.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("flock {PATH}"));
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("flock {}", path.display()));
     }
     Ok(CaptureLock { _file: file })
 }
