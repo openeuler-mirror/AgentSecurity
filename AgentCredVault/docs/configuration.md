@@ -12,7 +12,7 @@
 | cvproxyd 启动配置 | `/etc/credsvault/cvproxyd.json` | socket、CA、监听地址、capture、seed |
 | 凭据 seed | `/etc/credsvault/credentials.seed.json` | 可选，启动时补充缺失凭据 |
 | MITM CA | `/etc/credsvault/tls/` | 为 HTTPS 透明代理签发叶子证书的本地 CA |
-| systemd unit | `config/systemd/*.tmpl` | 部署模板 |
+| systemd unit | `config/systemd/*.tmpl` | 部署模板，说明见 [`systemd-deployment.md`](./systemd-deployment.md) |
 
 配置示例：
 
@@ -58,7 +58,7 @@ config/creds.seed.example.json
   "backend": "sg",
   "backend_config": {
     "python": "/usr/bin/python3.11",
-    "script": "/opt/credsvault/current/lib/sgvaultd.py",
+    "script": "/opt/credsvault/lib/sgvaultd.py",
     "data_dir": "/var/lib/cvstore/vault-sg",
     "vault_config": {
       "etcd": {
@@ -79,6 +79,7 @@ config/creds.seed.example.json
   "store_socket": "/run/credsvault/store.sock",
   "mgmt_socket": "/run/credsvault/mgmt.sock",
   "store_wait_ms": 10000,
+  "credential_refresh_ms": 10000,
   "mgmt_max_body": 1048576,
   "listen_transparent": "0.0.0.0:4100",
   "upstream_ca": null,
@@ -120,6 +121,7 @@ config/creds.seed.example.json
 | `store_socket` | `/run/credsvault/store.sock` | cvstore CSIP socket |
 | `mgmt_socket` | `/run/credsvault/mgmt.sock` | 管理面 socket |
 | `store_wait_ms` | `10000` | 启动时等待 store socket 的时间 |
+| `credential_refresh_ms` | `10000` | 周期性从 cvstore 重读全部凭据的间隔；`0` 表示只在启动时加载。用于感知其他节点/进程写入的凭据 |
 | `mgmt_max_body` | `1048576` | 管理面请求体上限 |
 | `listen_transparent` | `0.0.0.0:4100` | 透明代理监听地址 |
 | `upstream_ca` | 无 | 测试/演示用额外上游信任根 |
@@ -193,20 +195,8 @@ cvctl ca --out-dir /etc/credsvault/tls
 
 ## 4. systemd
 
-systemd 模板：
-
-```text
-config/systemd/cvstore.service.tmpl
-config/systemd/cvproxyd.service.tmpl
-```
-
-非 systemd：
-
-```bash
-scripts/credsvault-supervisor.sh up
-scripts/credsvault-supervisor.sh status
-scripts/credsvault-supervisor.sh down
-```
+unit 模板放在 `config/systemd/`。渲染、安装、启动和验证步骤见
+[`systemd-deployment.md`](./systemd-deployment.md)。
 
 ## 5. 配置校验
 

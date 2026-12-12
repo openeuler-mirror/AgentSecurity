@@ -438,8 +438,10 @@ fn spawn_and_hello(cfg: &SgConfig, slot: &Arc<Mutex<Option<UnixStream>>>) -> Res
     let gid = cfg.gid;
 
     let mut command = Command::new(&cfg.python);
+    // 不用 -I：openEuler 的 site.py 只在用户站点可用时把 /usr/local 加入
+    // PREFIXES，隔离模式会让 pip 安装的 security_gateway 等包不可见。
+    // 环境隔离由下面的 env_clear() + 最小 PATH 保证。
     command
-        .arg("-I")
         .arg(&cfg.script)
         .arg("--data-dir")
         .arg(&cfg.data_dir);

@@ -149,6 +149,52 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let rt = Runtime::build(credentials, settings.upstream_ca.clone()).context("build runtime")?;
     let shared = credential::shared(rt);
 
+    // Credentials can change outside this process: another node writing the
+    // shared etcd authority, or another local process. Pull them periodically
+    // and swap the snapshot atomically so the data plane never blocks on the
+    // vault. A failed refresh keeps the last known-good snapshot.
+    if settings.credential_refresh_ms > 0 {
+        let store = store.clone();
+        let shared = shared.clone();
+        let every = std::time::Duration::from_millis(settings.credential_refresh_ms);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick completes immediately; startup already loaded.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match credential::load_credentials(&store).await {
+                    Ok(fresh) => {
+                        let current = credential::snapshot(&shared).await;
+                        if current.credentials == fresh {
+                            continue;
+                        }
+                        let next = match current.with_credentials(fresh) {
+                            Ok(next) => next,
+                            Err(e) => {
+                                eprintln!("cvproxyd: credential refresh rejected: {e:#}");
+                                continue;
+                            }
+                        };
+                        // A management write may have published a newer
+                        // snapshot while this reload was in flight; only
+                        // replace the exact snapshot we compared against.
+                        let mut guard = shared.write().await;
+                        if guard.credentials == current.credentials {
+                            *guard = std::sync::Arc::new(next);
+                            eprintln!(
+                                "cvproxyd: refreshed {} credential(s) from the vault",
+                                guard.credentials.len()
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("cvproxyd: credential refresh failed: {e:#}"),
+                }
+            }
+        });
+    }
+
     let ctx = Ctx::new(shared.clone(), store.clone(), listen.to_string());
     // Bind before capture installation: a daemon without a management plane
     // must fail to start, not keep serving. The accept loop then runs as a
@@ -167,8 +213,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     // guard removes the rules while the lock is still held.
     let _capture_lock = match capture_cfg {
         Some(_) => Some(
-            capture::lock(&lock_path(&settings, "capture.lock"))
-                .context("lock capture rules")?,
+            capture::lock(&lock_path(&settings, "capture.lock")).context("lock capture rules")?,
         ),
         None => None,
     };

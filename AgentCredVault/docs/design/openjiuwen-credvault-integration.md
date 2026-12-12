@@ -145,7 +145,7 @@ profile 注意：
 安装阶段调用：
 
 ```bash
-/opt/credsvault/current/bin/cvctl ca --out-dir /etc/credsvault/tls
+/opt/credsvault/bin/cvctl ca --out-dir /etc/credsvault/tls
 ```
 
 默认 ECDSA P-256 + SHA-256。CA 已存在时默认拒绝覆盖；需要重包裹时使用
@@ -230,13 +230,15 @@ credsvault_<version>_linux_<arch>/
 │   ├── credsvault-supervisor.sh
 │   └── generate-node-identity.sh
 ├── wheels/
-│   ├── security_gateway-*.whl
-│   ├── etcd3gw-2.1.0-py3-none-any.whl
+│   ├── openjiuwen_security-*.whl
 │   └── 其他依赖
-├── share/examples/
-│   ├── cvstore.sg.json
-│   ├── cvproxyd.deploy.json
-│   └── creds.seed.example.json
+├── config/
+│   ├── cvstore.sg.template.json
+│   ├── cvproxyd.deploy.template.json
+│   ├── creds.seed.example.json
+│   └── systemd/
+│       ├── cvstore.service.tmpl
+│       └── cvproxyd.service.tmpl
 ├── requirements.lock
 ├── manifest.json
 └── VERSION
@@ -246,14 +248,18 @@ credsvault_<version>_linux_<arch>/
 
 ```text
 /opt/credsvault/
-├── current -> releases/<version>
-└── releases/<version>/
-    ├── bin/
-    ├── lib/
-    ├── scripts/
-    └── wheels/
+├── bin/
+├── lib/
+├── scripts/
+└── wheels/
 
 /etc/credsvault/
+├── cvstore.sg.template.json
+├── cvproxyd.deploy.template.json
+├── creds.seed.example.json
+├── systemd/
+│   ├── cvstore.service.tmpl
+│   └── cvproxyd.service.tmpl
 ├── cvstore.json
 ├── cvproxyd.json
 ├── credentials.seed.json          # 可选
@@ -272,7 +278,7 @@ credsvault_<version>_linux_<arch>/
 /run/credsvault/mgmt.sock
 /run/credsvault/capture.lock
 /var/log/credsvault/audit.log
-/usr/local/bin/cvctl -> /opt/credsvault/current/bin/cvctl
+/usr/local/bin/cvctl -> /opt/credsvault/bin/cvctl
 ```
 
 ### 4.4 权限
@@ -338,17 +344,16 @@ jiuwenswarm
 
 ### 5.3 `credsvault_install`
 
-1. 校验并解包 `credsvault-<version>-linux-<arch>.tar.gz`；
-2. 校验 manifest/版本/架构/SHA256；
-3. 原子更新 `/opt/credsvault/current`；
-4. 安装 Python 依赖到 AgentOS Python；
-5. 创建 `/var/lib/cvstore/vault-sg`、`/etc/credsvault`、`tls`、`etcd`、
+1. 解包 `credsvault-<version>-linux-<arch>.tar.gz` 到临时目录；
+2. 替换 `/opt/credsvault` 程序目录；
+3. 安装 Python 依赖到 AgentOS Python；
+4. 创建 `/var/lib/cvstore/vault-sg`、`/etc/credsvault`、`tls`、`etcd`、
    `/var/log/credsvault`；
-6. 仅当缺失时生成 CA；
-7. 仅当缺失时生成 SG 节点身份；
-8. 从模板重新生成 `cvstore.json` 和 `cvproxyd.json`；
-9. 生成 systemd unit 或准备非 systemd supervisor；
-10. `systemctl daemon-reload`（systemd 场景）。
+5. 仅当缺失时生成 CA；
+6. 仅当缺失时生成 SG 节点身份；
+7. 从模板重新生成 `cvstore.json` 和 `cvproxyd.json`；
+8. 生成 systemd unit 或准备非 systemd supervisor；
+9. `systemctl daemon-reload`（systemd 场景）。
 
 ### 5.4 `credsvault_up`
 
@@ -385,7 +390,7 @@ health ok/degraded
 
 1. 停止并 disable 两个服务；
 2. 删除 unit 文件；
-3. 删除 `/opt/credsvault/releases/<version>`；
+3. 删除 `/opt/credsvault` 程序目录；
 4. 清理系统 trust 中的 CredVault CA；
 5. 默认保留：
 
@@ -521,7 +526,7 @@ etcd endpoints 从 AgentOS 部署配置的 `etcd_nodes` 生成：
 发布包不提供真实内容，只提供：
 
 ```text
-share/examples/creds.seed.example.json
+/etc/credsvault/creds.seed.example.json
 ```
 
 现场 seed 由管理员生成，0600 root。凭据创建、导入、轮换见
@@ -533,22 +538,18 @@ CredVault 使用 AgentOS Python，不创建独立 venv：
 
 ```text
 /usr/bin/python3.11
-/opt/credsvault/current/lib/sgvaultd.py
+/opt/credsvault/lib/sgvaultd.py
 ```
 
 依赖：
 
 ```text
-security-gateway==0.1.0
-etcd3gw==2.1.0
-futurist==3.5.0
-pbr==7.1.3
-debtcollector==3.2.0
-requests==2.34.2
-wrapt==2.2.2
-cryptography>=43
-PyYAML>=6
+openjiuwen-security==0.0.1b2
 ```
+
+`openjiuwen-security` 提供 `security_gateway` 及其 etcd HTTP 客户端；
+AgentOS Python 环境统一安装该依赖。其 etcd 客户端走 HTTP JSON gateway，
+不依赖 protobuf 3 或 grpcio。
 
 etcd3gw 走 HTTP JSON gateway，不依赖 protobuf 3 或 grpcio。
 
@@ -557,7 +558,7 @@ etcd3gw 走 HTTP JSON gateway，不依赖 protobuf 3 或 grpcio。
 ### 7.1 安装与启动
 
 - 断开外网，从 `AgentOS-Server.tgz` 执行 `agentos.sh install`；
-- 确认 `security_gateway`、`etcd3gw` 从 wheelhouse 安装成功；
+- 确认 `openjiuwen-security` 从 wheelhouse 安装成功；
 - `agentos.sh init` 后 etcd 可用；
 - `agentos.sh up` 后 cvstore/cvproxyd 运行，store.sock 和 mgmt.sock 存在。
 

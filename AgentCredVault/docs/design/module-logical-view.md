@@ -52,7 +52,7 @@ flowchart TB
 |---|---|---|---|
 | `cvctl → admin` | HTTP/1.1 + JSON over `mgmt.sock` | 管理命令入口 | 每个管理请求 |
 | `admin → credential` | `execute(&Ctx, &str, Value) -> CtlResult` | 把 HTTP 请求映射为管理用例 | 每个管理请求 |
-| `admin → trust` | `CaState::validate`；dump 时合并 CA 视图 | 校验 CA、组装 `config.ca`（私钥固定脱敏） | `/v1/validate`、`/v1/dump` |
+| `admin → trust` | `CaState::validate`；dump 时合并配置视图 | 校验 CA；组装 `config.listen_transparent` 与 `config.ca.cert_file/key_file` | `/v1/validate`、`/v1/dump` |
 | `admin → config` | `Settings`（类型） | `MgmtConfig::from_settings` 取 socket、body 上限 | 启动一次 |
 | `ingress → proxy` | `DataPlane::handle(stream, peer, orig)` | 每个已接受连接交给数据面；`ingress` 不持有 `Shared`/`Mitm` | 每个连接 |
 | `proxy → credential` | `snapshot(&Shared) -> Arc<Runtime>`；读 `Runtime` 字段；`matches_any`、`contains_anchor`、`DISCOVERY_ANCHORS` | 读取快照做凭据发现、Host 校验 | 每连接 / 每次上游发送 |
