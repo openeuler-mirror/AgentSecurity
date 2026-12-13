@@ -18,7 +18,7 @@
 #   whenever cvproxyd exits, including crashes and SIGKILL.
 #
 # Options:
-#   --bin-dir DIR        default /opt/credsvault/current/bin
+#   --bin-dir DIR        default /opt/credsvault/bin
 #   --config-dir DIR     default /etc/credsvault
 #   --run-dir DIR        default /run/credsvault
 #   --log-dir DIR        default /var/log/credsvault
@@ -33,7 +33,7 @@ set -u
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 
-BIN_DIR="${CREDSVAULT_BIN_DIR:-/opt/credsvault/current/bin}"
+BIN_DIR="${CREDSVAULT_BIN_DIR:-/opt/credsvault/bin}"
 CONFIG_DIR="${CREDSVAULT_CONFIG_DIR:-/etc/credsvault}"
 RUN_DIR="${CREDSVAULT_RUN_DIR:-/run/credsvault}"
 LOG_DIR="${CREDSVAULT_LOG_DIR:-/var/log/credsvault}"

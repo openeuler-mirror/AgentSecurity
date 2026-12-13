@@ -69,8 +69,6 @@ ca_generate() {
     local cvctl
     if [ -n "${CVCTL_BIN:-}" ]; then
         cvctl="$CVCTL_BIN"
-    elif [ -x /opt/credsvault/current/bin/cvctl ]; then
-        cvctl=/opt/credsvault/current/bin/cvctl
     elif [ -x /opt/credsvault/bin/cvctl ]; then
         cvctl=/opt/credsvault/bin/cvctl
     else

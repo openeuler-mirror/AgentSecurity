@@ -101,6 +101,7 @@ scripts/
 docs/
 ├── configuration.md
 ├── credential-management.md
+├── systemd-deployment.md
 └── design/
     ├── credsvault-design.md
     ├── openjiuwen-credvault-integration.md
@@ -150,6 +151,7 @@ supervisor，建议从 OpenJiuwen 集成文档开始。
 |---|---|
 | [系统设计](docs/design/credsvault-design.md) | 目标、需求、架构、接口、核心流程、部署方式 |
 | [配置说明](docs/configuration.md) | cvstore/cvproxyd/CA/seed/capture/systemd 配置与校验 |
+| [systemd 部署](docs/systemd-deployment.md) | cvstore/cvproxyd 的 unit 渲染、安装、启动与验证 |
 | [OpenJiuwen 兼容与安装配置](docs/design/openjiuwen-credvault-integration.md) | bwrap/gVisor 捕获、ACL、CA/节点身份、发布包、安装、配置 |
 | [凭据配置管理](docs/credential-management.md) | seed、`cvctl`、admin 接口、查询与常见错误 |
 | [存储后端设计](docs/design/cvstore-backend-design.md) | file / SDF / SG 后端契约、配置和选型 |

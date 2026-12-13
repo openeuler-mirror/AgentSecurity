@@ -31,6 +31,10 @@ use super::capture::{CaptureConfig, CaptureFileConfig};
 pub const DEFAULT_STORE_SOCKET: &str = "/run/credsvault/store.sock";
 pub const DEFAULT_MGMT_SOCKET: &str = "/run/credsvault/mgmt.sock";
 pub const DEFAULT_STORE_WAIT_MS: u64 = 10_000;
+/// Re-read the vault this often so credentials written elsewhere (another
+/// node, another process) reach the data plane without a restart. `0`
+/// disables the periodic refresh.
+pub const DEFAULT_CREDENTIAL_REFRESH_MS: u64 = 10_000;
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/credsvault/cvproxyd.json";
 pub const DEFAULT_MGMT_MAX_BODY: usize = 1024 * 1024;
 /// The only data-plane ingress: transparent TLS capture.
@@ -44,6 +48,10 @@ pub struct FileConfig {
     pub store_socket: Option<PathBuf>,
     pub mgmt_socket: Option<PathBuf>,
     pub store_wait_ms: Option<u64>,
+    /// How often the daemon re-reads every credential from cvstore. `0`
+    /// disables the refresh (startup load only). This is a pull-based
+    /// notification: cvstore does not push changes.
+    pub credential_refresh_ms: Option<u64>,
     /// Test/demo only: PEM added to the origin trust store. Production omits it
     /// and verification uses `webpki_roots` alone.
     pub upstream_ca: Option<PathBuf>,
@@ -75,6 +83,7 @@ pub struct Settings {
     pub store_socket: PathBuf,
     pub mgmt_socket: PathBuf,
     pub store_wait_ms: u64,
+    pub credential_refresh_ms: u64,
     pub upstream_ca: Option<PathBuf>,
     pub ca_cert_file: Option<PathBuf>,
     pub ca_key_file: Option<PathBuf>,
@@ -128,6 +137,9 @@ impl Settings {
             store_socket,
             mgmt_socket,
             store_wait_ms: file.store_wait_ms.unwrap_or(DEFAULT_STORE_WAIT_MS),
+            credential_refresh_ms: file
+                .credential_refresh_ms
+                .unwrap_or(DEFAULT_CREDENTIAL_REFRESH_MS),
             upstream_ca: file.upstream_ca,
             ca_cert_file,
             ca_key_file,
@@ -193,6 +205,20 @@ mod tests {
         let err = serde_json::from_str::<FileConfig>(r#"{"credentials": [{"name": "x"}]}"#)
             .expect_err("inline credentials must be rejected");
         assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn credential_refresh_defaults_to_ten_seconds() {
+        let settings = Settings::resolve(FileConfig::default()).expect("resolve");
+        assert_eq!(settings.credential_refresh_ms, 10_000);
+    }
+
+    #[test]
+    fn credential_refresh_can_be_disabled() {
+        let file: FileConfig =
+            serde_json::from_str(r#"{"credential_refresh_ms": 0}"#).expect("parse");
+        let settings = Settings::resolve(file).expect("resolve");
+        assert_eq!(settings.credential_refresh_ms, 0);
     }
 
     #[test]

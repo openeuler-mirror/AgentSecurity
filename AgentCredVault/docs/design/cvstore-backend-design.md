@@ -188,15 +188,14 @@ cvstore
     sgvaultd.py
        ├─ Vault.open 一次
        ├─ security_gateway 字段加密
-       └─ etcd3gw → etcd
+       └─ openjiuwen-security etcd client → etcd
 ```
 
 运行依赖：
 
 ```text
 Python 3.11
-security_gateway
-etcd3gw
+openjiuwen-security
 etcd
 节点身份证书
 ```
@@ -279,7 +278,7 @@ SQLite/etcd/连接错误       → UNAVAILABLE
 - `env_clear`、最小 PATH、`PYTHONDONTWRITEBYTECODE=1`、绝对解释器路径、`-I`；
 - 数据目录 0700，属主为运行子进程的 uid；
 - 传输仅 socketpair，不落文件系统；
-- Python + `security_gateway` 进入 TCB；
+- Python + `openjiuwen-security` 进入 TCB；
 - etcd 访问使用节点身份证书，`node_id` 跨重启必须稳定。
 
 限制：
@@ -288,7 +287,7 @@ SQLite/etcd/连接错误       → UNAVAILABLE
 - v1 不启用轮换；
 - 单进程单飞，吞吐受限于一条连接；
 - 启动加载 N 条凭据 = N 次 `get`；
-- `security_gateway` 版本需固定并随 AgentOS Python 部署。
+- `openjiuwen-security` 版本需固定并随 AgentOS Python 部署。
 
 ---
 
@@ -299,7 +298,7 @@ SQLite/etcd/连接错误       → UNAVAILABLE
 | 落盘位置 | 本地文件 | 本地文件 | etcd |
 | 加密 | 无 | SM4-CBC + SM3 MAC | security_gateway |
 | 密钥保护 | 文件权限 | TEE KEK | security_gateway |
-| 外部依赖 | 文件系统 | `/lib64/libsdf.so`、TEE | Python、security_gateway、etcd3gw、etcd |
+| 外部依赖 | 文件系统 | `/lib64/libsdf.so`、TEE | Python、openjiuwen-security、etcd |
 | 典型用途 | 开发/测试 | TEE/国密场景 | 正式部署 |
 
 ---
@@ -354,7 +353,7 @@ SQLite/etcd/连接错误       → UNAVAILABLE
   "backend": "sg",
   "backend_config": {
     "python": "/usr/bin/python3.11",
-    "script": "/opt/credsvault/current/lib/sgvaultd.py",
+    "script": "/opt/credsvault/lib/sgvaultd.py",
     "data_dir": "/var/lib/cvstore/vault-sg",
     "vault_config": {
       "etcd": {

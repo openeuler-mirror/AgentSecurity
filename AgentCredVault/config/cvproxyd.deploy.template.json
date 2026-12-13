@@ -1,6 +1,7 @@
 {
   "store_socket": "__RUN__/store.sock",
   "mgmt_socket": "__RUN__/mgmt.sock",
+  "credential_refresh_ms": 10000,
   "listen_transparent": "0.0.0.0:4100",
   "ca_cert_file": "__CONFIG__/tls/ca.crt",
   "ca_key_file": "__CONFIG__/tls/ca.key",

@@ -333,7 +333,7 @@ async fn dispatch(
             // its reporting and validation into the management responses.
             match op {
                 "validate" => append_ca_violations(&mut result, ca)?,
-                "dump" => attach_ca_view(&mut result, ca, dump_redacted)?,
+                "dump" => attach_ca_view(&mut result, ca, &ctx.bound_transparent, dump_redacted)?,
                 _ => {}
             }
             Ok(Outcome {
@@ -364,10 +364,11 @@ fn append_ca_violations(result: &mut Value, ca: Option<&CaState>) -> Result<(), 
 fn attach_ca_view(
     result: &mut Value,
     ca: Option<&CaState>,
+    listen_transparent: &str,
     redacted: bool,
 ) -> Result<(), HttpError> {
     // The credential layer no longer persists a daemon config; `config` is
-    // kept as the dump's CA view container for output compatibility.
+    // kept as the dump's configuration view container.
     let object = result
         .as_object_mut()
         .ok_or_else(|| HttpError::new(500, "internal", "dump result shape"))?;
@@ -378,16 +379,14 @@ fn attach_ca_view(
         .get_mut("config")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| HttpError::new(500, "internal", "dump result shape"))?;
+    config.insert("listen_transparent".to_string(), json!(listen_transparent));
     if redacted {
         config.insert("ca".to_string(), Value::Null);
         return Ok(());
     }
     match ca {
         Some(state) => {
-            let mut view = json!({
-                "cert": state.ca.cert.clone(),
-                "key": "<redacted>",
-            });
+            let mut view = json!({});
             if let Some(path) = &state.cert_file {
                 view["cert_file"] = json!(path.display().to_string());
             }
@@ -674,5 +673,43 @@ fn status_reason(status: u16) -> &'static str {
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    fn ca_state() -> CaState {
+        CaState {
+            ca: crate::trust::CaMaterial {
+                cert: "cert-pem".to_string(),
+                key: Zeroizing::new(vec![1, 2, 3]),
+            },
+            cert_file: Some("/etc/credsvault/tls/ca.crt".into()),
+            key_file: Some("/etc/credsvault/tls/ca.key".into()),
+        }
+    }
+
+    #[test]
+    fn dump_config_contains_paths_and_listener_not_key_material() {
+        let mut result = json!({ "credentials": {} });
+        attach_ca_view(&mut result, Some(&ca_state()), "0.0.0.0:4100", false).unwrap();
+        let config = &result["config"];
+        assert_eq!(config["listen_transparent"], "0.0.0.0:4100");
+        assert_eq!(config["ca"]["cert_file"], "/etc/credsvault/tls/ca.crt");
+        assert_eq!(config["ca"]["key_file"], "/etc/credsvault/tls/ca.key");
+        assert!(config["ca"].get("cert").is_none());
+        assert!(config["ca"].get("key").is_none());
+    }
+
+    #[test]
+    fn redacted_dump_hides_ca_but_keeps_listener() {
+        let mut result = json!({ "credentials": {} });
+        attach_ca_view(&mut result, Some(&ca_state()), "0.0.0.0:4100", true).unwrap();
+        let config = &result["config"];
+        assert_eq!(config["listen_transparent"], "0.0.0.0:4100");
+        assert!(config["ca"].is_null());
     }
 }

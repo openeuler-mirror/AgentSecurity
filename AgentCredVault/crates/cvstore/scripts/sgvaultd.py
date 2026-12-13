@@ -417,8 +417,12 @@ def handle(vault: Vault, op: int, payload: bytes) -> tuple[Status, bytes]:
 # -- main ------------------------------------------------------------------
 
 
+class _StopRequested(Exception):
+    """Raised from the signal handler to leave the blocking command loop."""
+
+
 def _stop(_signum, _frame):
-    raise SystemExit(0)
+    raise _StopRequested
 
 
 def main(argv=None) -> int:
@@ -477,6 +481,8 @@ def main(argv=None) -> int:
             send_frame(sock, op, request_id, status, body)
             if op == Op.SHUTDOWN and status == Status.OK:
                 break
+    except _StopRequested:
+        return 0
     except ProtoError:
         log.exception("protocol error")
         return 1
