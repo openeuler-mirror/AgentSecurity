@@ -52,6 +52,8 @@ fakecred 替换成 cred。fakecred 只出现在 agent 与代理之间的本地�
 
 - **限制一：凭据是请求头里的静态常量。**
 - **限制二：当前仅支持 HTTP/1.0、HTTP/1.1 和 HTTPS；HTTP/2、h2c、HTTP/3 不在本版本范围内。**
+- **限制三：当前仅支持linux系统下的agent，windows暂时不支持（支持jiuwen上一体机模式，本地模式暂不支持）。**
+- **限制四：暂时不支持用户独立进行配置，需要管理员统一配置；同理不支持用户凭据隔离，凭据保护域是单机。**
 
 ## 2. 需求分析
 
@@ -123,7 +125,7 @@ agent 侧只持有 fakecred；CA 与 fakecred 如何交付给 agent 由部署方
 
 ```mermaid
 flowchart TB
-    subgraph Agent[agent tool sandbox]
+    subgraph Agent["tool sandbox: bwrap、gVisor等"]
         a_tool["HTTP/HTTPS访问<br/>（git / curl）"]
     end
 
@@ -638,6 +640,25 @@ cvproxyd、cvstore作为服务形式，运行在host侧系统中。
 | `cvproxyd` | 数据面 daemon：ingress、TLS、registry、policy、rewrite、上游连接、审计、统一管理面、store client | root（V1；独立用户为后续） |
 | `cvstore` | 存储进程：AF_UNIX IPC + backend | root（V1；独立用户为后续） |
 | `cvctl` | 管理 OPT | 管理员（root），无常驻进程 |
+
+部署视图如下，表达软件最终运行在哪些物理机/VM 上、如何分布，不表示运行过程或启动方式：
+
+```text
++-- 物理机 / VM 1 ---------------------------+    +-- 物理机 / VM 2 ---------------------------+
+|                                            |    |                                            |
+| 沙箱                                       |    | 沙箱                                       |
+|   bwrap 沙箱（系统信任根）                 |    |   bwrap 沙箱（系统信任根）                 |
+|   gVisor 工具沙箱（系统信任根）            |    |   gVisor 工具沙箱（系统信任根）            |
+|   管理：jiuwenbox / ADX/sandboxd           |    |   管理：jiuwenbox / ADX/sandboxd           |
+|       ^                                    |    |       ^                                    |
+|       | 注入系统信任根                     |    |       | 注入系统信任根                     |
+|       |                                    |    |       |                                    |
+| 宿主侧系统服务（root）   本地 CA（ca.pem） |    | 宿主侧系统服务（root）   本地 CA（ca.pem） |
+|   cvproxyd                                 |    |   cvproxyd                                 |
+|   cvstore ----------- 存储同步 ------------+----+-- cvstore                                  |
+|                                            |    |                                            |
++--------------------------------------------+    +--------------------------------------------+
+```
 
 部署方式分两种：
 
