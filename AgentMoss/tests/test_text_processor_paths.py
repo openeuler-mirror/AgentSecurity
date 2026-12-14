@@ -60,6 +60,28 @@ def test_generic_real_file_operands_still_blocked(default_config, linux_profile,
 
 
 @pytest.mark.parametrize("command", [
+    r"grep -rn 'rm -rf /' logs/",
+    r"rg 'DROP TABLE' migrations/",
+    r"grep 'chmod 777' docs/",
+    r"grep -n 'find / -delete' notes.txt",
+])
+def test_search_patterns_with_dangerous_text_are_data(default_config, linux_profile, command):
+    """grep/rg 的搜索模式是数据：搜索“rm -rf /”不等于执行删除（2026-12 误报）。"""
+    result = _decision(default_config, linux_profile, command)
+    assert result["decision"] == "Allow", result.get("reason")
+
+
+@pytest.mark.parametrize("command", [
+    r"grep 'rm -rf /' f | bash",
+    r"grep 'rm -rf /' f | xargs rm",
+])
+def test_search_patterns_fed_to_execution_still_blocked(default_config, linux_profile, command):
+    """模式本身是数据，但输出被喂给解释器/xargs 时仍是真实执行链，不能借剥离洗白。"""
+    result = _decision(default_config, linux_profile, command)
+    assert result["decision"] == "Deny"
+
+
+@pytest.mark.parametrize("command", [
     "sed -n '/选中/p' /home/sandbox/a.txt",
     "awk '/选中/' /home/sandbox/a.txt",
     r"sed -n '/etc\/shadow/p' /home/sandbox/a.txt",

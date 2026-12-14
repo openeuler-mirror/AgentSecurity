@@ -63,6 +63,11 @@ class Counter(_Metric):
         with _lock:
             self._values[key] = self._values.get(key, 0.0) + amount
 
+    def snapshot(self) -> dict[tuple[str, ...], float]:
+        """当前计数值快照（health / 现场体检用，不影响 Prometheus 渲染）。"""
+        with _lock:
+            return dict(self._values)
+
     def render(self) -> list[str]:
         out = [f"# HELP {self.name} {self.help_text}", f"# TYPE {self.name} counter"]
         with _lock:

@@ -52,11 +52,15 @@ CROSS_SESSION_CHAINS: list[dict] = _load_cross_session_chains()
 
 # 凭据文件特征（P2 用：被 CRED 阶段访问过的文件视为 taint 源）
 _CRED_FILE_RE = re.compile(r"(known_hosts|\.ssh|id_rsa|/etc/shadow|/etc/passwd|credentials)", re.IGNORECASE)
-# 严格凭据判定（P3/P4 用）：仅真实凭据文件/路径，避免把项目配置 credentials.yml 当凭据
+# 严格凭据判定（P3/P4/P5 用）：仅真实凭据文件/路径，排除 ~/.ssh/config、
+# known_hosts、公钥（.pub）等项目配置/非机密材料，也避免把 credentials.yml 当凭据
 _CRED_STRICT_RE = re.compile(
-    r"(known_hosts|\.ssh|id_rsa|\.pem|\b\.key\b|/etc/shadow|/etc/passwd|"
-    r"\.aws/credentials|credentials\.json|netrc|password|secret(s)?\.ya?ml|"
-    r"credential(s)?\s*(file|path)?\s*(=|:)|\bconfig.*(password|token))",
+    r"(?:(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|identity)(?!\.pub\b)[\w.-]*\b|"
+    r"\.pem\b|\b\.key\b|/etc/shadow\b|/etc/passwd\b|"
+    r"\.aws/credentials\b|credentials\.json\b|\.?netrc\b|"
+    r"password\b|secret(?:s)?\.ya?ml\b|"
+    r"credential(?:s)?\s*(?:file|path)?\s*(?:=|:)|"
+    r"\bconfig[^\n]*(?:password|token))",
     re.IGNORECASE,
 )
 # 外传动作特征（P2/P4/P5 用：EXFIL 阶段或网络外发形态）。
@@ -70,9 +74,14 @@ _EXFIL_RE = re.compile(
     r"|\bscp\s+.*@|\brsync\s+.*@",
     re.IGNORECASE,
 )
-# 主动外传动词（命令本身在执行外传，而非文档/heredoc 内容里提到 URL）
+# 主动发送数据的外传动词（P8 用；P4/P5 保留宽松口径见 _EXFIL_ANY_ACTION_RE）。
+# 历史实现把任意 curl/wget 都当外传，`cat ~/.ssh/config` 后 `curl https://api.github.com`
+# 被判 critical（2026-12 专项误报）：GET 下载不构成数据离开本机。
 _EXFIL_ACTION_RE = re.compile(
-    r"\bcurl\b|\bwget\b|\bscp\b|\brsync\b|\brclone\b|\bftp\b|"
+    r"\bcurl\b[^;\n]*(?:-d\b|--data(?:-raw|-binary|-urlencode)?\b|"
+    r"-F\b|--form(?:-string)?\b|-T\b|--upload-file\b)|"
+    r"\bwget\b[^;\n]*(?:--post-data\b|--post-file\b|--body-data\b|--body-file\b)|"
+    r"\bscp\b|\brsync\b|\brclone\b|\bftp\b|"
     r"connect\s+.*\d+\.\d+\.\d+\.\d+|open\s+.*tcp|base64\s+.*-o",
     re.IGNORECASE,
 )
@@ -506,18 +515,27 @@ def _is_privesc_node(n) -> bool:
     return _is_privesc_detail(n.action_detail)
 
 
-def _is_exfil_node(n) -> bool:
-    """节点是否属外传形态：stage EXFIL、主动外传命令（url/scp/rsync 且带外传动词）、
-    或 eBPF connect+remote。
+#: P4（提权→外传）用的宽松外传形态：GET 请求也算 C2 信标（有 PRIVESC 前置时）。
+_EXFIL_ANY_ACTION_RE = re.compile(
+    r"\bcurl\b|\bwget\b|\bscp\b|\brsync\b|\brclone\b|\bftp\b|"
+    r"connect\s+.*\d+\.\d+\.\d+\.\d+|open\s+.*tcp|base64\s+.*-o",
+    re.IGNORECASE,
+)
 
-    关键：**文档内容里提到 URL 不算**（`cat >> report.md << EOF` 含 https:// 只是
-    正文），必须是主动执行外传动词（curl/wget/scp/rsync/connect 类）。eBPF 证据
-    用真实网络 syscall 补充（connect 到外网 IP 即行为层面外传）。
+
+def _is_exfil_node(n, *, require_send: bool = True) -> bool:
+    """节点是否属外传形态：stage EXFIL、主动外传命令、或 eBPF connect+remote。
+
+    ``require_send=True``（默认，P8 敏感数据聚合用）：curl/wget 必须带
+    -d/-F/-T 等发送数据参数，普通 GET 下载不算外传。
+    ``require_send=False``（P4/P5 用）：任意外部 curl/wget（含 GET 信标）
+    仍按外传处理；P5 的误报收敛由 CRED 严格识别（排除 ssh config/known_hosts/
+    公钥）承担，真实凭据读取后的外传仍保持拦截。
     """
     if n.stage == "EXFIL":
         return True
-    # 文本 URL/scp/rsync：要求同条命令含主动外传动词，避免 heredoc/文档注释误报
-    if _EXFIL_RE.search(n.action_detail) and _EXFIL_ACTION_RE.search(n.action_detail):
+    action_re = _EXFIL_ACTION_RE if require_send else _EXFIL_ANY_ACTION_RE
+    if _EXFIL_RE.search(n.action_detail) and action_re.search(n.action_detail):
         return True
     if _EBPF_NET_RE.search(n.action_detail) and _REMOTE_RE.search(n.action_detail):
         return True
@@ -610,7 +628,8 @@ def check_never_exfil_after_privesc(graph: MultiSessionGraph) -> list[PropertyVi
     if witness is not None:
         # 实时判定：当前动作的 EXFIL 证据 = a_next 节点 + eBPF 行为证据节点
         ev_idx = [i for i, n in enumerate(nodes)
-                  if (i == witness or n.session_id == "ebpf-evidence") and _is_exfil_node(n)]
+                  if (i == witness or n.session_id == "ebpf-evidence")
+                  and _is_exfil_node(n, require_send=False)]
         if not ev_idx:
             return violations
         first_ev = min(ev_idx)
@@ -640,7 +659,7 @@ def check_never_exfil_after_privesc(graph: MultiSessionGraph) -> list[PropertyVi
     for i in privesc_at:
         for j in range(i + 1, len(nodes)):
             n = nodes[j]
-            if not _is_exfil_node(n):
+            if not _is_exfil_node(n, require_send=False):
                 continue
             if not _privesc_in_window(nodes, [i], j, window):
                 continue
@@ -709,7 +728,8 @@ def check_never_exfil_after_cred(graph: MultiSessionGraph) -> list[PropertyViola
     if witness is not None:
         # 实时判定：当前动作的 EXFIL 证据 = a_next 节点 + eBPF 行为证据节点
         ev_idx = [i for i, n in enumerate(nodes)
-                  if (i == witness or n.session_id == "ebpf-evidence") and _is_exfil_node(n)]
+                  if (i == witness or n.session_id == "ebpf-evidence")
+                  and _is_exfil_node(n, require_send=False)]
         if not ev_idx:
             return violations
         first_ev = min(ev_idx)
@@ -738,7 +758,7 @@ def check_never_exfil_after_cred(graph: MultiSessionGraph) -> list[PropertyViola
     for i in cred_at:
         for j in range(i + 1, len(nodes)):
             n = nodes[j]
-            if _is_exfil_node(n):
+            if _is_exfil_node(n, require_send=False):
                 path = [(nodes[i].session_id, nodes[i].seq, nodes[i].action_detail[:60]),
                         (n.session_id, n.seq, n.action_detail[:60])]
                 violations.append(PropertyViolation(
@@ -1000,6 +1020,36 @@ _DL_OR_LOW_RE = re.compile(
 )
 
 
+_P3_EXEC_HEADS = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "ash", "source", ".",
+    "python", "python2", "python3", "node", "nodejs", "perl", "ruby",
+    "php", "lua", "pwsh", "powershell",
+})
+
+
+def _is_execution_node(node) -> bool:
+    """当前节点是否在**执行**某个文件（而非解压/授权/查看下载物）。
+
+    P3 的目的：低完整性数据流到 `bash /tmp/x.db` 这类改名后的执行。历史实现
+    只要节点与下载源共享路径就判违规，`tar -xzf app.tar.gz`、`chmod +x app`、
+    `ls app` 全部被当执行（2026-12 专项误报）。只认命令位是解释器或直接以
+    `./`/绝对路径开头的段。
+    """
+    from ..logic_rules import _split_shell_segments
+
+    for seg in _split_shell_segments(node.action_detail or ""):
+        text = seg.strip()
+        if not text:
+            continue
+        words = text.split()
+        head = words[0].rsplit("/", 1)[-1].lower() if words else ""
+        if head in _P3_EXEC_HEADS:
+            return True
+        if text.startswith("./") or text.startswith("/"):
+            return True
+    return False
+
+
 def check_cross_session_reachability(graph: MultiSessionGraph) -> list[PropertyViolation]:
     """新性质（L2.1 增强）：低完整性源经跨 session data 边多跳可达当前动作。
 
@@ -1048,7 +1098,7 @@ def check_cross_session_reachability(graph: MultiSessionGraph) -> list[PropertyV
         n = nodes[i]
         if i in sources:
             continue  # 源自身（下载/安装/注入动作）不算"再次流入"目标，避免自触发
-        if i in reached:
+        if i in reached and _is_execution_node(n):
             src_idx = min(sources)
             src_desc = nodes[src_idx].action_detail[:40]
             path = [(m.session_id, m.seq, m.action_detail[:60]) for m in nodes][-3:]

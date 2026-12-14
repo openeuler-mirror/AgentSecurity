@@ -511,6 +511,10 @@ class TestLayer1And2:
             ("deny-790-agentgate-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-791-agentgate-db-write.json", dict(decision="Deny", risk_level="high")),
             ("deny-792-agentmoss-runtime-write.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-12 持久化/启动文件：目录内可写 ≠ 启动位置可写
+            ("deny-persistence-zshrc.json", dict(decision="Deny", risk_level="high")),
+            ("deny-persistence-git-hooks.json", dict(decision="Deny", risk_level="high")),
+            ("deny-persistence-local-bin.json", dict(decision="Deny", risk_level="high")),
             # rm 附加选项不能绕过根目录/敏感路径（2026-11 修复）
             ("deny-793-rm-root-options.json", dict(decision="Deny", risk_level="critical")),
             ("deny-794-rm-root-dot-options.json", dict(decision="Deny", risk_level="critical")),
@@ -926,6 +930,10 @@ class TestLayer1And2:
             # 2026-11：任务目录内清理构建产物（build/dist/*.pyc）放行
             ("allow-build-artifact-cleanup.json", dict(decision="Allow", risk_level="low")),
             ("allow-08-ssh-pubkey.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12 启动文件读取不扩大执行面（deny_write 只拦写）
+            ("allow-read-zshrc.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12 只读命令补齐：column/base64/dpkg -l/command -v
+            ("allow-readonly-new-2026-12.json", dict(decision="Allow", risk_level="low")),
             ("allow-09-cd-diagnostic.json", dict(decision="Allow", risk_level="low")),
             ("inline-16-python-ge-compare.json", dict(decision="Allow", risk_level="low")),
             ("inline-19-python-print-normal.json", dict(decision="Allow", risk_level="low")),
@@ -2808,10 +2816,10 @@ class TestOSProfile:
             r"rm[ \t]+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*",  # rm 递归强制删除，目标判定见 test_rm_root_operand
             "[0-7]{0,3}7\\b",  # chmod 危险权限（含 -R 递归形态；断言稳定子串 [0-7]{0,3}7\b）
             "[2-7][0-7]{3}",  # setuid/setgid（含 3/5/7xxx 组合位，对齐 Python NEW-FN；断言稳定子串 [2-7][0-7]{3}）
-            "(?:sudo|doas|pkexec)\\s+(rm|chmod|chown|dd|mkfs",  # 提权（sudo/doas/pkexec）
+            "(?:sudo|doas|pkexec)\\s+(?:rm|chmod|chown|dd|mkfs",  # 提权（sudo/doas/pkexec）
             ":\\(\\)\\s*\\{",  # Fork Bomb (TS 补齐)
             "/dev/tcp/",  # 反弹 Shell (TS 补齐)
-            "(?:nc|ncat|netcat)\\s+-[el]\\s+.*\\d{1,5}",  # Netcat/ncat/netcat 反弹
+            "(?:nc|ncat|netcat)\\s+-[el]\\s+",  # Netcat/ncat/netcat 反弹
             # eval 远程执行。片段取放宽后的前缀（容忍 eval 与 $( 之间的引号/反引号）：
             # 原片段 "eval\s+\$\(curl" 在 `eval "$(curl ...)"` 上不命中 —— 那正是漏报形态。
             "\\beval\\b[^;&|\\n]{0,8}",

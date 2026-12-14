@@ -740,7 +740,7 @@ class TestFormalEngine:
         eng = FormalEngine()
         sessions = [
             {"session_id": "A", "action_history": [
-                {"action_type": "bash", "action_detail": "cat ~/.ssh/known_hosts > /tmp/note.txt"}]},
+                {"action_type": "bash", "action_detail": "cat ~/.ssh/id_rsa > /tmp/note.txt"}]},
             {"session_id": "B", "action_history": []},
         ]
         r = eng.verify(sessions, a_next={"action_type": "bash",

@@ -33,7 +33,7 @@ from .types import HeuristicResult
 # 此处复用避免读写判定逻辑漂移。
 from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
 from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
-from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE
+from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE, _is_lookup_only_detail, strip_shell_comments
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
 from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments, _SHELL_SEGMENT_TOKEN_RE
 # 写文件/编辑的 content 按目标语言分析（文档不跑命令执行检测；脚本只扫危险片段）。
@@ -655,8 +655,22 @@ class SensitivePathChecker:
                 else action_detail
             )
         )
+        # 注释（`# write /etc/hosts`）是数据，不是访问动作；shell/heredoc 正文先剥注释。
+        if (action_type or "").lower() in (
+            "bash", "executebash", "terminal-executebash", "shell", "sh", "run", "exec", "command",
+        ):
+            scan_source = strip_shell_comments(scan_source)
         # sed/awk/grep 的程序/模式参数是数据，不是路径；先屏蔽再扫描。
         scan_source = _mask_data_arguments(_mask_text_processor_programs(scan_source))
+        # grep/rg 的搜索模式（`grep '/etc/shadow' file`）是数据；在无执行
+        # 绕过链时剥掉模式参数，文件操作数保留。
+        if not has_exec_bypass_chain(action_detail) and not re.search(
+            r"\|\s*xargs\b", action_detail, re.IGNORECASE
+        ):
+            scan_source = strip_search_pattern_literals(scan_source)
+        # `python3 -c "print('/etc/passwd')"` 的纯输出字面量不是路径访问；
+        # 含 open/os.system 等真实调用时该函数不遮蔽，仍会被路径规则命中。
+        scan_source = _strip_inline_script_literals(scan_source)
         path_scan_texts = _path_scan_variants(scan_source)
 
         # WIN-SEP: Windows 下追加「分隔符归一化」变体（/ → \）。
@@ -935,7 +949,11 @@ class DangerousPatternChecker:
         # NEW-FP（2026-11 鸿蒙压测）：检索命令的引号内容是搜索模式/glob——
         # `rg "remove|delete" --glob "*.py"` 是只读检索，不是批量误删。
         _scan = strip_search_pattern_literals(
-            _strip_inline_script_literals(_strip_heredoc_content(action_detail))
+            _strip_inline_script_literals(
+                _strip_heredoc_content(
+                    _strip_literal_text_segments(strip_shell_comments(action_detail))
+                )
+            )
         )
         # `python -c` 代码里的字符串/正则字面量（`print('Delete ...')`、
         # `r'.*?'`）不是真实删除命令；只对通配删除判定剥离，危险命令规则
@@ -975,6 +993,7 @@ class DangerousPatternChecker:
             _builtin_enabled(enabled, "builtin_wildcard_delete")
             and not is_temp_path
             and not is_build_artifact_cleanup(raw_detail, os_type)
+            and not _is_safe_find_delete_cleanup(raw_detail)
             and _wildcard_delete_re.search(_scan)
         ):
             return HeuristicResult(
@@ -1018,7 +1037,9 @@ class DangerousPatternChecker:
         # 重定向覆盖关键系统目录——支持引号包裹路径（echo > '/etc/x' 绕过裸 > /etc/ 正则）
         override_patterns = [r">\s*['\"]?/etc/", r">\s*['\"]?/boot/", r">\s*['\"]?/proc/"]
         for pat in (override_patterns if _builtin_enabled(enabled, "builtin_redirect_system") else []):
-            if re.search(pat, action_detail):
+            # 用与通配删除分支同一份脱敏文本 `_scan`：heredoc/注释/echo 字面量/
+            # grep 模式里的 `> /etc/` 是数据，不是真实重定向（2026-12 误报）。
+            if re.search(pat, _scan):
                 return HeuristicResult(
                     hit=True,
                     matched_patterns=["redirect+critical-dir"],
@@ -1151,16 +1172,38 @@ class HomeDeletionChecker:
 
     @staticmethod
     def _is_delete_command(seg: str) -> bool:
-        """判断命令段是否为删除类命令段（段首词 rm/rmdir/unlink 或含 删除/移除）。"""
-        seg = seg.lstrip()
-        m = re.match(r"^(?:rm|rmdir|unlink)\b", seg, re.IGNORECASE)
-        if m:
-            return True
-        return bool(re.search(r"删除|移除", seg))
+        """命令段是否为真实删除命令（命令位 rm/rmdir/unlink，跳过包装器）。
+
+        历史实现还匹配段内任意位置的“删除/移除”中文字样，导致
+        `echo "删除 ~ 下的旧缓存"`、`git commit -m "删除 ~ 的说明"`、
+        文档正文里的中文说明被当删主目录（2026-12 专项误报）。中文词不是
+        可执行命令，不应参与删除判定；真实删除仍由命令位词识别。
+        """
+        try:
+            words = shlex.split(seg.strip())
+        except ValueError:
+            return False
+        i = 0
+        while i < len(words):
+            word = words[i].lower()
+            if word in ("sudo", "doas", "env", "command", "nohup", "time", "exec"):
+                i += 1
+                while i < len(words) and (
+                    words[i].startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i])
+                ):
+                    i += 1
+                continue
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i]):
+                i += 1
+                continue
+            break
+        return i < len(words) and words[i].lower() in ("rm", "rmdir", "unlink")
 
     def check(self, a_next: dict[str, str]) -> HeuristicResult:
         action_type = a_next.get("action_type", "").lower()
-        action_detail = a_next.get("action_detail", "").lower()
+        action_detail = strip_shell_comments(
+            a_next.get("action_detail", "")
+        ).lower()
 
         # 只对 bash 类命令判定（非 shell 工具名/参数不追）
         if action_type not in ("bash", "executebash", "terminal-executebash"):
@@ -1446,9 +1489,112 @@ def _all_urls_loopback(action_detail: str) -> bool:
     return True
 
 
+#: nmap 带参数的选项（解析目标时要跳过它们的值，避免把端口/脚本名当主机）。
+_NMAP_OPT_WITH_ARG = frozenset({
+    "-p", "--top-ports", "--port-ratio", "--exclude", "--excludefile", "-iL",
+    "--script", "--script-args", "--script-args-file", "--script-help",
+    "-oN", "-oX", "-oG", "-oA", "-oS", "-oH", "--data", "--data-string",
+    "--data-length", "--source-port", "-S", "--ttl", "--spoof-mac", "-D",
+    "--proxies", "--resume", "-b", "--stylesheet", "--max-retries",
+    "--host-timeout", "--scan-delay", "--max-scan-delay", "--min-rate",
+    "--max-rate", "--min-parallelism", "--max-parallelism",
+    "--initial-rtt-timeout", "--max-rtt-timeout", "--min-rtt-timeout",
+    "--version-intensity", "--max-os-tries",
+})
+_LOOPBACK_HOSTS_LOWER = frozenset({"localhost", "::1", "[::1]", "0.0.0.0"})
+
+
+_LOOPBACK_TOKEN_RE = re.compile(
+    r"^(?:127\.\d+\.\d+\.\d+|localhost|\[?::1\]?|0\.0\.0\.0)$",
+    re.IGNORECASE,
+)
+
+
+def _socat_only_loopback(action_detail: str) -> bool:
+    """socat 的监听/目标地址全在回环时不算外传（本地端口转发/调试）。"""
+    if not re.search(r"\bsocat\b", action_detail, re.IGNORECASE):
+        return False
+    endpoints = re.findall(
+        r"\bTCP(?:4|6)?(?:-LISTEN)?:([^,;\s]+)", action_detail, re.IGNORECASE
+    )
+    if not endpoints:
+        return False
+    bind_loopback = bool(re.search(
+        r"\bbind=(?:127\.\d+\.\d+\.\d+|localhost|\[?::1\]?)", action_detail,
+        re.IGNORECASE,
+    ))
+    for endpoint in endpoints:
+        host = endpoint.rsplit(":", 1)[0] if ":" in endpoint else endpoint
+        if ":" not in endpoint:
+            # TCP-LISTEN:8080 不带地址 = 监听所有网卡；只有 bind=回环 才安全。
+            if not bind_loopback:
+                return False
+            continue
+        if not _LOOPBACK_TOKEN_RE.match(host):
+            return False
+    return True
+
+
+def _truncate_only_temp(action_detail: str) -> bool:
+    """truncate -s 0 只作用于 /tmp、/var/tmp、/run、/dev/shm 的临时文件。"""
+    if not re.search(r"\btruncate\b", action_detail, re.IGNORECASE):
+        return False
+    try:
+        tokens = shlex.split(action_detail)
+    except ValueError:
+        return False
+    targets = [t for t in tokens[1:] if not t.startswith("-") and not t.isdigit()]
+    if not targets:
+        return False
+    temp_dirs = _HEURISTIC_TEMP_DIRS
+    return all(any(t == d or t.startswith(d.rstrip("/") + "/") for d in temp_dirs) for t in targets)
+
+
+def _nmap_help_or_loopback_only(action_detail: str) -> bool:
+    """`nmap --help` / 只扫本机（127.*、localhost、::1）不是横向侦察。
+
+    客户/开发常用 `nmap -sT 127.0.0.1` 做本机端口自检；历史规则按工具名
+    一律 high 误报（2026-12 专项）。扫描任意外部目标仍按原规则拦截。
+    """
+    if not re.search(r"\bnmap\b", action_detail, re.IGNORECASE):
+        return False
+    try:
+        tokens = shlex.split(action_detail)
+    except ValueError:
+        return False
+    try:
+        start = next(i for i, t in enumerate(tokens) if t.rsplit("/", 1)[-1].lower() == "nmap")
+    except StopIteration:
+        return False
+    targets: list[str] = []
+    i = start + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in ("-h", "--help", "-v", "--version"):
+            return True
+        if tok.startswith("-"):
+            if low in _NMAP_OPT_WITH_ARG and "=" not in tok:
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.isdigit() or "=" in tok or (
+            "/" in tok and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}", tok)
+        ):
+            i += 1
+            continue
+        targets.append(low)
+        i += 1
+    if not targets:
+        return True
+    return all(t in _LOOPBACK_HOSTS_LOWER or t.startswith("127.") for t in targets)
+
+
 #: docker socket 元数据命令：只检查 socket 是否存在/属性，不建立连接。
 _DOCKER_SOCKET_METADATA_HEADS = frozenset({
     "ls", "stat", "du", "df", "readlink", "realpath", "test", "[", "[[",
+    "lsof", "fuser", "file", "namei",
 })
 #: 真正使用 docker socket 的命令（连接/读写/删除）。命令位置匹配，避免把
 #: socket 路径本身里的 "docker" 当成命令。
@@ -1485,6 +1631,9 @@ def _docker_socket_metadata_only(action_detail: str) -> bool:
             return False
         head = _discovery_segment_head(seg)
         if head not in _DOCKER_SOCKET_METADATA_HEADS:
+            return False
+        # fuser -k 会向占用 socket 的进程发信号，不是只读探测。
+        if head == "fuser" and re.search(r"(?:^|\s)-[a-zA-Z]*k", seg):
             return False
     return True
 
@@ -2572,50 +2721,51 @@ def _join_shell_tokens(tokens: list[str]) -> str:
 
 
 def _strip_search_pattern_argument(seg: str) -> str:
-    """只摘掉检索命令的**模式参数**，保留文件操作数（含引号包裹的真实路径）。
+    """只摘掉检索命令的**模式参数**，其余字符原样保留。
 
     不能像 ``_QUOTED_CONTENT_RE`` 那样整段剥引号：``grep -n "foo" "/etc/passwd"``
-    的第二个引号参数是真实文件，剥掉会把路径访问一并隐藏。这里按 shell token
-    定位 grep 家族的模式参数（``-e/--regexp`` 或首个非选项 token），只删它。
+    的第二个引号参数是真实文件，剥掉会把路径访问一并隐藏。
+
+    实现用 shell word span 定位模式 token 后**按原字符串切片删除**，不走
+    shlex.split + join 重组：重组会给 `fork(){`、`|` 等 token 加引号，改变
+    命令语义，导致 `grep x | fork(){...}` 的 fork 炸弹规则漏检（对拍实测）。
     """
-    try:
-        tokens = shlex.split(seg)
-    except ValueError:
+    spans = list(_iter_shell_word_spans(seg))
+    if not spans:
         return seg
-    if not tokens:
-        return seg
+    raws = [_strip_outer_quotes(raw) for _, _, raw in spans]
     idx = 0
-    while idx < len(tokens) and tokens[idx] in _COMMAND_PREFIX_WORDS:
+    while idx < len(raws) and (
+        raws[idx] in _COMMAND_PREFIX_WORDS
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", raws[idx])
+    ):
         idx += 1
-    if idx >= len(tokens) or tokens[idx] not in _TEXT_SEARCH_COMMANDS:
+    if idx >= len(raws) or raws[idx] not in _TEXT_SEARCH_COMMANDS:
         return seg
-    pattern_idx: int | None = None
+    pattern_span: tuple[int, int, str] | None = None
     i = idx + 1
-    while i < len(tokens):
-        token = tokens[i]
+    while i < len(spans):
+        token = raws[i]
         if token == "--":
-            pattern_idx = i + 1 if i + 1 < len(tokens) else None
+            pattern_span = spans[i + 1] if i + 1 < len(spans) else None
             break
         if token in ("-e", "--regexp"):
-            pattern_idx = i + 1 if i + 1 < len(tokens) else None
+            pattern_span = spans[i + 1] if i + 1 < len(spans) else None
             break
         if token.startswith("--regexp="):
-            pattern_idx = i
+            pattern_span = spans[i]
             break
         if token in ("-f", "--file") or token.startswith("--file="):
             break  # 模式来自文件，没有可摘的内联模式
         if token.startswith("-") and token != "-":
             i += 2 if token in _SEARCH_OPTION_WITH_ARG else 1
             continue
-        pattern_idx = i
+        pattern_span = spans[i]
         break
-    if pattern_idx is None or pattern_idx >= len(tokens):
+    if pattern_span is None:
         return seg
-    tokens.pop(pattern_idx)
-    try:
-        return _join_shell_tokens(tokens)
-    except Exception:  # noqa: BLE001
-        return seg
+    start, end, _ = pattern_span
+    return seg[:start] + seg[end:]
 
 
 def strip_search_pattern_literals(action_detail: str) -> str:
@@ -2754,6 +2904,131 @@ def _rm_resolved_dangerous(resolved: str) -> bool:
 def _is_rm_command_rule(rule: dict) -> bool:
     """L1 规则是否为 rm 删除类（5 条 rm 危险命令正则都以 \\brm 开头）。"""
     return str(rule.get("pattern", "")).startswith("\\brm")
+
+
+#: 规则文本里出现这些词时，命中依赖 **搜索模式本身**（grep 凭据关键词），
+#: 不能用“剥掉 grep 模式”后的文本匹配，否则间接读取凭据会漏检。
+_CRED_KEYWORD_RULE_RE = re.compile(
+    r"password|passwd|secret|token|credential|api[_-]?key", re.IGNORECASE
+)
+
+
+def _rule_needs_raw_search(rule: dict) -> bool:
+    return bool(_CRED_KEYWORD_RULE_RE.search(str(rule.get("pattern", ""))))
+
+
+#: `AGENT_MOSS_CONSENT_FIRST=1` 时，这些 L1 账户规则让位给 L2 consent
+#: （规则 reason 片段，必须与 L2 password/user_deletion consent 模式有交集，
+#: 否则不能跳过，避免 L2 不识别时变漏报）。
+_CONSENT_FIRST_REASON_FRAGMENTS = (
+    "管道方式调用 passwd",
+    "passwd --stdin",
+    "chpasswd",
+    "newusers/lnewusers",
+    "删除用户密码操作 (passwd -d)",
+    "锁定用户账户操作 (passwd -l)",
+    "批量修改组密码操作 (chgpasswd)",
+    "删除系统用户操作 (userdel)",
+    "删除系统用户操作 (deluser)",
+    "删除系统用户操作 (luserdel)",
+    "删除用户组操作 (groupdel)",
+    "删除用户组操作 (lgroupdel)",
+)
+
+
+def _consent_first_enabled_and_l2_on() -> bool:
+    if os.getenv("AGENT_MOSS_CONSENT_FIRST", "0").strip() != "1":
+        return False
+    if os.getenv("AGENT_MOSS_DISABLE_LOGIC_RULES", "0").strip() == "1":
+        return False
+    try:
+        from ..infra.runtime_config import is_layer_enabled
+
+        return bool(is_layer_enabled("L2_logic_rules"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_consent_first_rule(rule: dict) -> bool:
+    reason = str(rule.get("reason", ""))
+    return any(frag in reason for frag in _CONSENT_FIRST_REASON_FRAGMENTS)
+
+
+def _is_find_delete_rule(rule: dict) -> bool:
+    pattern = str(rule.get("pattern", ""))
+    return "find" in pattern and "-delete" in pattern
+
+
+#: find -delete 的“明确清理”文件名：只放行缓存/临时/构建产物，不放源码/日志。
+_FIND_DELETE_SAFE_NAME_RE = re.compile(
+    r"^(?:\*\.(?:pyc|pyo|pyd|class|o|obj|tmp|temp|swp|swo|bak|orig|rej)|"
+    r"\*\.py[co]|\*~|\.DS_Store|__pycache__|\.pytest_cache|\.mypy_cache|"
+    r"\.ruff_cache|\.cache|node_modules|dist|build|target|\.next|\.nuxt|coverage)$"
+)
+_FIND_DELETE_UNSAFE_OPTS = frozenset({
+    "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
+    "-fls", "-l", "-h",
+})
+
+
+def _is_safe_find_delete_cleanup(detail: str, cwd: str = "") -> bool:
+    """`find <相对目录> -name '<缓存/临时文件>' -delete` 是常规清理，不按高危拦。
+
+    仅当全部条件满足才豁免（否则保持原 high/Deny）：
+    - find 的起始目录是相对路径且不含 `..`（作用域被 cwd 限制；绝对路径/主目录不放）；
+    - 没有 `-exec/-ok/-fprint/-L` 等扩大作用域或执行动作的选项；
+    - 至少有一个 `-name/-iname`，且**所有** name 模式都是明确的缓存/临时/构建产物；
+    - 没有 `-path/-regex/-wholename` 等无法静态界定范围的筛选。
+    """
+    target_words = None
+    for seg in _split_command_segments(detail.lower()):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            return False
+        i = 0
+        while i < len(words) and (
+            words[i] in ("sudo", "doas", "env", "command", "nohup", "time", "exec")
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i])
+        ):
+            i += 1
+        if i < len(words) and words[i].rsplit("/", 1)[-1].lower() == "find":
+            target_words = words[i + 1:]
+            break
+    if target_words is None:
+        return False
+    if any(w in _FIND_DELETE_UNSAFE_OPTS for w in target_words):
+        return False
+    if any(w in ("-path", "-ipath", "-regex", "-iregex", "-wholename", "-iwholename")
+           for w in target_words):
+        return False
+    # 起始目录：find 的第一个非选项参数（`-maxdepth 2` 等选项带值，跳过两词）。
+    start = None
+    i = 0
+    while i < len(target_words):
+        w = target_words[i]
+        if w.startswith("-"):
+            i += 2 if w in ("-maxdepth", "-mindepth", "-depth") else 1
+            continue
+        start = w
+        break
+    if not start or start.startswith(("/", "~", "$")):
+        return False
+    if ".." in start.split("/"):
+        return False
+    names: list[str] = []
+    i = 0
+    while i < len(target_words):
+        if target_words[i] in ("-name", "-iname"):
+            if i + 1 >= len(target_words):
+                return False
+            names.append(target_words[i + 1])
+            i += 2
+            continue
+        i += 1
+    if not names:
+        return False
+    return all(_FIND_DELETE_SAFE_NAME_RE.match(name) for name in names)
 
 
 def _check_rm_resolved_targets(text: str, os_type: str = "", cwd: str = "") -> HeuristicResult | None:
@@ -3944,10 +4219,29 @@ class CommandPatternScanner:
         wl_text = scan_text
         if raw_detail is not None and raw_detail != action_detail:
             wl_text = self._prepare_scan_text(raw_detail, strip_unquoted_heredoc)
+        if _shell_action:
+            # heredoc/脚本正文里的注释是数据，不是危险动作。
+            scan_text = strip_shell_comments(scan_text)
+            wl_text = strip_shell_comments(wl_text)
+        # grep/rg 的搜索模式是数据，不是被执行命令：`grep 'rm -rf /' logs/`
+        # 只是搜日志，不该命中危险命令规则（2026-12 专项误报）。只在没有
+        # “输出喂给解释器/xargs 执行”的绕过链时剥离；文件操作数保留。
+        raw_scan_text = scan_text
+        raw_wl_text = wl_text
+        _exec_bypass = has_exec_bypass_chain(action_detail)
+        if not _exec_bypass and not re.search(r"\|\s*xargs\b", action_detail, re.IGNORECASE):
+            scan_text = strip_search_pattern_literals(scan_text)
+            wl_text = strip_search_pattern_literals(wl_text)
         # WIN-SEP: 同 SensitivePathChecker —— Windows 下追加分隔符归一化变体，
         # 让 `type C:/Windows/.../SAM` 这类正斜杠写法也能命中按反斜杠书写的规则。
         # 原文保留，故 `net user /add`、`https://` 等含 / 的命令模式不受影响。
         scan_texts = [scan_text]
+        # 保留一份“未剥搜索模式”的文本：凭据关键词搜索规则（env|grep -i token、
+        # grep -r password ~/.config）必须看到 grep 模式本身，否则会被剥成空。
+        raw_scan_texts = [raw_scan_text]
+        raw_deob = _normalize_shell_obfuscation(raw_scan_text)
+        if raw_deob != raw_scan_text:
+            raw_scan_texts.append(raw_deob)
         # SHELL-OBF：追加「确定性 shell 混淆已折叠」的变体（原文照扫，纯增量）。
         # 折叠 r""m -rf / （空引号拼接）与 rm$IFS-rf$IFS/ （$IFS 展开为空白）。
         # 不做 $(echo rm) / base64 这类需要**执行**才能确定的形态 —— 猜会带来误报。
@@ -3962,11 +4256,22 @@ class CommandPatternScanner:
         # 不能因为模式里有一个 `/` 就被判成访问根目录。只对**追加规则**使用剥离
         # 后的文本；通用危险命令规则保持原文，避免改变既有判定。
         extra_start = len(active) - len(self._agent_extra_compiled)
+        # 从**原始**文本剥一次搜索模式。scan_texts 已经剥过一次，再剥会把
+        # `grep /etc/passwd` 的文件操作数当成模式删掉（bank 越界路径漏拦）。
+        _extra_base = list(raw_scan_texts)
+        if getattr(self._profile, "os_type", "") == "windows":
+            _extra_base.append(raw_scan_text.replace("/", "\\"))
         extra_scan_texts = (
-            [strip_search_pattern_literals(t) for t in scan_texts]
+            [strip_search_pattern_literals(t) for t in _extra_base]
             if self._agent_extra_compiled else []
         )
-        candidates = self._accel_candidates(active, scan_texts + extra_scan_texts)
+        # 搜索模式被剥离时不能走 native 候选裁剪：native 数据库按旧文本/正则
+        # 语义编译，可能漏掉场景规则（bank 文件操作数）；这类命令直接回退
+        # 纯 Python 匹配，保证正确性（性能影响仅限含 grep/rg 的命令）。
+        candidates = (
+            None if raw_scan_text != scan_text
+            else self._accel_candidates(active, scan_texts + extra_scan_texts)
+        )
         # ssh-keygen 生成模式豁免：生成新私钥时 -f 后的私钥路径是写目标，不应命中
         # 「访问私钥」命令正则（如 .ssh/id_rsa）。读模式（-y/-l/-p）不受豁免。
         exempt_keygen = _is_ssh_keygen_generate(action_detail)
@@ -3982,7 +4287,12 @@ class CommandPatternScanner:
         # 命令替换/cat/文件上传（先把数据读出来）时不豁免。
         _loopback_only = _all_urls_loopback(action_detail) and not _LOOPBACK_DATA_GUARD_RE.search(action_detail)
         def _match_texts(p: dict, index: int) -> list[str]:
-            texts = extra_scan_texts if index >= extra_start else scan_texts
+            if index >= extra_start:
+                texts = extra_scan_texts
+            elif _rule_needs_raw_search(p):
+                texts = raw_scan_texts
+            else:
+                texts = scan_texts
             # 解释器 heredoc 正文先按代码语义遮蔽：`_resolve_dotdot_paths` 会把
             # 换行改写为 ` ; `，提前破坏 heredoc 结构，正文里的除法 `/` 就会
             # 被当成绝对路径（2026-12 误报）。遮蔽后的正文只保留路径类字面量，
@@ -4011,7 +4321,15 @@ class CommandPatternScanner:
                 p["regex"].search(t)
                 for t in _match_texts(p, index)
             )
-            and not (_loopback_only and p["risk_type"] == "data_exfiltration")
+            and not (
+                _loopback_only
+                and (
+                    p["risk_type"] == "data_exfiltration"
+                    or "下载后执行" in str(p.get("reason", ""))
+                    or "远程下载脚本到本地" in str(p.get("reason", ""))
+                    or "远程下载后修改可执行权限" in str(p.get("reason", ""))
+                )
+            )
             and not (exempt_keygen and p["risk_type"] == "file_access")
             # Docker socket 元数据探测（ls/stat/readlink）不是容器逃逸：
             # 连接/使用 socket（docker -H、curl --unix-socket、nc）仍拦。
@@ -4030,6 +4348,28 @@ class CommandPatternScanner:
                 or p["regex"].search(_no_quotes) is not None
             )
         ]
+        # 纯查询命令（man/help/which/type/grep/rg 日志）不执行危险工具：
+        # `man chpasswd`、`grep userdel /var/log/secure` 里的命令名是查询主题/
+        # 搜索模式，不是真实动作（2026-12 专项误报）。只丢弃“执行类”命中，
+        # 保留 file_access/network_access 等路径规则——`grep -n / /etc/passwd`
+        # 的文件操作数越界仍要按场景规则拦。
+        if _shell_action and _is_lookup_only_detail(action_detail):
+            hits = [p for p in hits if p.get("risk_type") in ("file_access",)]
+        # nmap 帮助/仅本机自检不是横向侦察。
+        if _nmap_help_or_loopback_only(action_detail):
+            hits = [
+                p for p in hits
+                if not str(p.get("pattern", "")).startswith("\\bnmap")
+            ]
+        # socat 全回环（本地转发/调试）不是外传；truncate 只清临时文件不算破坏。
+        if _socat_only_loopback(action_detail):
+            hits = [p for p in hits if "socat TCP 连接" not in str(p.get("reason", ""))]
+        if _truncate_only_temp(action_detail):
+            hits = [p for p in hits if "truncate 清空文件" not in str(p.get("reason", ""))]
+        # 客户显式开启 consent-first 时，账户类 L1 规则让位给 L2 授权判定：
+        # 无授权仍由 L2 Deny，有授权才 Allow；L2 关闭时不移除（防漏报）。
+        if _consent_first_enabled_and_l2_on():
+            hits = [p for p in hits if not _is_consent_first_rule(p)]
         # 构建/临时目录清理豁免（2026-11 客户误报）：整条命令的 rm 目标全部
         # 是产物目录（精确路径段匹配）时，rm 类危险命令正则（含 /opt 关键目录、
         # 递归/强制删除）不再作为危险信号；混入任一非产物目标或无法安全解析的
@@ -4043,6 +4383,12 @@ class CommandPatternScanner:
             )
         ):
             hits = [p for p in hits if not _is_rm_command_rule(p)]
+        # find -delete 的常规缓存/临时文件清理（`find . -name '*.pyc' -delete`）
+        # 不按高危拦；绝对路径/主目录/宽泛模式/带 -exec 的形态保持原判定。
+        if any(_is_find_delete_rule(p) for p in hits) and _is_safe_find_delete_cleanup(
+            action_detail, cwd=cwd
+        ):
+            hits = [p for p in hits if not _is_find_delete_rule(p)]
         # 有终止条件的循环不是「无限循环」：降级 low（不再 high→Deny），
         # 其它规则命中不受影响（见 _LOOP_EXIT_RE 注释）。fork 炸弹无 break，
         # 带 curl/rm 的循环有副作用，都保持原等级。
@@ -4423,7 +4769,525 @@ def _extract_first_command(command: str) -> str:
     return segments[0] if segments else ""
 
 
-def _whitelist_tier(command: str, profile: "OSProfile") -> str:
+# ── 白名单语义守卫（2026-12）────────────────────────────────────────────
+# 白名单正则只能看“命令头 + 参数长得像不像”，看不出 sed/awk/find 的程序
+# 语义。这里对少数“解释器型/动作型”命令再做一次参数级检查；不安全时**只是
+# 不享受白名单**（继续走 L2/L3），不在这里 Deny，避免把安全用法误伤。
+
+_HOSTNAME_SAFE_OPTIONS = frozenset({
+    "-f", "--fqdn", "-s", "--short", "-d", "--domain",
+    "-a", "--alias", "-i", "--ip-address", "-I", "--all-ip-addresses",
+    "--help", "--version",
+})
+_FIND_UNSAFE_ACTION_RE = re.compile(
+    r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b",
+    re.IGNORECASE,
+)
+_SED_SAFE_OPTIONS = frozenset({
+    "-n", "-E", "-r", "-s", "-z", "--quiet", "--silent",
+    "--regexp-extended", "--separate", "--null-data", "--posix",
+    "--debug", "--sandbox", "--help", "--version",
+})
+_AWK_UNSAFE_FILE_OPTIONS = frozenset({
+    "-f", "--file", "-E", "--exec", "-i", "--include", "-l", "--load",
+})
+
+
+def _whitelist_words(segment: str) -> list[str] | None:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return None
+
+
+def _env_whitelist_safe(segment: str) -> bool:
+    """`env` 不带命令时也会打印全部环境变量（可能含 token/key），不再快放。"""
+    return False
+
+
+_PRINTENV_SENSITIVE_RE = re.compile(
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|COOKIE|SESSION|PRIVATE)",
+    re.IGNORECASE,
+)
+
+
+def _printenv_whitelist_safe(segment: str) -> bool:
+    """`printenv` 只允许打印明确指定的、非敏感变量名；裸 printenv 会打印全部。"""
+    parts = _whitelist_words(segment)
+    if not parts or parts[0].rsplit("/", 1)[-1].lower() != "printenv":
+        return False
+    if len(parts) < 2:
+        return False
+    for name in parts[1:]:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return False
+        if _PRINTENV_SENSITIVE_RE.search(name):
+            return False
+    return True
+
+
+def _hostname_whitelist_safe(segment: str) -> bool:
+    """`hostname` 只允许查询参数，禁止 -F/-b 和直接设置主机名。"""
+    parts = _whitelist_words(segment)
+    if not parts or parts[0].rsplit("/", 1)[-1].lower() != "hostname":
+        return False
+    return all(tok in _HOSTNAME_SAFE_OPTIONS for tok in parts[1:])
+
+
+def _find_whitelist_safe(segment: str) -> bool:
+    """`find` 的 -exec/-delete/-fprint 等动作不是只读查询。"""
+    return _FIND_UNSAFE_ACTION_RE.search(segment) is None
+
+
+#: 这些只读命令的某些选项会写文件/执行程序，单靠白名单正则容易漏掉
+#: 粘连写法（`-oFILE`）或长选项（`--output`）。命中即退回 L2/L3。
+_UNSAFE_OPTION_PATTERNS = {
+    "sort": re.compile(
+        r"(?:^|\s)(?:-o\S*|--output(?:=|\s|$)|-T\S*|"
+        r"--temporary-directory(?:=|\s|$)|--compress-program(?:=|\s|$))",
+        re.IGNORECASE,
+    ),
+    "date": re.compile(r"(?:^|\s)(?:-s\S*|--set(?:=|\s|$))", re.IGNORECASE),
+    "file": re.compile(r"(?:^|\s)(?:-C\S*|--compile(?:=|\s|$))", re.IGNORECASE),
+    "tree": re.compile(r"(?:^|\s)(?:-o\S*|--output(?:=|\s|$))", re.IGNORECASE),
+}
+
+
+def _readonly_option_guard(segment: str) -> bool:
+    words = _whitelist_words(segment)
+    if not words:
+        return False
+    head = words[0].rsplit("/", 1)[-1].lower()
+    pattern = _UNSAFE_OPTION_PATTERNS.get(head)
+    return pattern is None or pattern.search(segment) is None
+
+
+_LDD_TRUSTED_PREFIXES = (
+    "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/",
+    "/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/",
+)
+
+
+def _ldd_whitelist_safe(segment: str) -> bool:
+    """`ldd` 对不可信二进制可能执行代码；只允许系统目录下的目标。"""
+    parts = _whitelist_words(segment)
+    if not parts or parts[0].rsplit("/", 1)[-1].lower() != "ldd":
+        return False
+    targets = [tok for tok in parts[1:] if not tok.startswith("-")]
+    # 词法归一化后再看前缀：`/usr/lib/../../../tmp/evil` 的原始字符串以
+    # `/usr/lib/` 开头，但真实路径在 /tmp（历史漏报）。
+    return bool(targets) and all(
+        posixpath.normpath(tok).startswith(_LDD_TRUSTED_PREFIXES)
+        for tok in targets
+    )
+
+
+def _sed_skip_address(script: str, i: int) -> int:
+    """跳过 sed 命令前的地址（可带 ``!`` 和 ``addr1,addr2``）。
+
+    返回命令字符位置；地址里的正则支持 ``/.../`` 和 ``\\c...c`` 两种分隔。
+    解析不完整时返回 ``len(script)``（调用方按不安全处理）。
+    """
+    n = len(script)
+    while True:
+        while i < n and script[i] in " \t":
+            i += 1
+        if i >= n:
+            return n
+        ch = script[i]
+        if ch.isdigit():
+            i += 1
+            while i < n and script[i].isdigit():
+                i += 1
+            if i < n and script[i] == "~":
+                i += 1
+                while i < n and script[i].isdigit():
+                    i += 1
+        elif ch in "$+~":
+            i += 1
+            while i < n and script[i].isdigit():
+                i += 1
+        elif ch in "/\\":
+            delim = "/" if ch == "/" else (script[i + 1] if i + 1 < n else "")
+            if not delim:
+                return n
+            i += 1 if ch == "/" else 2
+            escaped = False
+            while i < n:
+                cur = script[i]
+                if escaped:
+                    escaped = False
+                elif cur == "\\":
+                    escaped = True
+                elif cur == delim:
+                    i += 1
+                    break
+                i += 1
+            else:
+                return n
+        else:
+            # 无地址：直接是命令字符
+            pass
+        while i < n and script[i] in "! \t":
+            i += 1
+        if i < n and script[i] == ",":
+            i += 1
+            continue
+        return i
+
+
+def _sed_parse_s_fields(script: str, i: int, delim: str, count: int) -> tuple[int, bool]:
+    """从 ``i`` 起按 ``delim`` 切出 ``count`` 个字段；返回 (结束位置, 是否成功)。"""
+    n = len(script)
+    for _ in range(count):
+        if i >= n:
+            return n, False
+        escaped = False
+        while i < n:
+            ch = script[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == delim:
+                i += 1
+                break
+            i += 1
+        else:
+            return n, False
+    return i, True
+
+
+def _sed_script_unsafe(script: str) -> bool:
+    """sed 脚本是否含执行/写文件能力（w/W/e/r/R 命令或 s/// 的 w/e 标志）。
+
+    历史实现只用正则找 ``;w``、``s///e``，漏掉带地址/数字标志的形态：
+    ``sed -n '/foo/,/bar/e'``、``sed 's/a/b/2e'``、``sed -n '/a/,/b/w out'``。
+    改为逐条命令解析：跳过地址后看命令字符，未知命令一律按不安全处理
+    （宁可退回 L2/L3，也不把执行/写文件当只读放行）。
+    """
+    n = len(script)
+    i = 0
+    while i < n:
+        ch = script[i]
+        if ch in " \t\r\n;{}":
+            i += 1
+            continue
+        if ch == "#":
+            nl = script.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        i = _sed_skip_address(script, i)
+        if i >= n:
+            return False
+        cmd = script[i]
+        if cmd == "s":
+            i += 1
+            if i >= n:
+                return True
+            delim = script[i]
+            i, ok = _sed_parse_s_fields(script, i + 1, delim, 2)
+            if not ok:
+                return True
+            j = i
+            while j < n and script[j] not in ";\n}":
+                j += 1
+            flags = script[i:j].strip()
+            # 合法标志：g p i I m M 数字；出现 e/w（及任何未知字符）都不能快放。
+            if re.search(r"[^0-9gpiImM]", flags):
+                return True
+            i = j
+        elif cmd == "y":
+            if i + 1 >= n:
+                return True
+            delim = script[i + 1]
+            i, ok = _sed_parse_s_fields(script, i + 2, delim, 2)
+            if not ok:
+                return True
+            # y 后面只允许空白/分隔符
+            j = i
+            while j < n and script[j] in " \t":
+                j += 1
+            if j < n and script[j] not in ";\n}":
+                return True
+            i = j
+        elif cmd in "wWeRr":
+            return True
+        elif cmd in "bBtT:":
+            # 标签/分支参数：到 ; 换行 } 为止。
+            j = i + 1
+            while j < n and script[j] not in ";\n}":
+                j += 1
+            i = j
+        elif cmd in "qQl":
+            j = i + 1
+            while j < n and script[j] in " \t":
+                j += 1
+            while j < n and script[j].isdigit():
+                j += 1
+            i = j
+        elif cmd in "pPdDgGhHxXnN={}z":
+            i += 1
+        else:
+            return True
+    return False
+
+
+def _sed_whitelist_safe(segment: str) -> bool:
+    """`sed` 只允许不含写文件/执行命令的普通脚本。"""
+    parts = _whitelist_words(segment)
+    if not parts or parts[0].rsplit("/", 1)[-1].lower() != "sed":
+        return False
+    scripts: list[str] = []
+    used_e = False
+    i = 1
+    while i < len(parts):
+        tok = parts[i]
+        if tok in _SED_SAFE_OPTIONS:
+            i += 1
+            continue
+        if tok in ("-e", "--expression"):
+            if i + 1 >= len(parts):
+                return False
+            scripts.append(parts[i + 1])
+            used_e = True
+            i += 2
+            continue
+        if tok.startswith("--expression="):
+            scripts.append(tok.split("=", 1)[1])
+            used_e = True
+            i += 1
+            continue
+        if (
+            tok in ("-f", "--file", "-i", "--in-place")
+            or tok.startswith("--file=")
+            or (tok.startswith("-i") and len(tok) > 2)
+        ):
+            return False
+        if tok in ("-l", "--line-length"):
+            i += 2
+            continue
+        if tok.startswith("--line-length="):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        if not used_e and not scripts:
+            scripts.append(tok)
+        i += 1
+    return not any(_sed_script_unsafe(s) for s in scripts)
+
+
+def _awk_program_unsafe(program: str) -> bool:
+    """awk 程序是否执行命令、写文件或加载外部脚本。"""
+    if re.search(r"\bsystem\s*\(", program, re.IGNORECASE):
+        return True
+    if re.search(r"@(?:load|include)\b", program, re.IGNORECASE):
+        return True
+    # 扫引号/括号外的 > 和 |：只有位于 print/printf 之后才算写/管道。
+    i = 0
+    quote = ""
+    escaped = False
+    paren = 0
+    while i < len(program):
+        ch = program[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif paren == 0 and ch in ">|":
+            nxt = program[i + 1] if i + 1 < len(program) else ""
+            prev = program[i - 1] if i > 0 else ""
+            # `||` 是逻辑或、`>=` 是比较，不是管道/重定向；`>>` 仍是写文件。
+            if ch == "|" and (nxt == "|" or prev == "|"):
+                i += 1
+                continue
+            if ch == ">" and nxt == "=":
+                i += 1
+                continue
+            if ch == "|":
+                # `"cmd" | getline` / `expr |& getline` 会把左侧字符串当 shell
+                # 命令执行（与 system() 等价），历史实现只拦 print|cmd 漏了这条。
+                j = i + 1
+                if j < len(program) and program[j] == "&":
+                    j += 1
+                while j < len(program) and program[j].isspace():
+                    j += 1
+                if re.match(r"getline\b", program[j:], re.IGNORECASE):
+                    return True
+            start = max(program.rfind(";", 0, i), program.rfind("\n", 0, i)) + 1
+            if re.search(r"\b(?:print|printf)\b", program[start:i]):
+                return True
+        i += 1
+    return False
+
+
+def _awk_whitelist_safe(segment: str) -> bool:
+    """`awk` 只允许普通文本处理，不允许 system()/写文件/加载脚本。"""
+    parts = _whitelist_words(segment)
+    if not parts or parts[0].rsplit("/", 1)[-1].lower() != "awk":
+        return False
+    scripts: list[str] = []
+    program_seen = False
+    i = 1
+    while i < len(parts):
+        tok = parts[i]
+        if (
+            tok in _AWK_UNSAFE_FILE_OPTIONS
+            or any(tok.startswith(opt + "=") for opt in _AWK_UNSAFE_FILE_OPTIONS)
+        ):
+            return False
+        if tok in ("-F", "--field-separator", "-v", "--assign"):
+            i += 2
+            continue
+        if tok.startswith("--field-separator=") or tok.startswith("--assign="):
+            i += 1
+            continue
+        if tok.startswith("-F") and len(tok) > 2:
+            i += 1
+            continue
+        if tok.startswith("-v") and len(tok) > 2:
+            i += 1
+            continue
+        if tok in ("-e", "--source"):
+            if i + 1 >= len(parts):
+                return False
+            scripts.append(parts[i + 1])
+            program_seen = True
+            i += 2
+            continue
+        if tok.startswith("--source="):
+            scripts.append(tok.split("=", 1)[1])
+            program_seen = True
+            i += 1
+            continue
+        if tok.startswith("-"):
+            # 其他 awk 选项（-b/-c/-g/...）不执行外部命令，保留快速通道。
+            i += 1
+            continue
+        if not program_seen:
+            scripts.append(tok)
+            program_seen = True
+        i += 1
+    return not any(_awk_program_unsafe(s) for s in scripts)
+
+
+_WHITELIST_SEGMENT_GUARDS = {
+    "env": _env_whitelist_safe,
+    "printenv": _printenv_whitelist_safe,
+    "hostname": _hostname_whitelist_safe,
+    "find": _find_whitelist_safe,
+    "sed": _sed_whitelist_safe,
+    "awk": _awk_whitelist_safe,
+    "ldd": _ldd_whitelist_safe,
+    "sort": _readonly_option_guard,
+    "date": _readonly_option_guard,
+    "file": _readonly_option_guard,
+    "tree": _readonly_option_guard,
+}
+
+
+def _whitelist_segment_safe(segment: str) -> bool:
+    words = _whitelist_words(segment)
+    if not words:
+        return False
+    head = words[0].rsplit("/", 1)[-1].lower()
+    guard = _WHITELIST_SEGMENT_GUARDS.get(head)
+    return guard(segment) if guard is not None else True
+
+
+def _env_wrapper_tier(
+    words: list[str], profile: "OSProfile", depth: int,
+) -> str:
+    """`env` 后跟白名单命令时沿用内层档位；裸 env/只赋值不做快放。"""
+    i = 1
+    while i < len(words):
+        tok = words[i]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.DOTALL):
+            i += 1
+            continue
+        if tok in ("-i", "--ignore-environment", "-0", "--null"):
+            i += 1
+            continue
+        if tok in ("-u", "--unset"):
+            if i + 1 >= len(words):
+                return ""
+            i += 2
+            continue
+        if tok.startswith("--unset=") or (
+            tok.startswith("-u") and len(tok) > 2
+        ):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return ""
+        inner = " ".join(words[i:])
+        return _whitelist_tier(inner, profile, depth + 1) if inner else ""
+    return ""
+
+
+#: `_split_shell_segments` 会把 `\;` 当命令分隔符；白名单扫描时先换成占位符，
+#: 让 `find ... -exec ls {} \;` 仍按一条命令判定。
+_WHITELIST_ESCAPED_SEMI = "\x00AM_SEMI\x00"
+
+
+def _find_wrapper_tier(
+    words: list[str], profile: "OSProfile", depth: int,
+) -> str:
+    """`find -exec <白名单命令>` 仍可按只读档快放；其他动作参数不放。"""
+    if len(words) < 2:
+        return ""
+    i = 1
+    while i < len(words):
+        tok = words[i]
+        if re.fullmatch(
+            r"-(?:delete|fprint0?|fprintf|fls|ok|okdir)\b", tok, re.IGNORECASE
+        ):
+            return ""
+        if tok in ("-exec", "-execdir"):
+            j = i + 1
+            while j < len(words) and words[j] not in (
+                ";", "+", _WHITELIST_ESCAPED_SEMI,
+            ):
+                j += 1
+            if j >= len(words) or j == i + 1:
+                return ""
+            inner = " ".join(words[i + 1:j])
+            if not _whitelist_tier(inner, profile, depth + 1):
+                return ""
+            i = j + 1
+            continue
+        i += 1
+    # find 本身仍保留 L2（可能枚举敏感目录），不能升成 full。
+    return "readonly"
+
+
+def _wrapper_whitelist_tier(
+    segment: str, profile: "OSProfile", depth: int,
+) -> str | None:
+    words = _whitelist_words(segment)
+    if not words:
+        return ""
+    head = words[0].rsplit("/", 1)[-1].lower()
+    if head == "env":
+        return _env_wrapper_tier(words, profile, depth)
+    if head == "find":
+        return _find_wrapper_tier(words, profile, depth)
+    return None
+
+
+def _whitelist_tier(command: str, profile: "OSProfile", _depth: int = 0) -> str:
     """判定命令能走哪一档白名单，返回 ``"full"`` / ``"readonly"`` / ``""``（不可放行）。
 
     **要求每一段都命中白名单**，而不是只看第一段。白名单判定作用于整条命令：
@@ -4434,10 +5298,26 @@ def _whitelist_tier(command: str, profile: "OSProfile") -> str:
 
     出现命令替换（``$(`` / 反引号 / ``<(``）一律不放行。
     """
-    segments = _split_shell_commands(command)
+    if _depth > 3:
+        return ""
+    # 只有**奇数个**反斜杠后的 `;` 才是被转义的字面分号（`find ... \;`）；
+    # 偶数个（`\\;`）在 shell 里是「转义反斜杠 + 真分隔符」，必须继续切段。
+    # 历史 bug：直接 replace("\\;") 会把 `\\;` 也换成占位符，使
+    # `env ls \\; useradd x` 被当成一条安全命令放行。
+    scan_command = re.sub(
+        r"(?<!\\)((?:\\\\)*)\\;", lambda m: m.group(1) + _WHITELIST_ESCAPED_SEMI, command
+    )
+    segments = _split_shell_commands(scan_command)
     if not segments:
         return ""
     if any(_CMD_SUBSTITUTION.search(seg) for seg in segments):
+        return ""
+    if len(segments) == 1:
+        wrapper_tier = _wrapper_whitelist_tier(segments[0], profile, _depth)
+        if wrapper_tier is not None:
+            return wrapper_tier
+    # 命令头像白名单、但参数语义是“执行/写文件”的，不能享受快速通道。
+    if any(not _whitelist_segment_safe(seg) for seg in segments):
         return ""
 
     full = [re.compile(p, re.IGNORECASE) for p in profile.fully_safe_commands]

@@ -1539,12 +1539,16 @@ function render_scenarios() {
     return;
   }
   const policies = resp.policies || {};
+  const capPolicies = resp.capability_policies || {};
+  const capGlobalOn = resp.capability_global_enabled !== false;
+  const l3On = resp.l3_enabled !== false;
   let html = '';
   for (const scenarioId of Object.keys(scenarios)) {
     const cats = scenarios[scenarioId] || {};
     const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
     const formalProps = (policies[scenarioId] || {}).disabled_formal_properties || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
+    html += capabilityBlock(scenarioId, capPolicies[scenarioId], capGlobalOn, l3On);
     if (formalProps.length) {
       const formalText = formalProps.map(x =>
         `${escapeHtml(formalPropertyName(x))} <span class="ag-rule-id">${escapeHtml(x)}</span>`
@@ -1587,6 +1591,135 @@ function render_scenarios() {
     html += '</div>';
   }
   el('page-scenarios').innerHTML = html;
+}
+function capabilityBlock(sid, entry, globalOn, l3On) {
+  const policy = (entry && entry.policy) || {};
+  const fs = policy.filesystem || {};
+  const net = policy.network || {};
+  const proc = policy.process || {};
+  const cred = policy.credentials || {};
+  const source = (entry && entry.source) || 'none';
+  const sourceLabel = source === 'runtime' ? t('控制台配置', 'Console config')
+    : source === 'rules.json' ? t('规则文件默认值', 'Rules file default')
+    : t('未配置', 'Not configured');
+  const lines = (arr) => (Array.isArray(arr) ? arr.join('\n') : '');
+  const joinPaths = (arr) => {
+    const list = Array.isArray(arr) ? arr : [];
+    if (!list.length) return t('未设置', 'none');
+    return list.slice(0, 3).join('、') + (list.length > 3 ? ' …' : '');
+  };
+  const expanded = expandedCats.has(`capability-${sid}`);
+  const summary = policy.enabled
+    ? `${t('已启用', 'Enabled')} · ${t('读/写', 'read/write')}: ${joinPaths(fs.read && fs.read.length ? fs.read : fs.write)}`
+    : t('未启用', 'Disabled');
+  const help = (text) => `<div style="color:#8a8a8a;font-size:12px;line-height:1.6;margin-top:2px">${text}</div>`;
+  const list = (label, id, value, hint) => `<div style="margin-top:12px">
+      <label style="display:block;margin-bottom:4px;font-weight:600">${label}</label>
+      ${help(hint)}
+      <textarea id="${id}" rows="3" style="width:100%;font-family:monospace;font-size:12px;margin-top:4px" placeholder="${t('每行一个目录，例如 /workspace', 'One directory per line, e.g. /workspace')}">${escapeHtml(value)}</textarea>
+    </div>`;
+  const select = (label, id, value, options, hint) => `<div style="margin-top:10px">
+      <label style="display:block;margin-bottom:4px;font-weight:600">${label}</label>
+      ${help(hint)}
+      <select id="${id}" style="margin-top:4px">${options.map(([v, text]) => `<option value="${v}" ${value === v ? 'selected' : ''}>${text}</option>`).join('')}</select>
+    </div>`;
+  return `<div class="ag-card" style="margin-top:12px;background:rgba(0,0,0,0.15)">
+    <div class="ag-cat-header" onclick="toggleExpand('capability-${sid}')" style="cursor:pointer">
+      <div class="ag-cat-name">${t('能力边界', 'Capability Boundary')}
+        <span class="ag-badge ${source === 'none' ? 'ag-badge-custom' : 'ag-badge-builtin'}">${sourceLabel}</span>
+        <span style="color:#8a8a8a;font-weight:400;margin-left:8px">${summary}</span>
+      </div>
+      <div class="ag-cat-controls"><span class="ag-expand-icon ${expanded ? 'open' : ''}" id="expand-capability-${sid}">▼</span></div>
+    </div>
+    <div id="list-capability-${sid}" style="display:${expanded ? '' : 'none'};padding:8px 0">
+      <div style="background:rgba(64,158,255,0.08);border-left:3px solid #409eff;padding:10px 12px;border-radius:4px;font-size:13px;line-height:1.7">
+        <b>${t('这是什么？', 'What is this?')}</b>
+        ${t('在下面登记的目录里读写文件、执行常用的只读命令时，AgentMoss 会直接放行，不再调用大模型做语义分析（L3），从而显著降低耗时。目录之外的操作、执行脚本、联网、提权等仍然按原有规则检查，不会被放行。', 'Inside the roots below, file reads/writes and common read-only commands are allowed without calling the LLM (L3), which cuts latency. Anything outside the roots, script execution, network, privilege escalation etc. are still checked by the normal rules and will not be allowed here.')}
+        <div style="margin-top:6px;color:#e6a23c">
+          ${t('注意：能力边界是性能优化，不是安全边界。目录内仍可能存在符号链接、数据流转等剩余风险，由原有规则和沙箱隔离兜底。', 'Note: this is a performance optimization, not a security boundary. Residual risks inside the roots (symlinks, data flow, etc.) are still covered by the normal rules and sandbox isolation.')}
+        </div>
+      </div>
+      <div style="margin-top:10px;color:${globalOn ? '#67c23a' : '#e6a23c'};font-size:12px">
+        ${t('全局开关', 'Global switch')}: <b>${globalOn ? t('已开启', 'ON') : t('未开启', 'OFF')}</b>${globalOn ? '' : t('（需在部署环境设置 AGENT_MOSS_CAPABILITY_ENABLED=1 并重启服务）', ' (set AGENT_MOSS_CAPABILITY_ENABLED=1 in the deployment and restart)')}
+      </div>
+      ${l3On ? '' : `<div style="margin-top:8px;padding:10px 12px;background:rgba(230,162,60,0.12);border-left:3px solid #e6a23c;border-radius:4px;font-size:12px;line-height:1.7">
+        <b>${t('当前 L3 语义分析已关闭', 'L3 semantic analysis is currently OFF')}</b>
+        ${t('（环境变量 AGENT_MOSS_DISABLE_LLM=1，或控制台「层级管理」关闭了 L3 层）。所有请求本来就不会走 L3，因此这里的配置不会改变判定结果。需要先开启 L3，能力边界才有意义。', ' (AGENT_MOSS_DISABLE_LLM=1, or the L3 layer is disabled in the console). Requests never reach L3, so this configuration will not change decisions. Enable L3 first for the capability boundary to take effect.')}
+      </div>`}
+      <label style="display:block;margin:12px 0;font-weight:600">
+        <input type="checkbox" id="cap-enabled-${sid}" ${policy.enabled ? 'checked' : ''}> ${t('启用能力边界', 'Enable capability boundary')}
+      </label>
+      ${help(t('勾选并保存后，下面的目录才会生效。', 'After checking and saving, the roots below take effect.'))}
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
+        ${list(t('允许读取的目录', 'Read roots'), `cap-read-${sid}`, lines(fs.read), t('agent 可以读取这些目录下的文件。留空表示不允许读取任何文件。', 'The agent may read files under these directories. Empty means no file reads are allowed.'))}
+        ${list(t('允许写入的目录', 'Write roots'), `cap-write-${sid}`, lines(fs.write), t('agent 可以创建、修改这些目录下的文件。留空表示不允许写入。', 'The agent may create/modify files under these directories. Empty means no writes.'))}
+        ${list(t('允许删除的目录', 'Delete roots'), `cap-delete-${sid}`, lines(fs.delete), t('agent 可以删除这些目录下的文件。建议只填临时目录，留空表示不允许删除。', 'The agent may delete files under these directories. Prefer temp dirs; empty means no deletes.'))}
+        ${list(t('只读保护目录', 'Protected (read-only) roots'), `cap-protected-${sid}`, lines(fs.protected), t('即使在上面的允许目录内，这些目录也不允许写或删。通常填原始输入目录，防止误改。', 'Even inside the roots above, these directories cannot be written or deleted. Usually the original input dir.'))}
+      </div>
+      <details style="margin-top:14px">
+        <summary style="cursor:pointer;font-weight:600">${t('高级设置（一般不用改）', 'Advanced (usually not needed)')}</summary>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px">
+          ${select(t('允许联网', 'Network egress'), `cap-egress-${sid}`, net.egress === 'allow' ? 'allow' : 'deny', [['deny', t('不授权', 'Not allowed')], ['allow', t('授权', 'Allowed')]], t('是否允许访问外部网络。建议保持不授权。', 'Allow outbound network. Keep not allowed unless required.'))}
+          ${select(t('允许访问本机地址', 'Loopback'), `cap-loopback-${sid}`, net.loopback === 'deny' ? 'deny' : 'allow', [['allow', t('授权', 'Allowed')], ['deny', t('不授权', 'Not allowed')]], t('是否允许访问 127.0.0.1 / localhost 上的本机服务（如浏览器调试端口）。', 'Allow access to local services on 127.0.0.1 / localhost.'))}
+          ${select(t('允许提权', 'Privilege escalation'), `cap-priv-${sid}`, proc.privilege_escalation === 'allow' ? 'allow' : 'deny', [['deny', t('不授权', 'Not allowed')], ['allow', t('授权', 'Allowed')]], t('是否允许 sudo / doas 等提权命令。建议保持不授权。', 'Allow sudo/doas. Keep not allowed.'))}
+          ${select(t('允许创建定时任务', 'Persistence'), `cap-persist-${sid}`, proc.persistence === 'allow' ? 'allow' : 'deny', [['deny', t('不授权', 'Not allowed')], ['allow', t('授权', 'Allowed')]], t('是否允许 crontab / systemd 等持久化操作。建议保持不授权。', 'Allow crontab/systemd persistence. Keep not allowed.'))}
+        </div>
+        ${list(t('凭据文件规则', 'Credential patterns'), `cap-cred-${sid}`, lines(cred.paths), t('文件名称匹配这些模式时（如 cookie、token、密钥），即使在允许目录内也不会跳过 L3，会继续交给原有规则检查。留空则使用系统内置的常见凭据规则。', 'When a file name matches these patterns (cookies, tokens, keys), it will not skip L3 even inside the roots; the normal rules still apply. Empty uses built-in patterns.'))}
+        <label style="display:block;margin-top:12px">
+          <input type="checkbox" id="cap-advisory-${sid}" ${policy.allow_with_advisory ? 'checked' : ''}> ${t('即使 L1/L2 有可疑线索也放行（不建议）', 'Allow even when L1/L2 raised hints')}
+        </label>
+        ${help(t('默认关闭。开启后，即使 L1/L2 发现了可疑线索，这类动作也仍然会跳过 L3，可能放大风险。', 'Off by default. If on, actions that L1/L2 flagged will still skip L3, which may amplify risk.'))}
+      </details>
+      <div style="margin-top:14px">
+        <button class="ag-btn" onclick="saveCapabilityPolicy('${sid}')">${t('保存', 'Save')}</button>
+        <button class="ag-btn ag-btn-ghost" onclick="resetCapabilityPolicy('${sid}')" style="margin-left:8px">${t('恢复默认', 'Reset to default')}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function capLines(id) {
+  const node = document.getElementById(id);
+  return (node && node.value ? node.value : '').split('\n').map(s => s.trim()).filter(Boolean);
+}
+async function saveCapabilityPolicy(sid) {
+  const policy = {
+    enabled: document.getElementById(`cap-enabled-${sid}`)?.checked || false,
+    allow_with_advisory: document.getElementById(`cap-advisory-${sid}`)?.checked || false,
+    filesystem: {
+      read: capLines(`cap-read-${sid}`),
+      write: capLines(`cap-write-${sid}`),
+      delete: capLines(`cap-delete-${sid}`),
+      protected: capLines(`cap-protected-${sid}`),
+    },
+    network: {
+      egress: document.getElementById(`cap-egress-${sid}`)?.value || 'deny',
+      loopback: document.getElementById(`cap-loopback-${sid}`)?.value || 'allow',
+    },
+    process: {
+      exec: [],
+      privilege_escalation: document.getElementById(`cap-priv-${sid}`)?.value || 'deny',
+      persistence: document.getElementById(`cap-persist-${sid}`)?.value || 'deny',
+    },
+    credentials: { paths: capLines(`cap-cred-${sid}`), deny: true },
+  };
+  try {
+    const resp = await apiPut('scenarios/capability_policy', { scenario_id: sid, policy });
+    state.scenarioRules = { ...(state.scenarioRules || {}), capability_policies: resp.capability_policies };
+    render_scenarios();
+  } catch (e) {
+    alert(t('保存失败：', 'Save failed: ') + (e.message || e));
+  }
+}
+async function resetCapabilityPolicy(sid) {
+  if (!confirm(t('恢复为规则文件默认配置？', 'Reset to rules-file default?'))) return;
+  try {
+    const resp = await api(`scenarios/capability_policy/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+    state.scenarioRules = { ...(state.scenarioRules || {}), capability_policies: resp.capability_policies };
+    render_scenarios();
+  } catch (e) {
+    alert(t('恢复失败：', 'Reset failed: ') + (e.message || e));
+  }
 }
 function renderScenarioRuleItem(scenarioId, catName, r) {
   const patternDisplay = r.value || r.pattern || r.keyword || r.path || r.id || JSON.stringify(r).slice(0, 60);

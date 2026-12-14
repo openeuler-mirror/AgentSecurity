@@ -2197,6 +2197,50 @@ def update_scenario_category_enabled(scenario_id: str, category: str, enabled: b
     return runtime
 
 
+#: 能力边界（Capability Policy）分区：scenario_id → 策略 dict。
+#: 独立于 scenario_rules（那里只存检测规则开关）；缺省时回退 rules.json 的
+#: capability_policy 字段。Console 保存/恢复默认都落在这里。
+_CAPABILITY_POLICY_PARTITION = "scenario_capability_policy"
+
+
+def get_scenario_capability_policy(scenario_id: str) -> dict | None:
+    """读某场景的能力策略（runtime 分区）。
+
+    Returns:
+        策略 dict；Console 从未保存过该场景时返回 ``None``（调用方回退 rules.json）。
+    """
+    if not scenario_id:
+        return None
+    try:
+        runtime = load_runtime_config()
+    except Exception:  # noqa: BLE001
+        return None
+    policy = runtime.get(_CAPABILITY_POLICY_PARTITION, {}).get(scenario_id)
+    return policy if isinstance(policy, dict) else None
+
+
+def update_scenario_capability_policy(scenario_id: str, policy: dict) -> dict:
+    """保存某场景的能力策略到 runtime 分区（Console 写入）。
+
+    校验由调用方（Console 路由）先用 ``CapabilityPolicy.from_dict`` 完成；
+    这里只负责落盘。
+    """
+    runtime = load_runtime_config()
+    runtime.setdefault(_CAPABILITY_POLICY_PARTITION, {})[scenario_id] = policy
+    save_runtime_config(runtime)
+    return policy
+
+
+def reset_scenario_capability_policy(scenario_id: str) -> None:
+    """删除某场景的 runtime 能力策略（恢复 rules.json 默认）。"""
+    runtime = load_runtime_config()
+    partition = runtime.get(_CAPABILITY_POLICY_PARTITION, {})
+    partition.pop(scenario_id, None)
+    if not partition:
+        runtime.pop(_CAPABILITY_POLICY_PARTITION, None)
+    save_runtime_config(runtime)
+
+
 def _ltl_rules_to_runtime() -> dict:
     """mc_rules.json 的 LTL 规则 → L2_2 分区（每条含 enabled，出厂默认全开）。
 

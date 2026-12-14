@@ -41,14 +41,19 @@ from ..infra.runtime_config import (
     add_scenario_rule,
     delete_scenario_rule,
     update_scenario_category_enabled,
+    get_scenario_capability_policy,
+    update_scenario_capability_policy,
+    reset_scenario_capability_policy,
     get_env_overrides,
     generate_source_defaults,
     get_runtime_config_path,
+    is_layer_enabled,
     RUNTIME_CONFIG_DIR,
 )
 from ..infra.rules_mode import (
     get_rules_mode, is_builtin_only, is_runtime_config_disabled,
 )
+from ..infra.config import is_capability_enabled, is_llm_enabled
 from ..infra.edition_scope import is_allowed
 from ..rules_loader import resolve_scenario_rules_file
 from ..engine.skill_engine import default_skills_dir
@@ -324,6 +329,11 @@ class ScenarioCategoryToggle(BaseModel):
     scenario_id: str
     category: str
     enabled: bool
+
+
+class ScenarioCapabilityPolicy(BaseModel):
+    scenario_id: str
+    policy: dict
 
 
 # ==================== SPA ====================
@@ -664,7 +674,10 @@ def _ensure_agent_in_scope(agent_id: str) -> None:
 
 
 def _ensure_scenario_in_scope(scenario_id: str) -> None:
-    if not is_allowed("scenarios", scenario_id):
+    from ..infra.paths import is_safe_id
+    # 交付范围 + 目录穿越双重校验：scenario_id 会被拼进 runtime 分区/文件路径，
+    # `../../x` 必须在入口就被拒绝（不能只依赖下游 resolve）。
+    if not is_safe_id(scenario_id) or not is_allowed("scenarios", scenario_id):
         raise HTTPException(status_code=404, detail=f"scenario {scenario_id} 不在本交付范围内")
 
 
@@ -777,6 +790,37 @@ def _scenario_policies(scenario_ids: list[str]) -> dict:
     return out
 
 
+def _capability_policy_views(scenario_ids: list[str]) -> dict:
+    """返回每个场景的能力边界配置（供 Console 可视化/编辑）。
+
+    优先级与引擎一致：runtime 分区（Console 保存）> rules.json 的
+    ``capability_policy``（出厂默认）。两者都没有时 ``source=none``。
+    """
+    out: dict[str, dict] = {}
+    for sid in scenario_ids:
+        runtime_policy = None
+        try:
+            runtime_policy = get_scenario_capability_policy(sid)
+        except Exception:  # noqa: BLE001 — 读失败不阻断 Console
+            runtime_policy = None
+        if runtime_policy is not None:
+            out[sid] = {"policy": runtime_policy, "source": "runtime"}
+            continue
+        rules_policy = None
+        try:
+            path = resolve_scenario_rules_file(sid)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                rules_policy = data.get("capability_policy")
+        except Exception:  # noqa: BLE001
+            rules_policy = None
+        if isinstance(rules_policy, dict):
+            out[sid] = {"policy": rules_policy, "source": "rules.json"}
+        else:
+            out[sid] = {"policy": None, "source": "none"}
+    return out
+
+
 @router.get("/api/scenarios", dependencies=[Depends(auth_dependency)])
 def get_scenarios():
     """获取所有场景定制规则（含 enabled 状态，供 console 展示）。
@@ -787,9 +831,48 @@ def get_scenarios():
     all_scenarios = get_scenario_rules(_runtime_for_view())
     enabled = [sid for sid in _enabled_scenario_ids() if is_allowed("scenarios", sid)]
     if not enabled:
-        return {"scenarios": {}, "enabled": [], "policies": {}}
+        return {"scenarios": {}, "enabled": [], "policies": {}, "capability_policies": {}}
     shown = {sid: all_scenarios[sid] for sid in enabled if sid in all_scenarios}
-    return {"scenarios": shown, "enabled": enabled, "policies": _scenario_policies(enabled)}
+    return {
+        "scenarios": shown,
+        "enabled": enabled,
+        "policies": _scenario_policies(enabled),
+        "capability_policies": _capability_policy_views(enabled),
+        # 部署级总开关（AGENT_MOSS_CAPABILITY_ENABLED=1）。Console 只读展示，
+        # 避免用户勾选了策略却不知道全局开关未开。
+        "capability_global_enabled": is_capability_enabled(),
+        # L3 是否启用：L3 关闭时所有请求本来就不会走 L3，能力边界的配置
+        # 不会改变判定结果，Console 据此显示联动提示。
+        "l3_enabled": is_llm_enabled() and is_layer_enabled("L3_llm_analysis"),
+    }
+
+
+@router.put("/api/scenarios/capability_policy", dependencies=[Depends(auth_dependency)])
+def save_scenario_capability_policy(body: ScenarioCapabilityPolicy):
+    """保存场景能力边界配置（写入 runtime 分区，立即生效）。
+
+    保存前用与引擎相同的 ``CapabilityPolicy.from_dict`` 校验；非法配置返回 400，
+    不落盘，避免"半份策略"让 allow_roots 意外变宽。
+    """
+    from ..infra.capability_policy import CapabilityPolicy, CapabilityPolicyError
+
+    _ensure_scenario_in_scope(body.scenario_id)
+    try:
+        CapabilityPolicy.from_dict(body.policy, source="console")
+    except CapabilityPolicyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    update_scenario_capability_policy(body.scenario_id, body.policy)
+    enabled = _enabled_scenario_ids()
+    return {"capability_policies": _capability_policy_views(enabled)}
+
+
+@router.delete("/api/scenarios/capability_policy/{scenario_id}", dependencies=[Depends(auth_dependency)])
+def reset_scenario_capability_policy_route(scenario_id: str):
+    """恢复场景能力边界为 rules.json 默认值（删除 runtime 分区）。"""
+    _ensure_scenario_in_scope(scenario_id)
+    reset_scenario_capability_policy(scenario_id)
+    enabled = _enabled_scenario_ids()
+    return {"capability_policies": _capability_policy_views(enabled)}
 
 
 @router.put("/api/scenarios/rules/enabled", dependencies=[Depends(auth_dependency)])

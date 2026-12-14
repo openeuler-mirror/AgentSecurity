@@ -89,8 +89,54 @@ class _PooledLimiter:
             return dict(self._counts)
 
 
-def _busy(detail: str, status: int = 503) -> JSONResponse:
+#: 拒绝日志限频：同一 (status, pool, key) 每 5 秒最多一条，附被抑制条数。
+_REJECT_LOG_INTERVAL = 5.0
+_REJECT_LOG_LAST: dict[str, float] = {}
+_REJECT_LOG_SUPPRESSED: dict[str, int] = {}
+_REJECT_LOG_LOCK = __import__("threading").Lock()
+
+
+def _log_reject(status: int, detail: str, *, key: str = "", pool: str = "", path: str = "") -> None:
+    """记录一次并发/限流拒绝（限频）。
+
+    不限频会被攻击者刷爆日志；完全不记又会让「服务看起来正常、实际一直在 503」
+    无法察觉。折中：同一主体/池每 5 秒一条，并带窗口内被抑制的条数。
+    key 是 ``p:<主体哈希>`` 或 ``c:<来源 IP>``，不含凭证原文。
+    """
+    try:
+        import time
+
+        tag = f"{status}|{pool}|{key}"
+        now = time.monotonic()
+        with _REJECT_LOG_LOCK:
+            if now - _REJECT_LOG_LAST.get(tag, 0.0) < _REJECT_LOG_INTERVAL:
+                _REJECT_LOG_SUPPRESSED[tag] = _REJECT_LOG_SUPPRESSED.get(tag, 0) + 1
+                return
+            suppressed = _REJECT_LOG_SUPPRESSED.pop(tag, 0)
+            _REJECT_LOG_LAST[tag] = now
+            if len(_REJECT_LOG_LAST) > 4096:
+                cutoff = now - _REJECT_LOG_INTERVAL * 12
+                for k in [k for k, t in _REJECT_LOG_LAST.items() if t < cutoff]:
+                    _REJECT_LOG_LAST.pop(k, None)
+                    _REJECT_LOG_SUPPRESSED.pop(k, None)
+        logger.warning(
+            "请求被拒: status=%d pool=%s key=%s path=%s detail=%s suppressed=%d",
+            status, pool or "-", key or "-", path or "-", detail, suppressed,
+        )
+    except Exception:  # noqa: BLE001 —— 日志失败绝不能影响拒绝响应
+        pass
+
+
+def _busy(
+    detail: str,
+    status: int = 503,
+    *,
+    key: str = "",
+    pool: str = "",
+    path: str = "",
+) -> JSONResponse:
     """并发超限响应，带 ``Connection: close`` 缩短连接占用。"""
+    _log_reject(status, detail, key=key, pool=pool, path=path)
     try:
         from ..infra import metrics as _m
 
@@ -269,6 +315,15 @@ def create_app() -> FastAPI:
         except Exception as exc:  # noqa: BLE001 —— 日志初始化失败不能拖垮服务
             logging.getLogger(__name__).warning("日志初始化失败: %s", exc)
 
+        # L3 异步队列恢复（2026-12）：worker 不能只在“新请求入队”时才启动，
+        # 否则进程重启后上次遗留的 pending 任务永远没人处理。
+        try:
+            from ..engine.l3_async import start_workers
+
+            start_workers()
+        except Exception as exc:  # noqa: BLE001 —— 异步审计失败不影响实时服务
+            logging.getLogger(__name__).warning("启动 L3 异步 worker 失败: %s", exc)
+
         # ⚠️ 显式设置分析线程池大小（2026-11，客户 TPS < 1 的根因之一）：
         # `/api/v1/analyze` 通过 `loop.run_in_executor(None, ...)` 执行，而 `None`
         # 用的是 Python 默认线程池 `min(32, cpu+4)` —— **8 核机器只有 12 个**。
@@ -366,8 +421,18 @@ def create_app() -> FastAPI:
             return
         stop_managers()
 
+    async def stop_l3_async_workers():
+        """停止 L3 异步审计 worker（daemon 线程，退出前尽量收尾）。"""
+        try:
+            from ..engine.l3_async import shutdown as stop_l3_async
+
+            stop_l3_async()
+        except Exception:  # noqa: BLE001 —— 关闭失败不能影响服务退出
+            pass
+
     # 用 router.add_event_handler 而非 @app.on_event，避免新增 FastAPI 弃用告警。
     app.router.add_event_handler("shutdown", close_prefilter_manager)
+    app.router.add_event_handler("shutdown", stop_l3_async_workers)
 
     # CORS：**不再默认全放行**（2026-10 安全加固）。
     # 为什么收紧是安全的：Console 前端用的是相对路径 fetch（同源），iframe 嵌入时
@@ -486,6 +551,10 @@ def create_app() -> FastAPI:
         # 4) 限流（0 = 不限，默认）
         if _limiter.enabled and path.startswith("/api/"):
             if not await _limiter.allow(_rate_key(request, principal)):
+                _log_reject(
+                    429, "请求过于频繁，请稍后重试",
+                    key=_rate_key(request, principal), pool="rate_limit", path=path,
+                )
                 headers = {"Retry-After": "1"}
                 if gate_call_id is not None:
                     headers[sp.GATE_RATE_LIMIT_HEADER] = gate_call_id
@@ -510,13 +579,22 @@ def create_app() -> FastAPI:
             #     不是攻击，不能把正常业务全当成未认证。
             if not principal and sp.auth_enabled():
                 if not await _take("unauth:total", sp.unauth_inflight()):
-                    return _busy("未认证请求并发超限，请持凭证访问")
+                    return _busy(
+                        "未认证请求并发超限，请持凭证访问",
+                        key="unauth:total", pool="unauth", path=path,
+                    )
                 if not await _take(_unauth_ip_key(request), sp.unauth_per_ip()):
-                    return _busy("该来源的未认证请求并发超限")
+                    return _busy(
+                        "该来源的未认证请求并发超限",
+                        key=_unauth_ip_key(request), pool="unauth", path=path,
+                    )
             else:
                 _bound = sp.bound_agent_of(principal)
                 if _bound and not await _take(f"agent:{_bound}", sp.agent_inflight()):
-                    return _busy(f"agent '{_bound}' 的并发超限，请稍后重试", 429)
+                    return _busy(
+                        f"agent '{_bound}' 的并发超限，请稍后重试", 429,
+                        key=f"agent:{_bound}", pool="agent", path=path,
+                    )
 
             # 5.2 路径池：Console 打满只占 ops 池，不挤占 analyze 的 biz 池；
             #     review 单独 1 条，全量回顾不能和实时分析抢并发
@@ -526,13 +604,19 @@ def create_app() -> FastAPI:
                 _qkey = _rate_key(request, principal)
                 _q_n, _q_abusive = sp.note_queue_reject(_qkey)
                 if _q_abusive and sp.queue_abuse_action() == "deny":
-                    return _busy("并发拒绝过于频繁，疑似恶意请求", 429)
+                    return _busy(
+                        "并发拒绝过于频繁，疑似恶意请求", 429,
+                        key=_qkey, pool="abuse", path=path,
+                    )
                 if _q_abusive:
                     logger.warning(
                         "⚠️ 疑似恶意并发占用: key=%s 窗口内被拒 %d 次（阈值 %d）",
                         _qkey, _q_n, sp.queue_abuse_threshold(),
                     )
-                response = _busy("服务繁忙（并发已满），请稍后重试")
+                response = _busy(
+                    "服务繁忙（并发已满），请稍后重试",
+                    key=_qkey, pool=_pool, path=path,
+                )
                 if gate_call_id is not None:
                     response.headers[sp.GATE_BUSY_HEADER] = gate_call_id
                 return response

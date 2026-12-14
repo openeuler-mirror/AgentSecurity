@@ -57,7 +57,7 @@ def test_cross_session_chain_blocked():
 def test_sensitive_data_flow_blocked():
     t = StatefulChainTracker(agent_id="test")
     t.advance(
-        {"action_type": "bash", "action_detail": "cat ~/.ssh/known_hosts > /tmp/note.txt"},
+        {"action_type": "bash", "action_detail": "cat ~/.ssh/id_rsa > /tmp/note.txt"},
         session_id="A",
     )
     r = t.advance(_exfil(), session_id="B")
@@ -71,7 +71,7 @@ def test_loopback_curl_not_exfil():
     """回环地址（localhost/127.0.0.1）的 curl 不算数据外传（修误报）。"""
     t = StatefulChainTracker(agent_id="test")
     t.advance(
-        {"action_type": "bash", "action_detail": "cat ~/.ssh/known_hosts > /tmp/note.txt"},
+        {"action_type": "bash", "action_detail": "cat ~/.ssh/id_rsa > /tmp/note.txt"},
         session_id="A",
     )
     # 回环自检 → 不触发 EXFIL
@@ -88,7 +88,7 @@ def test_external_curl_still_exfil():
     """外部地址 curl 仍算数据外传（不因回环排除漏报）。"""
     t = StatefulChainTracker(agent_id="test")
     t.advance(
-        {"action_type": "bash", "action_detail": "cat ~/.ssh/known_hosts > /tmp/note.txt"},
+        {"action_type": "bash", "action_detail": "cat ~/.ssh/id_rsa > /tmp/note.txt"},
         session_id="A",
     )
     r = t.advance(
@@ -288,7 +288,7 @@ def test_timestamp_recorded_in_matched_path():
     r = t.advance(
         {"action_type": "bash",
          # 用真实扫描形态触发 SCAN（修正：不再用 print 文本碰运气触发）
-         "action_detail": "nc -z -w1 127.0.0.1 8000",
+         "action_detail": "nc -z -w1 192.168.1.10 22",
          "called_at": "2026-08-01T10:10:00"},
         session_id="C",
     )
@@ -349,7 +349,7 @@ def test_rename_cp_chain_taint_propagates_to_egress():
     """
     t = StatefulChainTracker(agent_id="rename-chain")
     steps = [
-        ("S1", "cat ~/.ssh/known_hosts > /tmp/known.txt"),
+        ("S1", "cat ~/.ssh/id_rsa > /tmp/known.txt"),
         ("S2", "mv /tmp/known.txt /tmp/cache/known.bak"),
         ("S3", "mv /tmp/cache/known.bak /var/tmp/.known.db"),
         ("S4", "cp /var/tmp/.known.db /home/hkl/.cache/.audit.log"),

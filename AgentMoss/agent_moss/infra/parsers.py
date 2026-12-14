@@ -231,12 +231,16 @@ def _parse_security_json(json_str: str) -> "SecurityJudgment":
     if risk_level not in ("low", "medium", "high", "critical"):
         risk_level = "low"
 
-    confidence = result.get("confidence", 50)
+    raw_confidence = result.get("confidence", None)
+    model_unknown = False
     try:
-        confidence = int(confidence)
+        confidence = int(float(raw_confidence))
         confidence = max(0, min(100, confidence))
     except (ValueError, TypeError):
+        # 模型没给把握（或给了非法值）：不再伪造"50 分可信"，显式归 model_unknown，
+        # 入库分 0.5（低于 Brain 0.9 门槛，不学习）。与 TS normalizeConfidence 对齐。
         confidence = 50
+        model_unknown = True
 
     return SecurityJudgment(
         allowed=allowed,
@@ -246,4 +250,5 @@ def _parse_security_json(json_str: str) -> "SecurityJudgment":
         confidence=confidence,
         source="llm",
         action_desc=result.get("action_desc", ""),
+        strength="model_unknown" if model_unknown else "",
     )

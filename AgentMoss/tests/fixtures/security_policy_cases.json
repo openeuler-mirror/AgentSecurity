@@ -7,8 +7,7 @@
     "chain_detail": "redacted",
     "max_body_bytes": 16777216,
     "auth_mode": "auto",
-    "auth_enabled_when_off": false,
-    "queue_wait_sec": 5
+    "auth_enabled_when_off": false
   },
   "origin": [
     {

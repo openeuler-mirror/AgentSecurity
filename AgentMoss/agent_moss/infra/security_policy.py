@@ -17,7 +17,6 @@
 | ``AGENT_MOSS_CHAIN_DETAIL`` | ``redacted`` | 组合链返回：``redacted`` 隐藏跨会话命令原文，``full`` 全量 |
 | ``AGENT_MOSS_MAX_BODY_BYTES`` | 16MB | 请求体上限 |
 | ``AGENT_MOSS_MAX_INFLIGHT`` | 16 | 同时分析的最大请求数（**默认开启**）；0 = 不限（仅调试用） |
-| ``AGENT_MOSS_MAX_QUEUE`` | 256 | 超出并发后允许排队的数量（仅 ``MAX_INFLIGHT>0`` 时生效） |
 | ``AGENT_MOSS_RATE_LIMIT_QPS`` | 100 | 单主体每秒请求数上限（**默认开启**）；0 = 不限（仅调试用） |
 | ``AGENT_MOSS_LLM_HOST_ALLOWLIST`` | 空 | ``metadata.llm_config.baseUrl`` 允许的主机；空 = 不限主机（协议仍校验） |
 | ``AGENT_MOSS_TRUST_PRIVATE_LLM`` | ``1`` | 是否允许 baseUrl 指向内网/回环（本地模型常见，默认允许） |
@@ -826,16 +825,17 @@ def reset_auth_cache() -> None:
     _FD_TOKEN_CACHE.clear()
 
 
-# ==================== 恶意排队识别 ====================
+# ==================== 恶意并发识别 ====================
 
-#: 主体 → 最近被"排队拒绝"的时间戳。被 503/超时拒绝得异常频繁的主体，
+#: 主体 → 最近被"并发拒绝"的时间戳。被 503 拒绝得异常频繁的主体，
 #: 大概率不是正常业务（正常业务偶尔碰到一次 503 不会每秒好几次）。
+#: 环境变量名沿用 ``*_QUEUE_ABUSE_*``（存量部署兼容），语义是并发拒绝次数。
 _QUEUE_REJECTS: dict[str, list[float]] = {}
 _QUEUE_LOCK = __import__("threading").Lock()
 
 
 def queue_abuse_threshold() -> int:
-    """窗口内允许的排队拒绝次数；<=0 关闭（默认 10）。"""
+    """窗口内允许的并发拒绝次数；<=0 关闭（默认 10）。"""
     return _env_int("AGENT_MOSS_QUEUE_ABUSE_THRESHOLD", 10)
 
 
@@ -844,12 +844,12 @@ def queue_abuse_window() -> int:
 
 
 def queue_abuse_action() -> str:
-    """``log``（默认，只告警）或 ``deny``（对疑似恶意排队主体直接 429）。"""
+    """``log``（默认，只告警）或 ``deny``（对疑似恶意并发主体直接 429）。"""
     return (_env("AGENT_MOSS_QUEUE_ABUSE_ACTION", "log") or "log").lower()
 
 
 def note_queue_reject(key: str) -> tuple[int, bool]:
-    """记录一次"因排队满/超时被拒"，返回 ``(窗口内拒绝次数, 是否疑似恶意排队)``。"""
+    """记录一次"因并发池满被拒"，返回 ``(窗口内拒绝次数, 是否疑似恶意并发)``。"""
     limit = queue_abuse_threshold()
     if limit <= 0 or not key:
         return 0, False
@@ -1002,19 +1002,6 @@ def bound_agent_of(principal: str) -> str:
     return principal[len("agent:"):] if principal.startswith("agent:") else ""
 
 
-def max_queue() -> int:
-    """排队上限（仅 MAX_INFLIGHT>0 生效）。超了直接 503，不无限占内存。"""
-    return _env_int("AGENT_MOSS_MAX_QUEUE", 256)
-
-
-def queue_wait_sec() -> int:
-    """单个请求最多排队多久；超过返回 503。
-
-    安全网关卡在每次工具调用上，排太久比直接拒绝更糟 —— 默认 5 秒。
-    """
-    return _env_int("AGENT_MOSS_QUEUE_WAIT_SEC", 5)
-
-
 def rate_limit_qps() -> int:
     """单主体每秒请求数上限。**默认 100（开启）**；0 = 不限（仅调试用）。
 
@@ -1026,7 +1013,7 @@ def rate_limit_qps() -> int:
 def max_connections() -> int:
     """服务器同时接受的连接数上限（默认 128）。
 
-    补的是**连接层** DoS：只建立连接、慢慢发（slowloris），应用层的并发/排队管不到，
+    补的是**连接层** DoS：只建立连接、慢慢发（slowloris），应用层的并发池管不到，
     因为它压根没形成一个完整请求。配合 ``keep_alive`` 一起用。
     """
     return _env_int("AGENT_MOSS_MAX_CONNECTIONS", 128)
@@ -1055,7 +1042,6 @@ def describe() -> str:
         f"chain_detail={chain_detail_mode()}",
         f"max_body={max_body_bytes() // (1024 * 1024)}MB",
         f"max_inflight={max_inflight() or 'unlimited'}",
-        f"queue_wait={queue_wait_sec()}s",
         f"rate_limit={rate_limit_qps() or 'off'}qps",
     ]
     return " | ".join(parts)

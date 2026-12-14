@@ -48,6 +48,8 @@ def _j(source: str, allowed: bool = True) -> SecurityJudgment:
         ("llm_circuit_open", False, "circuit_open"),
         # L3 失败但前序层已拦截（结论不受影响）
         ("llm_failure_with_violation", False, "failed_but_blocked"),
+        # L3 异步模式：实时已放行，后台分析中（仅审计）
+        ("l3_async_pending", True, "pending"),
         # 前两层已给出结论，没走到 L3
         ("whitelist_bypass", True, "not_reached"),
         ("heuristic", False, "not_reached"),
@@ -74,7 +76,7 @@ def test_every_declared_outcome_is_reachable() -> None:
         "heuristic_and_logic_only", "disabled",
         "llm_budget_skipped",
         "llm_failure_fallback", "llm_circuit_open",
-        "llm_failure_with_violation",
+        "llm_failure_with_violation", "l3_async_pending",
         "whitelist_bypass", "heuristic", "logic_rule", "formal_engine",
     )
     derivable = {
