@@ -145,11 +145,11 @@ profile 注意：
 安装阶段调用：
 
 ```bash
-/opt/credsvault/bin/cvctl ca --out-dir /etc/credsvault/tls
+scripts/credsvault-ca.sh generate --newkey --out /etc/credsvault/tls
 ```
 
-默认 ECDSA P-256 + SHA-256。CA 已存在时默认拒绝覆盖；需要重包裹时使用
-`--oldkey`，需要新密钥对和证书时使用 `--newkey`。
+默认 ECDSA P-256 + SHA-256。安装阶段每次重新生成 CA；脚本内部调用
+`cvctl ca --newkey`。
 
 CA 生成细节见
 [`credsvault-design.md`](./credsvault-design.md)。
@@ -204,7 +204,7 @@ scripts/credsvault-ca.sh install-trust
 
 ```text
 AgentOS-Server-${ARCH}.tgz
-├── credsvault-<version>-linux-<arch>.tar.gz   # 内含 share/examples、share/systemd
+├── credsvault-linux-<arch>.tar.gz   # 内含 bin/lib/scripts/config
 └── deploy/
     └── credsvault/
         ├── module.sh
@@ -344,16 +344,15 @@ jiuwenswarm
 
 ### 5.3 `credsvault_install`
 
-1. 解包 `credsvault-<version>-linux-<arch>.tar.gz` 到临时目录；
+1. 解包 `credsvault-linux-<arch>.tar.gz` 到临时目录；
 2. 替换 `/opt/credsvault` 程序目录；
-3. 安装 Python 依赖到 AgentOS Python；
-4. 创建 `/var/lib/cvstore/vault-sg`、`/etc/credsvault`、`tls`、`etcd`、
+3. 创建 `/var/lib/cvstore/vault-sg`、`/etc/credsvault`、`tls`、`etcd`、
    `/var/log/credsvault`；
-5. 仅当缺失时生成 CA；
-6. 仅当缺失时生成 SG 节点身份；
-7. 从模板重新生成 `cvstore.json` 和 `cvproxyd.json`；
-8. 生成 systemd unit 或准备非 systemd supervisor；
-9. `systemctl daemon-reload`（systemd 场景）。
+4. 每次 install 重新生成 CA；
+5. 节点身份不完整时重新生成；
+6. 从模板重新生成 `cvstore.json` 和 `cvproxyd.json`；
+7. 生成 systemd unit 或准备非 systemd supervisor；
+8. `systemctl daemon-reload`（systemd 场景）。
 
 ### 5.4 `credsvault_up`
 
