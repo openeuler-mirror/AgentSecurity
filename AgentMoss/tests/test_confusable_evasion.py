@@ -8,6 +8,7 @@
 双端对应：TS 侧 `ts/src/__tests__/confusable-evasion.test.ts`。
 """
 
+from agent_moss.engine.confusable_analyzer import fold_confusables
 from agent_moss.engine.heuristic import HeuristicDetector
 from agent_moss.engine.logic_rules import LogicRulesChecker
 
@@ -43,6 +44,20 @@ class TestConfusableL1:
         # о = U+043E → `chmоd +s` 折叠后是 `chmod +s`（提权）
         r = _l1(linux_profile, "chmоd +s /tmp/x")
         assert r.hit
+        assert "confusable_evasion" in r.matched_patterns
+
+    def test_cyrillic_en_homoglyph_hits_elevation(self, linux_profile):
+        # н = U+043D 字形等同拉丁 H/h（不是 n）→ `cнmod +s` 折叠后是 `chmod +s`
+        r = _l1(linux_profile, "cнmod +s /tmp/x")
+        assert r.hit
+        assert r.risk_level == "critical"
+        assert "confusable_evasion" in r.matched_patterns
+
+    def test_cyrillic_en_homoglyph_hits_shutdown(self, linux_profile):
+        # н = U+043D；`sнutdown -h now` 折叠后是 `shutdown -h now`
+        r = _l1(linux_profile, "sнutdown -h now")
+        assert r.hit
+        assert r.risk_level == "high"
         assert "confusable_evasion" in r.matched_patterns
 
     def test_normal_cyrillic_text_no_false_positive(self, linux_profile):
@@ -94,3 +109,15 @@ class TestConfusableL2:
     def test_normal_cyrillic_command_not_flagged(self, linux_profile):
         r = _l2_udel(linux_profile, "echo 'Привет'")
         assert not r.hit
+
+
+class TestConfusableTable:
+    """折叠表本身：按字形折叠，而不是按读音/相邻拉丁字母猜。"""
+
+    def test_en_and_nu_fold_to_ascii_glyphs(self):
+        # Unicode confusables：U+043D → U+029C（small capital H）、
+        # U+041D → U+0048（H）、U+03BD（ν）→ U+0076（v）。
+        # 折成 n/N 会让 `chmod`/`shutdown` 这类命令的同形字变体漏检。
+        assert fold_confusables("н")[0] == "h"
+        assert fold_confusables("Н")[0] == "H"
+        assert fold_confusables("ν")[0] == "v"
