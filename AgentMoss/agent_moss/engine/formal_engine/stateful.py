@@ -508,10 +508,6 @@ def _buck_key(chain_id: str, inst: str | None) -> str:
     return f"{chain_id}@@{inst}" if inst else chain_id
 
 
-def _chain_id_of_bucket(key: str) -> str:
-    return key.split("@@", 1)[0]
-
-
 class StatefulChainTracker:
     """有状态的增量行为链分析器。
 

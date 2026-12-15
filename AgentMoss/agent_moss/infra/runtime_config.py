@@ -1427,11 +1427,6 @@ def get_builtin_ask_map(runtime: dict) -> dict[str, str]:
     return out
 
 
-def is_l2_category_enabled(runtime: dict, category_key: str) -> bool:
-    cat = runtime.get("L2_rules", {}).get(category_key, {})
-    return cat.get("category_enabled", True)
-
-
 #: has_runtime_config 的结果缓存：与 _RUNTIME_CONFIG_CACHE 同款文件指纹键。
 #: 历史实现**每次调用都整份读 + json.loads**（runtime JSON 近百 KB，实测 ~4ms），
 #: 而单次 analyze 会调它 5~6 次（rules_loader.load_mc / skill_engine.match_skills /
@@ -1612,12 +1607,6 @@ def get_enabled_l2_user_deletion_patterns_or_default(runtime: dict) -> list[str]
         from ..engine.logic_rules import USER_DELETION_PATTERNS
         return list(USER_DELETION_PATTERNS)
     return []
-
-
-def get_profile_or_detect():
-    """获取当前 OS Profile（延迟导入，避免循环依赖）"""
-    from ..profiles import get_profile
-    return get_profile()
 
 
 def get_profile_by_os(os_type: str):
