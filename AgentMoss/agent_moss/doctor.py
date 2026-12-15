@@ -21,7 +21,6 @@ import shutil
 import socket
 import ssl
 import stat
-import sys
 import time
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field

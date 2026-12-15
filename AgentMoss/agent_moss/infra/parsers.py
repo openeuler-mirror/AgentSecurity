@@ -169,7 +169,6 @@ def parse_security_judgment(response: str) -> "SecurityJudgment":
     Raises:
         ValueError: 无法提取有效的 JSON 内容
     """
-    from ..engine.types import SecurityJudgment
 
     json_block_pattern = r"```json\s*\n(.*?)```"
     match = re.search(json_block_pattern, response, re.DOTALL)

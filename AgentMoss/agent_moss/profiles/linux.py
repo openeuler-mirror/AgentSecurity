@@ -4,10 +4,8 @@
 确保与现有检测行为完全一致。
 """
 
-import os
 import re
 from functools import cached_property
-from pathlib import Path
 
 from .base import OSProfile, CommandPattern, SensitivePath, IntentDeviationPattern
 

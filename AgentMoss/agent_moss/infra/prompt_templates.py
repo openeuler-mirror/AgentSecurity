@@ -1,6 +1,5 @@
 """Prompt 模板管理 — 加载和实例化 PROMPT1/PROMPT2 模板"""
 
-import os
 from pathlib import Path
 
 TEMPLATES_DIR = Path(__file__).parent.parent / "templates"

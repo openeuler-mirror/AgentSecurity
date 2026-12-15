@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from pathlib import Path
 
 from .paths import asset_root
 

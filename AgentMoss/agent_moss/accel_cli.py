@@ -28,7 +28,6 @@ def _configured_rules(profile):
 
 
 def _disk_status(args):
-    from .engine import prefilter_manifest as manifest
 
     entry = args.db or os.environ.get('AGENT_MOSS_ACCEL_DB')
     if not entry:
