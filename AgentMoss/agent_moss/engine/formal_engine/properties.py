@@ -18,7 +18,7 @@ fail-closed：阶段标记/资源提取无法确认时按"已发生"保守处理
 import os
 import functools
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 from ...rules_loader import load_formal_rules
@@ -450,7 +450,7 @@ def _contains_privesc(shell: str) -> bool:
                 continue  # 非 root，本段非提权，继续看后续段
             m = re.match(r"(\S+)(.*)", rest)
             if m:
-                nxt, tail = m.group(1).lower(), m.group(2)
+                nxt = m.group(1).lower()
                 if nxt in _PKG_MGR:
                     continue  # 包管理器装包/运维，非提权
                 if nxt in _SHELLS:

@@ -110,7 +110,7 @@ def is_literal_text_command(command: str) -> bool:
     if not segments or any(not _ECHO_SEG_RE.match(seg) for seg in segments):
         return False
     # 含真实文件重定向 → 不是纯文本输出
-    from .logic_rules import _is_write_operation, _DEVNULL_REDIRECT_RE
+    from .logic_rules import _DEVNULL_REDIRECT_RE
     import re
     if ">" in command:
         d = re.sub(r"<=>|>=|<=|<>|=>", " ", command)
@@ -165,7 +165,6 @@ def _build_redirect_to_sensitive_re(profile):
     都从同一 profile 读取（调用两处），不再各硬编码一份避免漂移。
     凭据路径（deny_both）也纳入：echo > /etc/shadow 重定向写凭据更该 Deny。
     """
-    from .types import LogicRuleResult  # 仅用于类型，实际不调
     try:
         # 产品资产规则（agent_moss/rules 等）解析为运行时真实路径：裸相对片段
         # 会把任意工作区里的同名目录当成安装目录（2026-12 同源误报）。

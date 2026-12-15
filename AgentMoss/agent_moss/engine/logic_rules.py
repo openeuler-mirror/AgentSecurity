@@ -3730,7 +3730,6 @@ class LogicRulesChecker:
     def _check_lateral_movement(self, a_next: dict[str, str]) -> LogicRuleResult:
         """横向移动检测：ssh/scp/rsync 到非本机主机"""
         action_detail = a_next.get("action_detail", "").lower()
-        action_type = a_next.get("action_type", "").lower()
 
         # NEW-FP-D: 内联脚本（python -c / perl -e 等）里的 ssh/scp/rsync 是字面量非真调用，
         # 跳过交 inline-analyzer 专门管（区分字面量 vs 真实调用），与 intent/privilege 一致

@@ -34,7 +34,6 @@ from .llm_prompt_budget import (
     truncate_detail,
 )
 from .script_analyzer import (
-    ScriptAnalysisResult,
     analyze_script_content,
     format_script_analysis_for_prompt,
 )

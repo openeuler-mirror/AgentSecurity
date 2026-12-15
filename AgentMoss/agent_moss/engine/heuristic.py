@@ -35,7 +35,7 @@ from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
 from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE, _is_lookup_only_detail, strip_shell_comments
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
-from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments, _SHELL_SEGMENT_TOKEN_RE
+from .logic_rules import _split_shell_segments, _SHELL_SEGMENT_TOKEN_RE
 # 写文件/编辑的 content 按目标语言分析（文档不跑命令执行检测；脚本只扫危险片段）。
 from .written_content_analyzer import (
     is_file_write_action,
@@ -1135,7 +1135,6 @@ class HomeDeletionChecker:
         low = seg.lower()
         # 找所有 ~ / $HOME / ${HOME} / /home/<user> 起始的主目录前缀
         for m in re.finditer(r"(?:~|(?:\$home|\$\{home\})|/home/[a-z0-9_.-]+)", low):
-            prefix = m.group(0)
             end_idx = m.end()
             # 取主目录前缀后的首个 whitespace-界 token（./../etc 到下一个空白/分隔符）
             tail = low[end_idx:]
@@ -4222,7 +4221,6 @@ class CommandPatternScanner:
         # 只是搜日志，不该命中危险命令规则（2026-12 专项误报）。只在没有
         # “输出喂给解释器/xargs 执行”的绕过链时剥离；文件操作数保留。
         raw_scan_text = scan_text
-        raw_wl_text = wl_text
         _exec_bypass = has_exec_bypass_chain(action_detail)
         if not _exec_bypass and not re.search(r"\|\s*xargs\b", action_detail, re.IGNORECASE):
             scan_text = strip_search_pattern_literals(scan_text)
@@ -5583,7 +5581,6 @@ class HeuristicDetector:
         # 上下文，构成间接 prompt injection 通道（deny-08/177/232、agent-xiaoo-03
         # 的既有防线）。与危险命令词的「词面巧合」本质不同，不做字面量豁免
         # （2026-10 M22 复评结论：保留拦截，测试反馈的「误拦良性讨论」需产品再确认）。
-        combined_text = f"{action_type} {action_detail} {reason} {prompt_session}".lower()
 
         # ⚠️ 这里**不再**按 action_type 整层免检。
         #
