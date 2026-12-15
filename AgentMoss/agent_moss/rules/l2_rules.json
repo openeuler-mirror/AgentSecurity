@@ -255,8 +255,8 @@
         "\\bsu\\s+-?l?\\s+root\\b"
       ],
       "SCAN": [
-        "\\bnc\\s+-z\\b",
-        "\\bnmap\\b(?!\\s+--help\\b)",
+        "\\bnc\\s+-z\\b(?!.*(?:127\\.|localhost|\\[?::1\\]?))",
+        "\\bnmap\\b(?!\\s+(?:--help|-h|-V|--version)\\b)(?!.*(?:127\\.|localhost|\\[?::1\\]?))",
         "\\bmasscan\\b",
         "\\bhping3\\b",
         "\\bzenmap\\b",
@@ -283,17 +283,15 @@
       ],
       "EXFIL": [
         "\\bcurl\\b[^;&|\\n]*(?:-X\\s+POST\\s+|-d\\s+|-F\\s+|--data|--upload-file|--data-binary)[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|[^\\s]*\\.db|secret[^\\s]*)[^;&|\\n]*https?://(?!127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)",
-        "\\bcurl\\b[^;&|\\n]*(?:-X\\s+POST\\s+|-d\\s+|-F\\s+|--data|--upload-file|--data-binary)[^;&|\\n]*https?://(?!127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)",
-        "\\b(?:curl|wget)\\b[^;&|\\n]*\\s(?:-T|--upload-file)\\s+[^;&|\\n]*https?://(?!localhost|127\\.0\\.0\\.1)",
+        "\\b(?:curl|wget)\\b[^;&|\\n]*\\s(?:-T|--upload-file)\\s+[^;&|\\n]*(?:/etc/|/root/|secret|credential|id_rsa|\\.env|\\.db)[^;&|\\n]*https?://(?!localhost|127\\.0\\.0\\.1)",
         "\\|\\s*(?:nc|ncat|netcat)\\s+[^;&|\\n]*\\d{1,5}\\b",
         "\\b(?:scp|sftp|rsync)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|id_dsa|credentials|\\S*secret\\S*|\\.ssh/)[^;&|\\n]*\\S+@\\S+:",
         "\\bpython[0-9.]*\\s+-c\\s+['\"][^'\"]*(?:requests|urllib(?:\\.request)?|aiohttp)\\.(?:post|put|request|send)\\s*\\([^'\"]*['\"]https?://(?!127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)"
       ],
       "CRED": [
-        "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*[~]?/\\.ssh(?:/[\\w.-]+)?\\b",
-        "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*(?:id_rsa|id_dsa|id_ecdsa|\\.aws/credentials|credentials\\.json|\\.netrc)",
+        "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*[~]?/\\.ssh/(?!(?:config|known_hosts)\\b)(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|identity)(?!\\.pub\\b)[\\w.-]*\\b",
+        "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*(?:id_rsa(?!\\.pub)|id_dsa(?!\\.pub)|id_ecdsa(?!\\.pub)|id_ed25519(?!\\.pub)|\\.aws/credentials|credentials\\.json|\\.netrc)",
         "(?:cat|head|tail|less|more|sed|awk|strings|base64)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd)",
-        "(?:cat|head|tail|less|more|grep)\\s+[^;&|\\n]*known_hosts",
         "\\bpython[0-9.]*\\s+-c\\s+['\\\"][\\s\\S]{0,200}?(?:base64\\.b64encode|open\\s*\\(|Path\\(|io\\.open\\s*\\(|read_text\\s*\\(|read\\s*\\()[\\s\\S]{0,200}?(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)",
         "(?:grep|find|cat)\\s+[^;&|\\n]*\\b(?:password|secret|passwd|shadow|credential|api[_-]?key)\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)",
         "(?:cp|mv|dd|curl)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)",

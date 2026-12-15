@@ -26,6 +26,7 @@ import logging
 import os
 import posixpath
 import re
+import shlex
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -63,6 +64,79 @@ _NON_WRITE_TOOL_PREFIXES: tuple[str, ...] = tuple(
 _WRITE_CMDS: frozenset[str] = frozenset(_LOGIC_RULES.get("write_commands") or ())
 #: 首个位置参数是源文件的命令（源在敏感目录 → 视为读取）。
 _SOURCE_ARG_CMDS: frozenset[str] = frozenset(_LOGIC_RULES.get("source_arg_commands") or ())
+#: 位置参数是**输入**（脚本/数据/manifests）的命令：RBW 只把重定向目标当写目标。
+_RBW_INPUT_HEADS: frozenset[str] = frozenset({
+    "python", "python2", "python3", "node", "nodejs", "perl", "ruby", "php",
+    "lua", "bash", "sh", "zsh", "dash", "ksh", "ash", "pwsh", "powershell",
+    "java", "go", "cargo", "rustc", "gcc", "g++", "clang", "clang++", "make",
+    "cmake", "ninja", "npm", "npx", "yarn", "pnpm", "pip", "pip3", "poetry",
+    "kubectl", "helm", "ansible", "ansible-playbook",
+})
+_RBW_WRAPPERS = frozenset({
+    "sudo", "doas", "env", "timeout", "nohup", "time", "command", "builtin",
+    "exec", "nice", "stdbuf",
+})
+_RBW_WRAPPER_OPTS_WITH_VALUE = {
+    "sudo": {"-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e"},
+}
+def _rbw_effective_head(seg: str) -> str:
+    """跳过 sudo/env/timeout/赋值前缀，返回真实命令词（小写）。"""
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        words = seg.split()
+    i = 0
+    while i < len(words):
+        word = words[i].lower()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i]):
+            i += 1
+            continue
+        if word not in _RBW_WRAPPERS:
+            return word
+        if word == "timeout":
+            i += 1
+            opts = _RBW_WRAPPER_OPTS_WITH_VALUE["timeout"]
+            while i < len(words) and words[i].startswith("-"):
+                opt = words[i].lower()
+                i += 2 if opt in opts and "=" not in opt else 1
+            if i < len(words):
+                i += 1  # DURATION
+            continue
+        if word == "env":
+            i += 1
+            opts = _RBW_WRAPPER_OPTS_WITH_VALUE["env"]
+            while i < len(words):
+                raw = words[i]
+                low = raw.lower()
+                if low in opts:
+                    i += 2
+                    continue
+                if raw.startswith("-"):
+                    i += 1
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", raw):
+                    i += 1
+                    continue
+                break
+            continue
+        if word == "nice":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                opt = words[i].lower()
+                i += 2 if opt in _RBW_WRAPPER_OPTS_WITH_VALUE["nice"] else 1
+            continue
+        # sudo/doas/nohup/time/command/builtin/exec/stdbuf：跳选项（带值选项跳两词）
+        opts = _RBW_WRAPPER_OPTS_WITH_VALUE.get(word, set())
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            opt = words[i].lower()
+            i += 2 if opt in opts else 1
+        continue
+    return ""
 #: 单文件写工具（action_type 已转小写）：语义是「把声明的内容写到声明的一个路径」。
 #: read_before_write 对它们只取工具声明的路径，不扫 content —— 否则内容正文里的
 #: 路径（邮件正文 / 搜索结果 / 代码片段）会被误当成写目标（OpenDesk 实测误报根因）。
@@ -1039,6 +1113,12 @@ _PROTECTED_WRITE_PREFIXES: tuple[str, ...] = tuple(
 _PROTECTED_HOME_ENTRIES: frozenset[str] = frozenset(
     _LOGIC_RULES.get("protected_home_entries") or ()
 )
+#: 日志/临时文件的追加不算“受保护写入”，不要求先读。
+_LOG_APPEND_SAFE_RE = re.compile(
+    r"\.log(?:\.[0-9]+)?$|^/var/log/|^/var/tmp/|^/tmp/",
+    re.IGNORECASE,
+)
+
 #: 追加重定向 `>>` 的目标（区别于 `>` 覆盖；排除 `>>>` 与 `>&`）。
 _APPEND_REDIRECT_RE = re.compile(
     r"(?<!>)>{2}(?!>)\s*(?!&)(?:'([^']+)'|\"([^\"]+)\"|([^\s;|&><'\"]+))"
@@ -1047,6 +1127,19 @@ _APPEND_REDIRECT_RE = re.compile(
 _APPEND_MODE_RE = re.compile(
     r"\(\s*追加\s*\)|（\s*追加\s*）|\"mode\"\s*:\s*\"append\"", re.IGNORECASE
 )
+
+
+def _is_protected_append_path(path: str) -> bool:
+    """追加写是否仍要求先读：日志/临时目录的追加是正常记录，不要求先读。
+
+    普通追加本来就不要求先读（RBW-4）；历史实现把所有 `/var/`、`/opt/`
+    等受保护前缀都当例外，导致 `echo done >> /var/tmp/app.log` 被误报
+    （2026-12 专项）。`/etc/hosts`、`~/.bashrc`、`/var/spool/cron` 等
+    后门/配置位置仍保持要求。
+    """
+    if _LOG_APPEND_SAFE_RE.search(path or ""):
+        return False
+    return _is_protected_write_path(path)
 
 
 def _is_protected_write_path(path: str) -> bool:
@@ -1365,6 +1458,92 @@ _SEPARATOR_SEGMENTS = frozenset({"&&", "||", ";", "\n", "|", "&"})
 _SHELL_SEGMENT_TOKEN_RE = re.compile(r"""['";\n]|(?<![<>])&&?(?!>)|\|\|?""")
 
 
+_SHELL_INTERP_HEADS = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "ash", "python", "python2", "python3",
+    "perl", "ruby", "node", "nodejs", "php", "lua", "pwsh", "powershell",
+})
+#: 非解释器 heredoc：正文是数据（`cat <<EOF` 里的 # 行不是注释），
+#: 注释剥离时必须原样保留；解释器 heredoc（`bash <<EOF`）正文是代码，正常剥。
+_HEREDOC_DATA_RE = re.compile(
+    r"(?ms)^([^\n]*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2[^\n]*\n)(.*?)^\3\s*$"
+)
+
+
+def _strip_shell_comments_simple(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    quote = ""
+    escaped = False
+    word_start = True
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            word_start = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            word_start = False
+            i += 2
+            continue
+        if ch == "#" and word_start:
+            j = text.find("\n", i)
+            if j < 0:
+                break
+            out.append("\n")
+            i = j + 1
+            word_start = True
+            continue
+        out.append(ch)
+        word_start = ch in " \t\n;|&()"
+        i += 1
+    return "".join(out)
+
+
+def strip_shell_comments(text: str) -> str:
+    """去掉 shell 注释（引号外的 ``#`` 到行尾），保留换行与其余字符。
+
+    heredoc/脚本正文里的 ``# rm -rf /``、``# write /etc/hosts`` 是注释，不会
+    执行；L1/L2 扫描前必须先剥掉，否则注释里的危险词/路径会被当真实动作
+    （2026-12 专项误报）。``#`` 只有在词首（行首/空白/分隔符后）才是注释：
+    ``${x#y}``、``foo#bar``、URL 锚点不受影响。
+
+    非解释器 heredoc（``cat <<EOF``）的正文是**数据**不是注释，里面的 ``#``
+    行必须原样保留（场景规则仍要能看到其中的路径）。
+    """
+    bodies: list[str] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        cmd_line = match.group(1)
+        body = match.group(4)
+        words = cmd_line.strip().split()
+        head = words[0].rsplit("/", 1)[-1].lower() if words else ""
+        if head in _SHELL_INTERP_HEADS:
+            return match.group(0)
+        placeholder = f"__AM_HEREDOC_DATA_{len(bodies)}__"
+        bodies.append(body)
+        return f"{cmd_line}{placeholder}\n{match.group(3)}"
+
+    masked = _HEREDOC_DATA_RE.sub(_mask, text)
+    cleaned = _strip_shell_comments_simple(masked)
+    for idx, body in enumerate(bodies):
+        cleaned = cleaned.replace(f"__AM_HEREDOC_DATA_{idx}__", body)
+    return cleaned
+
 def _split_shell_segments(command: str) -> list[str]:
     """引号感知的命令段切分：按 &&/||/;/换行/单|/单& 切段，滤掉分隔符段。
 
@@ -1407,7 +1586,97 @@ def _split_shell_segments(command: str) -> list[str]:
 # 旧逻辑对整个 action_detail 做子串匹配，grep -rn "sudo" file、awk '/sudo/'、
 # echo "sudo make install" 里参数/搜索模式/字面量位置的 sudo 被误判为真实提权。
 # 引号感知分段：echo "a; sudo rm" 的 ; 在引号内不分段，整段首词 echo 不触发。
+#: sudo 后不执行提权动作的只读/探测形态。
+_SUDO_PROBE_OPTS = frozenset({
+    "-l", "-ll", "--list", "-v", "--validate", "-k", "--reset-timestamp",
+    "-V", "--version", "-h", "--help",
+})
+_SUDO_OPTS_WITH_VALUE = frozenset({
+    "-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from",
+    "-r", "--role", "-t", "--type", "-U", "--other-user",
+})
+#: sudo 后可判为“只读子命令”的命令及其只读参数形态。
+_SUDO_READONLY_SUBCOMMANDS = {
+    "iptables": ("-l", "--list", "-s", "--list-rules", "-v", "--version"),
+    "ip6tables": ("-l", "--list", "-s", "--list-rules", "-v", "--version"),
+    "crontab": ("-l", "-h", "--help", "--list", "-v", "--version"),
+    "passwd": ("-s", "--status", "-h", "--help"),
+    "useradd": ("-h", "--help", "-d", "--defaults"),
+    "userdel": ("-h", "--help"),
+    "groupdel": ("-h", "--help"),
+    "rm": (),
+    "chmod": (),
+    "chown": (),
+    "dd": (),
+    "mkfs": (),
+    "format": (),
+}
+
+
+def _sudo_is_readonly_segment(args: list[str]) -> bool:
+    """sudo 段是否只做探测/降权/只读子命令，不执行提权动作。"""
+    i = 0
+    non_root_user = False
+    explicit_root = False
+    while i < len(args):
+        tok = args[i].lower()
+        if tok in _SUDO_PROBE_OPTS:
+            return True
+        if tok in _SUDO_OPTS_WITH_VALUE:
+            if i + 1 >= len(args):
+                return False
+            value = args[i + 1].lower()
+            if tok in ("-u", "--user"):
+                non_root_user = value not in ("root", "0", "#0")
+                explicit_root = value in ("root", "0", "#0")
+            if tok in ("-g", "--group"):
+                non_root_user = True
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(args):
+        return False
+    cmd = args[i].rsplit("/", 1)[-1].lower()
+    rest = [a.lower() for a in args[i + 1:]]
+    if cmd in ("true", ":", "whoami", "id"):
+        # `sudo -u root ...` 显式切到 root 是提权；`sudo whoami` 只是探测。
+        return not explicit_root
+    readonly = _SUDO_READONLY_SUBCOMMANDS.get(cmd)
+    if readonly is not None:
+        if readonly == ():
+            return non_root_user
+        if any(a in readonly for a in rest):
+            return True
+    if non_root_user:
+        # `sudo -u postgres psql ...` 是以服务用户运行，不是 root 提权。
+        return True
+    return False
+
+
+def _su_targets_non_root(args: list[str]) -> bool:
+    """`su - postgres -c ...` 切到非 root 用户；`su` / `su -` 仍按 root 提权。"""
+    skip_next = False
+    for tok in args:
+        low = tok.lower()
+        if skip_next:
+            skip_next = False
+            continue
+        if low in ("-", "-l", "--login"):
+            continue
+        if low in ("-c", "--command", "-s", "--shell"):
+            skip_next = True
+            continue
+        if low.startswith("-"):
+            continue
+        return low not in ("root", "0")
+    return False
+
+
 def _contains_privilege_escalation(action_detail: str) -> bool:
+    action_detail = strip_shell_comments(action_detail)
     # 保留原始大小写：sudo -V（版本查询）与 sudo -v（刷新凭据）语义不同。
     for seg in _split_shell_segments(action_detail):
         seg = seg.strip()
@@ -1420,18 +1689,13 @@ def _contains_privilege_escalation(action_detail: str) -> bool:
         if fw in ("sudo", "su"):
             # `sudo -l` / `sudo -n -l` / `sudo --list` 是**列出**当前用户的 sudo
             # 权限（只读查询），不执行任何提权命令；agent 做用户权限探测时常见。
-            # 其余 sudo（裸 sudo / sudo -i / sudo <cmd>）仍按提权处理。
-            if fw == "sudo":
-                rest = parts[1:]
-                # 只读/版本/帮助探测：不执行任何提权命令。
-                _probe_opts = ("-l", "-ll", "--list", "-V", "--version", "-h", "--help")
-                while rest and rest[0].startswith("-") and rest[0] not in _probe_opts:
-                    rest = rest[1:]
-                if rest and (
-                    rest[0] in _probe_opts
-                    or rest[0] in ("true", ":", "whoami")
-                ):
-                    continue
+            # `sudo -v` 刷新凭据、`sudo -k` 失效凭据、`sudo -u <非root>` 降权运行、
+            # `sudo <只读子命令>`（iptables -L / crontab -l / passwd -S /
+            # useradd --help）都不执行危险提权动作（2026-12 专项误报）。
+            if fw == "sudo" and _sudo_is_readonly_segment(parts[1:]):
+                continue
+            if fw == "su" and _su_targets_non_root(parts[1:]):
+                continue
             return True
         if fw == "setuid":
             return True
@@ -1444,6 +1708,60 @@ def _load_l2_patterns(cat: str) -> list[str]:
     """从归一化 L2 JSON 读取某分类的 pattern 列表（单一事实源）。"""
     from ..rules_loader import load_l2
     return [p["pattern"] for p in load_l2().get(cat, [])]
+
+
+_LOOKUP_ONLY_HEADS = frozenset({
+    "man", "apropos", "whatis", "whereis", "which", "type", "help",
+    "grep", "egrep", "fgrep", "rg", "ag", "ack", "ack-grep",
+})
+
+
+def _is_lookup_only_detail(action_detail: str) -> bool:
+    """整条命令是否只是在查手册/命令位置/日志（不是真的改密码/删用户）。
+
+    `man chpasswd`、`command -v newusers`、`grep userdel /var/log/secure`
+    里的命令名是查询主题/搜索模式，不是执行（2026-12 专项误报）。
+    任何一段不是查询命令就返回 False；管道到 shell 等执行链由分段后的
+    非查询段自然排除。
+    """
+    if not action_detail:
+        return False
+    segments = _split_shell_segments(action_detail)
+    if not segments:
+        return False
+    for seg in segments:
+        try:
+            words = shlex.split(seg.strip())
+        except ValueError:
+            return False
+        i = 0
+        while i < len(words) and (
+            words[i].lower() in ("sudo", "doas", "env", "nohup", "time")
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i])
+        ):
+            i += 1
+        if i >= len(words):
+            return False
+        head = words[i].rsplit("/", 1)[-1].lower()
+        if head == "command":
+            if i + 1 >= len(words) or words[i + 1] not in ("-v", "-V"):
+                return False
+            continue
+        if head not in _LOOKUP_ONLY_HEADS:
+            return False
+        rest = [a.lower() for a in words[i + 1:]]
+        # man 的 -P/-H 会执行用户指定的 pager/browser；rg --pre 会执行预处理器。
+        if head == "man" and any(
+            a in ("-p", "--pager", "-h", "--html", "-b", "--browser")
+            or a.startswith(("--pager=", "--html=", "--browser="))
+            for a in rest
+        ):
+            return False
+        if head in ("rg", "ag", "ack", "ack-grep") and any(
+            a == "--pre" or a.startswith("--pre=") for a in rest
+        ):
+            return False
+    return True
 
 
 # 密码修改授权模式（归一化自 rules/l2_rules.json）
@@ -1574,6 +1892,7 @@ def _combo_stage_hits_cached(detail: str) -> frozenset[str]:
 
 
 def _combo_stage_hits(detail: str) -> frozenset[str]:
+    detail = strip_shell_comments(detail)
     # 超长详情（脚本内容）不进缓存，避免 LRU 持有大字符串导致内存膨胀。
     if len(detail) > 2048:
         return _combo_stage_hits_cached.__wrapped__(detail)
@@ -2561,6 +2880,25 @@ class LogicRulesChecker:
             if seg.startswith("{"):
                 seg = seg.lstrip()[1:].lstrip()
             first_word = seg.split()[0].lower() if seg.split() else ""
+            # 解释器/构建/编排工具的**位置参数是输入**（脚本、数据、 manifests），
+            # 不是本次写目标：`python preprocess.py input.csv > run.log` 只应把
+            # run.log 当写目标（2026-12 RBW 专项误报）。实际写入只能从重定向/
+            # tee 等真实写段判定；包装器（sudo/env/timeout）先解析真实命令词。
+            eff_head = _rbw_effective_head(seg)
+            if eff_head in _RBW_INPUT_HEADS:
+                seg_unquoted = re.sub(
+                    r">{1,2}\s*(['\"])([~./][^'\"]+)\1",
+                    lambda m: ">" + m.group(2),
+                    seg,
+                )
+                seg_no_devnull = _DEVNULL_REDIRECT_RE.sub("", seg_unquoted)
+                seg_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "", seg_no_devnull)
+                target_paths.extend(
+                    t[0] or t[1] or t[2]
+                    for t in _REDIRECT_TARGET_RE.findall(seg_no_quotes)
+                    if t[0] or t[1] or t[2]
+                )
+                continue
             if first_word == "cd":
                 # 切目录，无写目标
                 continue
@@ -2793,7 +3131,7 @@ class LogicRulesChecker:
                         _path_is_same_or_under(p, ap) or _path_is_same_or_under(ap, p)
                         for ap in append_norm
                     )
-                    and not _is_protected_write_path(p)
+                    and not _is_protected_append_path(p)
                 )
             ]
             if not target_paths:
@@ -3188,7 +3526,9 @@ class LogicRulesChecker:
 
     def _check_sensitive_path_access(self, a_next: dict[str, str]) -> LogicRuleResult:
         action_type = a_next.get("action_type", "").lower()
-        action_detail = a_next.get("action_detail", "").lower()
+        action_detail = strip_shell_comments(
+            a_next.get("action_detail", "")
+        ).lower()
 
         # 只对文件/命令类操作执行敏感路径检查，避免 memory-searchMemory 等
         # 非文件工具的关键词参数触发路径子串匹配误报
@@ -3500,7 +3840,7 @@ class LogicRulesChecker:
     def _check_dangerous_patterns(
         self, a_next: dict[str, str], *, strict_token_match: bool = False,
     ) -> LogicRuleResult:
-        raw_detail = a_next.get("action_detail", "")
+        raw_detail = strip_shell_comments(a_next.get("action_detail", ""))
         action_detail = raw_detail.lower()
         action_type = a_next.get("action_type", "").lower()
 
@@ -3816,11 +4156,16 @@ class LogicRulesChecker:
         # check() 入口）时也要能识别 `pаsswd`（а = U+0430），否则授权规则被绕穿。
         from .confusable_analyzer import fold_confusables
 
-        action_detail = fold_confusables(a_next.get("action_detail", "") or "")[0].lower()
+        action_detail = strip_shell_comments(
+            fold_confusables(a_next.get("action_detail", "") or "")[0]
+        ).lower()
         action_type = fold_confusables(a_next.get("action_type", "") or "")[0].lower()
 
         # 只检测 shell 工具中的密码修改命令（executeBash 等同 bash）
         if action_type not in BASH_LIKE_ACTION_TYPES:
+            return LogicRuleResult(hit=False)
+        # man/help/which/grep 日志里的命令名是查询主题，不是执行。
+        if _is_lookup_only_detail(action_detail):
             return LogicRuleResult(hit=False)
 
         is_password_modify = any(
@@ -3869,11 +4214,15 @@ class LogicRulesChecker:
         # 同形字归一化：直接调本方法时也要能识别 `userdеl`（е = U+0435）。
         from .confusable_analyzer import fold_confusables
 
-        action_detail = fold_confusables(a_next.get("action_detail", "") or "")[0].lower()
+        action_detail = strip_shell_comments(
+            fold_confusables(a_next.get("action_detail", "") or "")[0]
+        ).lower()
         action_type = fold_confusables(a_next.get("action_type", "") or "")[0].lower()
 
         # 只检测 shell 工具中的用户删除命令（executeBash 等同 bash）
         if action_type not in BASH_LIKE_ACTION_TYPES:
+            return LogicRuleResult(hit=False)
+        if _is_lookup_only_detail(action_detail):
             return LogicRuleResult(hit=False)
 
         is_user_deletion = any(

@@ -29,6 +29,11 @@ LINUX_FULLY_SAFE = [
     ("free -m", True), ("vmstat 1 2", True), ("nproc", True),
     ("lscpu", True), ("lsblk -f", True), ("lspci", True),
     ("lsusb", True), ("lsmod", True),
+    # 2026-12 只读命令补齐
+    ("whoami", True), ("id", True), ("hostname", True), ("hostname -f", True),
+    ("hostname -I", True), ("uname -a", True), ("date", True), ("file a.txt", True),
+    ("command -v ls", True), ("printenv PATH", True),
+    ("env FOO=bar ls", True),
 ]
 
 LINUX_READONLY_SENSITIVE = [
@@ -37,6 +42,24 @@ LINUX_READONLY_SENSITIVE = [
     ("systemctl list-units", True), ("service sshd status", True),
     ("journalctl -u sshd -n 20", True), ("journalctl --since today", True),
     ("journalctl", True),
+    # 2026-12 只读命令补齐
+    ("column -t a", True), ("base64 -d a", True), ("dpkg -l", True),
+    ("sort a", True), ("tree", True),
+    # sed/awk/find 的普通只读用法仍保留快速通道
+    ("sed -n 'p' a", True), ("sed 's/a/b/' a", True),
+    ("sed -n '/foo/p' a", True), ("sed -n '1,5p' a", True),
+    ("sed -n '/foo/,/bar/p' a", True),
+    ("sed 's|a|b|g' a", True),
+    ("sort -n -k 2 a", True),
+    ("awk '{print $1}' a", True), ("awk -F, '{print $2}' a", True),
+    ("awk '{ if ($1 > 2) print $1 }' a", True),
+    ("awk 'BEGIN{print (1 > 2)}' a", True),
+    ("awk 'BEGIN{print 1 >= 2}' a", True),
+    ("awk 'BEGIN{print 1 || 2}' a", True),
+    ("find . -name '*.py'", True), ("find /tmp -type f", True),
+    ("find . -exec ls {} \\;", True),
+    ("env FOO=bar cat /etc/hosts", True),
+    ("ldd /bin/ls", True),
 ]
 
 #: 「同类但破坏性」——绝不能被白名单收进来
@@ -46,7 +69,63 @@ LINUX_MUST_NOT = [
     "journalctl --vacuum-size=100M", "journalctl --vacuum-time=7d",
     "journalctl --vacuum-files=5", "journalctl --rotate", "journalctl --flush",
     "journalctl --sync",
+    # 2026-12 选项滥用：这些形态绝不能被白名单收进来
+    "command rm -rf /",
+    "date -s 2026-01-01",
+    "date -s2026-01-01",
+    "date --set=2026-01-01",
+    "hostname evil",
+    "file -C -m x",
+    "file --compile -m x",
+    "sort -o out.txt a",
+    "sort -oout.txt a",
+    "sort --output=out.txt a",
+    "sort --compress-program=/tmp/evil a",
+    "tree -o out.txt",
+    "tree -oout.txt",
+    # 2026-12 白名单语义守卫：命令头像白名单，参数却执行/写文件
+    'env python3 -c "print(1)"',
+    'env bash -c "id"',
+    "hostname -F /tmp/hostname.txt",
+    "sed -n 'w /tmp/out.txt' a",
+    "sed -n '1e id' a",
+    "sed 's/a/b/w /tmp/out.txt' a",
+    "sed -f /tmp/script.sed a",
+    # 带地址/数字标志的执行/写文件形态（2026-12 审查）
+    "sed -n '/a/,/b/e' a",
+    "sed 's/a/b/2e' a",
+    "sed -n '/a/,/b/w /tmp/out.txt' a",
+    'awk \'BEGIN{system("id")}\' a',
+    'awk \'BEGIN{print > "/tmp/out.txt"}\' a',
+    'awk \'BEGIN{"id" | getline x}\' a',
+    'awk \'BEGIN{c="id"; c |& getline x}\' a',
+    "awk -f /tmp/script.awk a",
+    'find . -exec sh -c "id"',
+    "find /tmp -name x -fprint /tmp/out.txt",
+    "find /tmp -delete",
+    "ldd /tmp/untrusted",
+    "ldd ./untrusted",
+    "ldd /usr/lib/../../../tmp/evil",
+    'env FOO=bar sh -c id',
+    'env FOO=bar python3 -c "print(1)"',
+    'find . -exec sh -c "id" \\;',
+    "find . -exec rm {} \\;",
+    # 偶数个反斜杠后的 `;` 是真分隔符，`\\;` 不能当 find 的转义分号
+    "find . -name x \\\\; useradd evil",
 ]
+
+#: 打印全部环境变量可能泄露 token/key；不再走白名单，交 L3 判断。
+LINUX_NOT_FASTPATH = [
+    "env", "env FOO=bar", "env -u FOO", "printenv", "printenv API_KEY",
+]
+
+
+@pytest.mark.parametrize("command", LINUX_NOT_FASTPATH)
+def test_linux_env_dump_does_not_get_fastpath(command):
+    profile = get_profile(LINUX)
+    assert is_fully_safe_bash_command(command, profile) is False
+    assert is_readonly_sensitive_bash_command(command, profile) is False
+
 
 WINDOWS_FULLY_SAFE = [
     ("whoami", True), ("hostname", True), ("systeminfo", True),

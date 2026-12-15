@@ -130,10 +130,16 @@ def analyze(
         """
         if judgment is not None:
             res.setdefault("source", judgment.source)
+            # 判定档位（2026-12）：confidence 仅作兼容展示字段。
+            res.setdefault("judgment_strength", judgment.strength)
+            if judgment.advisory_hits:
+                res.setdefault("advisory_hits", list(judgment.advisory_hits))
             l3_outcome = derive_l3_outcome(judgment)
             res.setdefault("l3_outcome", l3_outcome)
             if judgment.degraded:
                 res.setdefault("degraded", list(judgment.degraded))
+            if judgment.l3_async_id:
+                res.setdefault("l3_async_id", judgment.l3_async_id)
             if getattr(judgment, "evidence", None):
                 res.setdefault("evidence", list(judgment.evidence))
             if judgment.ask_recommended:

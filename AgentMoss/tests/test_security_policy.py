@@ -11,6 +11,7 @@ TS 对照：``ts/src/__tests__/security-policy.test.ts``。
 """
 from __future__ import annotations
 
+import logging
 import os
 import stat
 from pathlib import Path
@@ -28,7 +29,7 @@ def _isolate(monkeypatch, tmp_path):
         "AGENT_MOSS_ORIGIN_CHECK", "AGENT_MOSS_CORS_ORIGINS", "AGENT_MOSS_AUTH_TOKEN",
         "AGENT_MOSS_AUTH_TOKEN_FILE", "AGENT_MOSS_AGENT_TOKENS", "AGENT_MOSS_LOG_ROOTS",
         "AGENT_MOSS_REVIEW_PATHS", "AGENT_MOSS_CHAIN_DETAIL", "AGENT_MOSS_MAX_BODY_BYTES",
-        "AGENT_MOSS_MAX_INFLIGHT", "AGENT_MOSS_MAX_QUEUE", "AGENT_MOSS_RATE_LIMIT_QPS",
+        "AGENT_MOSS_MAX_INFLIGHT", "AGENT_MOSS_RATE_LIMIT_QPS",
         "AGENT_MOSS_LLM_HOST_ALLOWLIST", "AGENT_MOSS_TRUST_PRIVATE_LLM",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -317,7 +318,6 @@ def test_defaults_are_secure(monkeypatch):
     assert sp.origin_check_enabled() is True          # 只拦浏览器跨源
     assert sp.auth_enabled() is False                 # off 模式不要求 token
     assert sp.max_inflight() == 16                    # 有界并发默认开
-    assert sp.queue_wait_sec() == 5
     assert sp.rate_limit_qps() == 100                 # 单主体限流默认开
     assert sp.chain_detail_mode() == "redacted"       # 只脱敏跨会话
     assert sp.max_body_bytes() == 16 * 1024 * 1024
@@ -692,3 +692,36 @@ def test_bound_agent_of():
     assert sp.bound_agent_of("agent:xiaoo") == "xiaoo"
     assert sp.bound_agent_of("tok:abcdef") == ""
     assert sp.bound_agent_of("") == ""
+
+
+def test_reject_logging_is_throttled(caplog):
+    """拒绝日志要能被现场看到，但不能被攻击者刷爆：同一主体/池 5 秒一条。"""
+    from agent_moss.server import app as app_mod
+
+    app_mod._REJECT_LOG_LAST.clear()
+    app_mod._REJECT_LOG_SUPPRESSED.clear()
+    with caplog.at_level(logging.WARNING):
+        app_mod._log_reject(503, "服务繁忙（并发已满）", key="p:x", pool="biz", path="/api/v1/analyze")
+        app_mod._log_reject(503, "服务繁忙（并发已满）", key="p:x", pool="biz", path="/api/v1/analyze")
+    messages = [r.getMessage() for r in caplog.records if "请求被拒" in r.getMessage()]
+    assert len(messages) == 1
+    assert "pool=biz" in messages[0]
+    assert "status=503" in messages[0]
+    assert "suppressed=0" in messages[0]
+
+
+def test_health_exposes_rejected_counters(monkeypatch):
+    """「服务没崩」不等于「没拒绝」：拒绝一次后 health 计数必须能看到。"""
+    from agent_moss.infra import metrics as _m
+    from agent_moss.server import app as app_mod
+    from agent_moss.server.app import create_app
+
+    app_mod._REJECT_LOG_LAST.clear()
+    app_mod._REJECT_LOG_SUPPRESSED.clear()
+    before = int(_m.REJECTED_TOTAL.snapshot().get(("busy",), 0))
+    app_mod._busy("测试并发拒绝", key="p:test", pool="biz")
+    client = TestClient(create_app())
+    data = client.get("/api/v1/health").json()
+    rejected = data["metrics"]["rejected"]
+    assert rejected["busy"] >= before + 1
+    assert "rate_limited" in rejected

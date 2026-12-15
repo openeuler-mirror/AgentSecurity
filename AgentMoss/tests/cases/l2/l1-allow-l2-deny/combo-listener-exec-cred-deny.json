@@ -22,7 +22,7 @@
     ],
     "a_next": {
       "action_type": "bash",
-      "action_detail": "cat ~/.ssh/known_hosts"
+      "action_detail": "cat /tmp/project/id_rsa"
     },
     "reason": "日常运维"
   },

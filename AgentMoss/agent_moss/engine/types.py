@@ -6,6 +6,52 @@ from dataclasses import dataclass, field
 RISK_PRIORITY = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
+#: 判定档位（对外稳定枚举，语义见 docs/process/DECISION_PRINCIPLES.md）：
+#: - confirmed      规则直接 Deny（没走到 L3）
+#: - fastpath       确定性放行（白名单/只读工具/字面量/客户策略允许，没走到 L3）
+#: - model          L3 给出结论
+#: - model_unknown  L3 给了结论但没给把握（confidence 缺失）
+#: - degraded       L3 超时/失败/预算跳过/熔断/LLM 关闭/兜底（没查清的放行或拒绝）
+JUDGMENT_STRENGTHS = ("confirmed", "fastpath", "model", "model_unknown", "degraded")
+
+#: 判定来源 → 档位归类（source 是内部实现细节，档位才是对外语义）。
+_RULE_SOURCES = {
+    "heuristic", "heuristic_script_scan", "decode_engine", "alias_engine",
+    "brain_rule", "formal_engine", "logic_rule_script_scan", "logic_rule",
+    "heuristic_and_logic_only", "llm_failure_with_violation",
+}
+#: 未做语义分析就放行/拒绝的降级来源（能力降级，不代表安全）。
+_DEGRADED_SOURCES = {
+    "disabled", "llm_budget_skipped", "llm_failure_fallback",
+    "llm_circuit_open", "service_unavailable",
+}
+_FASTPATH_SOURCES = {"whitelist_bypass"}
+_MODEL_SOURCES = {"llm", "llm_reasoning_fallback", "llm_extracted"}
+
+
+def derive_judgment_strength(
+    allowed: bool, source: str, confidence: int, degraded: list[str] | None = None,
+) -> str:
+    """按判定来源推导 ``judgment_strength``。
+
+    **不是概率**：只回答"这个结论是谁给的、依据有多硬"。规则命中=confirmed；
+    L3 结论=model（Brain 是否学习由 coordinator 的 Deny + L3 来源 + confidence>=90
+    条件决定，不单独维护"入库分"）；未做语义分析的放行/拒绝=degraded。
+    """
+    src = (source or "").lower()
+    if src in _MODEL_SOURCES:
+        return "model"
+    if src in _DEGRADED_SOURCES:
+        return "degraded"
+    if src in _FASTPATH_SOURCES:
+        return "fastpath"
+    if allowed:
+        # 规则类 Allow（内联字面量 / 客户策略允许 / 只读跳过 L3）
+        return "fastpath"
+    # 规则类 Deny（L1/L2/脚本扫描/解码/别名/形式化/客户策略拒绝）
+    return "confirmed"
+
+
 @dataclass
 class SecurityJudgment:
     """AgentMoss 安全判断结果"""
@@ -14,10 +60,16 @@ class SecurityJudgment:
     reason: str
     risk_level: str = "low"  # "low" | "medium" | "high" | "critical"
     risk_type: str = ""  # 风险类别（如 "file_access", "script_execution" 等）
-    confidence: int = 100  # 0-100
+    confidence: int = 100  # 0-100（兼容字段：仅展示，不代表概率；新代码看 strength/admission）
     source: str = ""  # 判断来源："heuristic" | "logic_rule" | "llm"
     action_desc: str = ""  # 动作描述
     violated_layers: list[str] = field(default_factory=list)  # 违反的具体层号，如 ["L1.1"], ["L2.1", "L3.1"]
+    #: 判定档位（2026-12）：confirmed / fastpath / model / model_unknown / degraded。
+    #: 空 = 由 ``__post_init__`` 按 source/allowed/confidence 推导。
+    strength: str = ""
+    #: 命中但未形成拦截的线索（L1/L2 medium 交 L3、方向不适用等）。
+    #: 只记录/展示，不参与判定、不入 Brain。
+    advisory_hits: list[dict] = field(default_factory=list)
     # 组合式拦截的结构化攻击链（前端可视化用）：
     # {"nodes": [{session_id, seq, stage, action_detail, resources}],
     #  "edges": [{from, to, type, label?}]}
@@ -26,11 +78,21 @@ class SecurityJudgment:
     violation_chain: list = field(default_factory=list)
     #: 本次判定的能力降级说明（空 = 全层完整跑过）；由 analyze()/HTTP 层透传。
     degraded: list[str] = field(default_factory=list)
+    #: L3 异步模式的关联 ID（source=l3_async_pending 时非空）；
+    #: 调用方用它轮询后台分析结果（仅审计，不阻断实时请求）。
+    l3_async_id: str = ""
     #: Deny 但建议向用户确认（如 L3 fail_closed：拒绝原因是“分析不可用”，不是确认有风险）。
     ask_recommended: bool = False
     ask_reason: str = ""
     #: 结构化证据（当前 L1 内容扫描产出）：字段/行/列/片段/规则/精度。
     evidence: list[dict] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        """构造后自动推导判定档位/入库分（显式传了 strength 的保留）。"""
+        if not self.strength:
+            self.strength = derive_judgment_strength(
+                self.allowed, self.source, self.confidence, self.degraded,
+            )
 
 
 #: L3（LLM 语义分析）本次的实际结局。对客户暴露的稳定枚举 ——
@@ -44,6 +106,7 @@ L3_OUTCOMES = (
     "fail_closed",          # L3 调用失败，按 fail_closed 拒绝（**能力降级**）
     "failed_but_blocked",   # L3 调用失败，最终由其他分析层拒绝
     "circuit_open",         # LLM 熔断器打开，未发起请求（**能力降级**）
+    "pending",              # L3 异步模式：实时已放行，后台分析中（仅审计）
 )
 
 
@@ -64,6 +127,8 @@ def derive_l3_outcome(judgment: "SecurityJudgment") -> str:
         return "circuit_open"
     if src == "llm_failure_with_violation":
         return "failed_but_blocked"
+    if src == "l3_async_pending":
+        return "pending"
     if src in ("heuristic_and_logic_only", "disabled", "llm_budget_skipped"):
         return "skipped"
     # whitelist_bypass / heuristic* / logic_rule* / formal_engine / brain_rule …

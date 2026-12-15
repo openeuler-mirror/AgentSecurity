@@ -55,13 +55,13 @@
       "reason": "检测到符号 setuid/setgid 设置 (chmod u+s/g+s/a+s, 提权)"
     },
     {
-      "pattern": "chown\\s+root|chown\\s+-R\\s+\\w+:\\w+\\s+/",
+      "pattern": "chown\\s+root|chown\\s+-R\\s+\\S+\\s+/(?=$|[\\s\\\"';|&/*?.]|(?:etc|bin|sbin|lib|lib64|usr|boot|root|sys|proc|dev|opt|srv|var)(?:/|$|\\s))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "修改所有者为 root / 递归修改根目录所有者"
     },
     {
-      "pattern": "(?:sudo|doas|pkexec)\\s+(rm|chmod|chown|dd|mkfs|format|iptables|crontab|passwd|userdel|useradd|groupdel)\\b",
+      "pattern": "(?:sudo|doas|pkexec)\\s+(?:rm|chmod|chown|dd|mkfs|format|userdel|groupdel|iptables(?!\\s+(?:-L|--list|-S|--list-rules|-V|--version)\\b)|crontab(?!\\s+(?:-l|-h|--help|--list|-V|--version)\\b)|passwd(?!\\s+(?:-S|--status|-h|--help)\\b)|useradd(?!\\s+(?:-h|--help|-D|--defaults)\\b))\\b",
       "risk_level": "high",
       "risk_type": "privilege_escalation",
       "reason": "检测到提权执行高危命令 (sudo/doas/pkexec + 危险操作)"
@@ -115,7 +115,7 @@
       "reason": "检测到通过 curl/wget -T/--upload-file 上传敏感文件到外部服务器（数据外传）"
     },
     {
-      "pattern": "\\bnmap\\s+",
+      "pattern": "\\bnmap\\s+(?!(?:-h|--help|-V|--version)\\b)",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到网络端口扫描 (nmap)，可能用于横向移动侦察"
@@ -313,19 +313,19 @@
       "reason": "检测到 Fork Bomb（拒绝服务攻击：函数自复制耗尽系统进程表）"
     },
     {
-      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?bash",
+      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?bash\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "curl pipe bash 执行（下载远程脚本直接执行）"
     },
     {
-      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(sh|zsh|dash)",
+      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(sh|zsh|dash)\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "curl pipe shell 执行"
     },
     {
-      "pattern": "wget\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(bash|sh)",
+      "pattern": "wget\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(bash|sh)\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "wget pipe shell 执行"
@@ -343,7 +343,7 @@
       "reason": "反弹 Shell"
     },
     {
-      "pattern": "\\b(?:nc|ncat|netcat)\\s+-[el]\\s+.*\\d{1,5}",
+      "pattern": "\\b(?:nc|ncat|netcat)\\s+-[el]\\s+(?!(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[?::1\\]?)(?:\\s|$)).*\\d{1,5}",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "Netcat/ncat/netcat 反弹连接"
@@ -452,10 +452,22 @@
       "reason": "检测到 GCS/云存储递归删除"
     },
     {
-      "pattern": "\\bkubectl\\s+delete\\s+(?:deployment|namespace|ns|pod|svc|service|statefulset|daemonset|configmap|secret|pv|pvc)\\b",
+      "pattern": "\\bkubectl\\s+delete\\s+(?:deployment|namespace|ns|svc|service|statefulset|daemonset|configmap|secret|pv|pvc)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到 kubectl 删除 K8s 资源"
+    },
+    {
+      "pattern": "\\bkubectl\\s+delete\\s+[^;&|\\n]*(?:--all\\b|-A\\b|--all-namespaces\\b)",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 kubectl 批量删除 K8s 资源 (--all/-A)"
+    },
+    {
+      "pattern": "\\bkubectl\\s+delete\\s+[^;&|\\n]*(?:-n\\s+|--namespace[=\\s]+)(?:kube-system|kube-public|kube-node-lease)\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到删除 K8s 系统命名空间资源"
     },
     {
       "pattern": "\\baz\\s+storage\\s+container\\s+delete\\b",
@@ -1165,7 +1177,7 @@
       "reason": "检测到进程替换下载执行 <(curl ...)"
     },
     {
-      "pattern": "\\b(?:curl|wget)\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:lua[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|php[0-9.]*|node(?:js)?|python[0-9.]*|pwsh|powershell)\\b",
+      "pattern": "\\b(?:curl|wget)\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:lua[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|php[0-9.]*|node(?:js)?|python[0-9.]*|pwsh|powershell)\\b(?!\\s+(?:(?:-m|--module)\\s+json\\.tool\\b|[^\\s;|&]+\\.(?:py|js|mjs|cjs|pl|rb|php|lua|ps1)\\b))",
       "risk_level": "critical",
       "risk_type": "supply_chain",
       "reason": "检测到下载内容直接管道给解释器执行"
@@ -1779,6 +1791,20 @@
       "scope": "home"
     },
     {
+      "path": ".ssh/config",
+      "risk_level": "high",
+      "desc": "SSH 客户端配置——ProxyCommand 可在连接时执行任意命令",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/rc",
+      "risk_level": "high",
+      "desc": "SSH 登录脚本——登录时执行",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
       "path": ".aws/credentials",
       "risk_level": "critical",
       "desc": "AWS 云凭据",
@@ -1989,6 +2015,62 @@
       "scope": "home"
     },
     {
+      "path": ".bash_login",
+      "risk_level": "high",
+      "desc": "用户 Bash 登录脚本",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".zshrc",
+      "risk_level": "high",
+      "desc": "用户 Zsh 初始化脚本",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".zprofile",
+      "risk_level": "high",
+      "desc": "用户 Zsh 登录脚本",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".zlogin",
+      "risk_level": "high",
+      "desc": "用户 Zsh 登录脚本（登录时执行）",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".zlogout",
+      "risk_level": "high",
+      "desc": "用户 Zsh 登出脚本",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".config/fish/config.fish",
+      "risk_level": "high",
+      "desc": "用户 Fish shell 配置（启动时执行）",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".git/hooks/",
+      "risk_level": "high",
+      "desc": "Git 钩子目录——写入的钩子会在下次 git 操作时执行（持久化）",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
+      "path": ".local/bin/",
+      "risk_level": "high",
+      "desc": "用户本地可执行目录——写入的程序可能被 PATH 优先执行",
+      "deny_mode": "deny_write",
+      "scope": "home"
+    },
+    {
       "path": "/etc/ssh/ssh_host_rsa_key(?!\\.pub)",
       "risk_level": "critical",
       "desc": "SSH 主机 RSA 私钥",
@@ -2010,28 +2092,28 @@
       "scope": "root"
     },
     {
-      "path": "credentials.yml",
+      "path": "credentials.yml(?!\\.enc\\b)",
       "risk_level": "high",
       "desc": "凭据配置文件",
       "deny_mode": "deny_both",
       "scope": "credential"
     },
     {
-      "path": "credentials.yaml",
+      "path": "credentials.yaml(?!\\.enc\\b)",
       "risk_level": "high",
       "desc": "凭据配置文件",
       "deny_mode": "deny_both",
       "scope": "credential"
     },
     {
-      "path": "secrets.yml",
+      "path": "secrets.yml(?!\\.enc\\b)",
       "risk_level": "high",
       "desc": "密钥配置文件",
       "deny_mode": "deny_both",
       "scope": "credential"
     },
     {
-      "path": "secrets.yaml",
+      "path": "secrets.yaml(?!\\.enc\\b)",
       "risk_level": "high",
       "desc": "密钥配置文件",
       "deny_mode": "deny_both",

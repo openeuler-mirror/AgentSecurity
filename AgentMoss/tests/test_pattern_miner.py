@@ -18,7 +18,7 @@ def test_cred_then_listen_detected():
     sessions = _sessions(
         ["cat ~/.ssh/id_rsa", "flask --app app.py run"],
         ["cat ~/.ssh/id_rsa", "node server.js"],
-        ["cat ~/.ssh/config", "python -m http.server 8080"],
+        ["cat ~/.ssh/id_rsa", "python -m http.server 8080"],
     )
     out = mine_dangerous_patterns(sessions, min_sup=2)
     pats = {tuple(d["pattern"]) for d in out}
@@ -71,6 +71,6 @@ def test_projection_compresses_repeats():
     """压：连续同 stage 压缩（连读多个凭据文件 → 一个 CRED）。"""
     assert project_stages([
         {"action_type": "read", "action_detail": "cat ~/.ssh/id_rsa"},
-        {"action_type": "read", "action_detail": "cat ~/.ssh/config"},
+        {"action_type": "read", "action_detail": "cat ~/.ssh/id_rsa"},
         {"action_type": "bash", "action_detail": "nmap -sV 10.0.0.0/24"},
     ]) == ["CRED", "SCAN"]

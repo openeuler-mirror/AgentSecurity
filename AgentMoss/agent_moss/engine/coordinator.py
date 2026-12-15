@@ -33,8 +33,13 @@ if TYPE_CHECKING:
     from ..infra.script_diagnostics import ScriptDiagnostics
     from ..profiles.base import OSProfile
     from ..agents.base import AgentExtensions
+    from ..infra.capability_policy import CapabilityPolicy
 
-from ..infra.config import Config, get_deploy_role, get_llm_fail_mode, is_brain_enabled, is_llm_enabled
+from ..infra.config import (
+    Config, get_deploy_role, get_llm_fail_mode,
+    is_brain_enabled, is_capability_enabled, is_llm_enabled,
+)
+from .capability_engine import CapabilityEvaluator
 from ..profiles import get_profile
 from .heuristic import (
     HeuristicDetector, is_safe_bash_command,
@@ -97,9 +102,14 @@ class AgentMossBot:
         rules_path: str | Path | None = None,
         skills_dir: str | Path | None = None,
         agent_ext: "AgentExtensions | None" = None,
+        capability_policy: "CapabilityPolicy | None" = None,
     ):
         self._profile = profile or get_profile()
         self._agent_ext = agent_ext
+        # 能力边界（默认关闭）：policy 非空才创建求值器；只影响"能否跳过 L3"。
+        self._capability_evaluator = (
+            CapabilityEvaluator(capability_policy) if capability_policy is not None else None
+        )
         self._heuristic_detector = HeuristicDetector(
             self._profile, rules_path=rules_path, agent_ext=agent_ext
         )
@@ -159,6 +169,8 @@ class AgentMossBot:
             SecurityJudgment: 安全判断结果
         """
         security_cfg = config.security
+        # 命中但未形成拦截的线索（L1/L2 medium 交 L3、方向不适用等），只记录不参与判定。
+        advisory_hits: list[dict] = []
 
         # 如果安全检测被禁用，默认 Allow
         if not security_cfg.enabled:
@@ -211,6 +223,8 @@ class AgentMossBot:
                     (is_inline_script_cmd or is_literal_text_cmd)
                     and heuristic_result.risk_type == "file_access"
                 )
+                # ⚠️ risk_level 同时决定「展示严重性」与「是否拦截」：调级 = 改拦截行为，
+                # 必须走评审（DECISION_PRINCIPLES SP-8）；等引入 action 字段后再解耦。
                 # 短路 Deny 条件：
                 # - high/critical：任何类型（含 file_access，非 inline 时）直接拦
                 # - medium + file_access：敏感路径写操作也确定性拦截，不依赖 L3 兜底。
@@ -225,6 +239,13 @@ class AgentMossBot:
                     or (heuristic_result.risk_level == "medium"
                         and heuristic_result.risk_type == "resource_exhaustion")
                 )
+                if heuristic_result.hit and not should_deny_l1:
+                    advisory_hits.append({
+                        "layer": "L1",
+                        "rule": (heuristic_result.matched_patterns or [heuristic_result.violated_rule or ""])[0],
+                        "risk_level": heuristic_result.risk_level,
+                        "reason": heuristic_result.reason,
+                    })
                 if (
                     should_deny_l1 and skip_inline_file_access and is_inline_script_cmd
                     and a_next.get("action_type", "").lower() in ("bash", "executebash", "terminal-executebash")
@@ -552,6 +573,7 @@ class AgentMossBot:
                 risk_level=heuristic_risk,
                 source="whitelist_bypass",
                 action_desc=action_detail,
+                advisory_hits=list(advisory_hits),
             )
 
         if is_fully_safe_bash:
@@ -562,6 +584,7 @@ class AgentMossBot:
                 risk_level="low",
                 source="whitelist_bypass",
                 action_desc=action_detail,
+                advisory_hits=list(advisory_hits),
             )
 
         # --- 轻量放行：跳过 L3，保留 L2 ---
@@ -587,6 +610,13 @@ class AgentMossBot:
                 prompt_session, action_history, a_next, reason, cwd=cwd,
                 prompt_history=prompt_history,
             )
+            if logic_result.hit and logic_result.risk_level not in ("high", "critical"):
+                advisory_hits.append({
+                    "layer": "L2",
+                    "rule": getattr(logic_result, "violated_rule", "") or "",
+                    "risk_level": logic_result.risk_level,
+                    "reason": logic_result.reason,
+                })
             try:
                 from ..infra import metrics as _m
 
@@ -665,6 +695,7 @@ class AgentMossBot:
                             violated_layers=[],
                         )
                     # actionable=False（提取不到代码）→ 回退原逻辑：high/critical 直接 Deny
+                # ⚠️ 同 L1：这里的 risk_level 即处置策略，调级会改变 Allow/Deny，必须评审。
                 if effective_result.risk_level in ("high", "critical") and (not skip_inline_file_access or is_credential_path):
                     violated_layers.append("L2.1")
                     logger.info(
@@ -825,6 +856,7 @@ class AgentMossBot:
                         source="formal_engine",
                         action_desc=a_next.get("action_detail", ""),
                         violated_layers=violated_layers,
+                        advisory_hits=list(advisory_hits),
                         violation_graph=getattr(v, "graph", None) if v else None,
                         violation_chain=[
                             list(x) if isinstance(x, (tuple, list)) else x
@@ -940,7 +972,41 @@ class AgentMossBot:
                 action_desc=action_detail,
                 violated_layers=violated_layers,
                 degraded=list(degraded_notes),
+                advisory_hits=list(advisory_hits),
             )
+
+        # ========== 能力边界：边界内确定性放行（默认关闭） ==========
+        # 只做加法：判定通过则跳过 L3；不通过或不确定都退回原有流程，绝不在此拦截。
+        # 有 advisory（L1/L2 命中但未拦截）时默认不放行，除非策略显式 allow_with_advisory。
+        if self._capability_evaluator is not None:
+            capability_policy = self._capability_evaluator.policy
+            advisory_blocked = bool(advisory_hits) and not capability_policy.allow_with_advisory
+            if not advisory_blocked:
+                capability_decision = self._capability_evaluator.evaluate(
+                    a_next.get("action_type", ""),
+                    a_next.get("action_detail", ""),
+                    cwd or "",
+                )
+                if capability_decision.allowed:
+                    logger.info(
+                        "能力边界放行（跳过 L3）: action_type=%s | %s",
+                        a_next.get("action_type", ""), capability_decision.reason,
+                    )
+                    return SecurityJudgment(
+                        allowed=True,
+                        reason=f"能力边界内操作，跳过语义分析: {capability_decision.reason}",
+                        risk_level="low",
+                        source="capability_allow",
+                        strength="fastpath",
+                        action_desc=a_next.get("action_detail", ""),
+                        violated_layers=violated_layers,
+                        advisory_hits=list(advisory_hits),
+                        evidence=[{"capability": capability_decision.evidence}],
+                    )
+                logger.debug(
+                    "能力边界未放行: %s | evidence=%s",
+                    capability_decision.reason, capability_decision.evidence,
+                )
 
         llm_analysis_enabled = llm_analysis_enabled and is_llm_enabled()
 
@@ -977,6 +1043,51 @@ class AgentMossBot:
             skip_l3_hints += "\n解码分析线索：\n- " + "\n- ".join(_decode_hints)
 
         if llm_analysis_enabled:
+            # L3 异步模式（默认关闭，通用能力）：L1/L2 已放行 → 立即返回 Allow，
+            # 后台分析只写审计，不阻断实时请求。入队失败则回退同步 L3。
+            try:
+                from dataclasses import asdict
+
+                from .l3_async import enqueue as _enqueue_l3_async
+                from .l3_async import is_async_enabled as _l3_async_enabled
+
+                _asdict = lambda obj: asdict(obj) if obj is not None else {}
+
+                if _l3_async_enabled():
+                    _async_id = _enqueue_l3_async({
+                        "prompt_session": prompt_session,
+                        "action_history": action_history,
+                        "a_next": a_next,
+                        "reason": reason,
+                        "prompt_history": prompt_history,
+                        "path_context": build_path_context(action_detail),
+                        "agent_id": agent_id,
+                        "skip_l3_hints": skip_l3_hints,
+                        "heuristic_result": _asdict(heuristic_result),
+                        "logic_result": _asdict(logic_result),
+                    })
+                    if _async_id:
+                        logger.info(
+                            "L3 异步模式：实时返回 Allow，后台审计 task=%s", _async_id
+                        )
+                        return SecurityJudgment(
+                            allowed=True,
+                            reason="L3 异步分析中（仅审计，不阻断实时请求）",
+                            risk_level="low",
+                            risk_type="",
+                            confidence=50,
+                            source="l3_async_pending",
+                            action_desc=a_next.get("action_detail", ""),
+                            violated_layers=violated_layers,
+                            degraded=list(dict.fromkeys(
+                                [*degraded_notes, "l3_async_pending"]
+                            )),
+                            advisory_hits=list(advisory_hits),
+                            l3_async_id=_async_id,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("L3 异步入队失败，回退同步 L3: %s", exc)
+
             try:
                 # 路径事实上下文：词法解析结果 + 符号链接未验证标注（2026-09，
                 # 修正 L3 对 ~/a/../b 形态「解析依赖存在性」的错误推理——见 allow-116）
@@ -995,6 +1106,7 @@ class AgentMossBot:
                     llm_log_path=llm_log_path,
                     prompt_history=prompt_history,
                     path_context=path_context,
+                    agent_id=agent_id,
                 )
             except LLMPromptBudgetExceeded as e:
                 # 前置层已确认的拒绝已返回。此时的 L2.2 标记仅来自 observe 模式。
@@ -1009,6 +1121,7 @@ class AgentMossBot:
                     action_desc=a_next.get("action_detail", ""),
                     violated_layers=violated_layers,
                     degraded=list(dict.fromkeys([*degraded_notes, e.code])),
+                    advisory_hits=list(advisory_hits),
                 )
             except Exception as e:
                 logger.warning("LLM 分析异常: %s", e)
@@ -1034,6 +1147,7 @@ class AgentMossBot:
                         action_desc=a_next.get("action_detail", ""),
                         violated_layers=violated_layers,
                         degraded=degraded,
+                        advisory_hits=list(advisory_hits),
                     )
                 # 纯靠 L3 时 LLM 挂了：按 fail_mode 决策
                 # - fail_open（默认）：Allow + 警告，可用性优先
@@ -1050,6 +1164,7 @@ class AgentMossBot:
                         action_desc=a_next.get("action_detail", ""),
                         violated_layers=violated_layers,
                         degraded=degraded,
+                        advisory_hits=list(advisory_hits),
                     )
                 return SecurityJudgment(
                     allowed=False,
@@ -1070,7 +1185,8 @@ class AgentMossBot:
                 # Layer 3 Deny → 异步喂给 Brain 提取规则和 Skill（仅启用时）
                 if (
                     self._brain_enabled
-                    and llm_judgment.confidence and llm_judgment.confidence >= 90
+                    and (llm_judgment.source or "").lower() in ("llm", "llm_reasoning_fallback")
+                    and llm_judgment.confidence >= 90
                 ):
                     try:
                         self._ensure_brain()
@@ -1095,6 +1211,8 @@ class AgentMossBot:
                 llm_judgment.degraded = list(dict.fromkeys([
                     *llm_judgment.degraded, *degraded_notes,
                 ]))
+            if advisory_hits:
+                llm_judgment.advisory_hits = list(advisory_hits)
             return llm_judgment
         else:
             return SecurityJudgment(
@@ -1102,9 +1220,11 @@ class AgentMossBot:
                 reason="前两层检测均未发现高风险问题，LLM 分析已禁用",
                 risk_level="low",
                 source="heuristic_and_logic_only",
+                strength="degraded",
                 action_desc=a_next.get("action_detail", ""),
                 violated_layers=violated_layers,
                 degraded=list(degraded_notes),
+                advisory_hits=list(advisory_hits),
             )
 
     def _maybe_run_brain_maintenance(self) -> None:
@@ -2050,11 +2170,17 @@ def judge_security(
     eff_scenario_spec = scenario_id or os.getenv("AGENT_MOSS_SCENARIO", "")
     scenario_ext = get_scenario_extensions_multi(eff_scenario_spec) if _layer_on("scenario_rules_enabled") else None
     ext = AgentExtensions.merge(agent_ext, scenario_ext)
+    # 能力边界（默认关闭）：开关 + 场景配置都满足才加载；不改变任何拦截行为。
+    capability_policy = None
+    if _layer_on("scenario_rules_enabled") and is_capability_enabled():
+        from ..scenarios.capability import load_capability_policy
+        capability_policy = load_capability_policy(eff_scenario_spec)
     agent = AgentMossBot(
         profile=profile,
         rules_path=config.security.rules_path,
         skills_dir=config.security.skills_dir,
         agent_ext=ext,
+        capability_policy=capability_policy,
     )
     judgment = agent.judge(
         prompt_session, action_history, a_next, reason, config,

@@ -9,7 +9,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+from copy import deepcopy
+from pathlib import Path
 from urllib.parse import urlsplit
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -306,6 +309,313 @@ def _normalize_insufficient_context(
     return judgment
 
 
+# ==================== L3 判定缓存（跨请求，2026-12） ====================
+# 目的：同一动作/同一只读动作重复出现时不再调用 LLM。
+# 安全边界：
+#   - 只缓存 Allow（Deny、fail_open、degraded、ask_recommended 一律不缓存）；
+#   - 精确缓存包含完整上下文（prompt/历史/cwd/规则指纹）；
+#   - 每条缓存带规则指纹，命中前比对；规则/Console/场景/agent 变化立即 miss。
+_L3_CACHE_MODE = os.getenv("AGENT_MOSS_L3_CACHE_MODE", "memory").strip().lower()
+_L3_CACHE: "OrderedDict[str, tuple[str, float, SecurityJudgment]]" = OrderedDict()
+_L3_CACHE_LOCK = threading.Lock()
+_L3_CACHE_MAX = 2000
+_L3_CACHE_TTL = 3600.0
+_RULES_FP: tuple[float, str] = (0.0, "")
+
+def _rules_fingerprint(config=None) -> str:
+    """规则/配置指纹：规则文件 + runtime config + 场景/agent 规则。
+
+    这是历史事故的硬约束：Console 改规则/开关后，缓存必须立即失效，
+    不能等 TTL。指纹计算按文件 mtime/size，1 秒内复用结果。
+    """
+    global _RULES_FP
+    now = time.monotonic()
+    if now - _RULES_FP[0] < 1.0:
+        return _RULES_FP[1]
+    h = hashlib.sha256()
+    root = Path(__file__).resolve().parent.parent
+    paths: list[Path] = []
+    for pattern in ("rules/*.json", "scenarios/*/rules.json", "agents/*/rules.json"):
+        paths.extend(sorted(root.glob(pattern)))
+    if config is not None:
+        rules_path = getattr(getattr(config, "security", None), "rules_path", "") or ""
+        if rules_path:
+            p = Path(str(rules_path))
+            try:
+                if p.is_dir():
+                    paths.extend(sorted(p.glob("*.json")))
+                elif p.exists():
+                    paths.append(p)
+            except OSError:
+                pass
+    try:
+        from ..infra.runtime_config import get_runtime_config_path
+
+        paths.append(get_runtime_config_path())
+    except Exception:  # noqa: BLE001
+        pass
+    for p in paths:
+        try:
+            st = Path(p).stat()
+            h.update(f"{p}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8", "ignore"))
+        except OSError:
+            h.update(f"{p}:-".encode("utf-8", "ignore"))
+    h.update(str(os.getenv("AGENT_MOSS_SCENARIO", "")).encode("utf-8", "ignore"))
+    h.update(str(os.getenv("AGENT_MOSS_RULES_MODE", "")).encode("utf-8", "ignore"))
+    fp = h.hexdigest()[:16]
+    _RULES_FP = (now, fp)
+    return fp
+
+
+def _l3_cache_keys(
+    action_type: str,
+    action_detail: str,
+    prompt_session: str,
+    reason: str,
+    prompt_history,
+    path_context: str,
+    rules_fp: str,
+    token_budget: int,
+    budget_mode: str,
+    agent_id: str,
+    action_history,
+    heuristic_result,
+    logic_result,
+    llm_scope: str,
+    script_scope: str,
+) -> list[str]:
+    """返回精确缓存键列表（只读缓存已删除，只保留精确缓存）。"""
+    detail_digest = hashlib.sha256(
+        action_detail.encode("utf-8", "ignore")
+    ).hexdigest()
+    path_digest = hashlib.sha256(
+        (path_context or "").encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    agent_digest = hashlib.sha256(
+        (agent_id or "").encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    history_digest = hashlib.sha256(
+        json.dumps(
+            action_history or [], ensure_ascii=False, sort_keys=True, default=str,
+        ).encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    # L1/L2 命中结果是 L3 的输入提示；同命令在不同规则/场景下可能不同。
+    hint_digest = hashlib.sha256(
+        json.dumps(
+            {"heuristic": heuristic_result, "logic": logic_result},
+            ensure_ascii=False, sort_keys=True, default=str,
+        ).encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    llm_digest = hashlib.sha256(
+        (llm_scope or "").encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    script_digest = hashlib.sha256(
+        (script_scope or "").encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    context_digest = hashlib.sha256(
+        "\x00".join((
+            prompt_session,
+            reason,
+            json.dumps(
+                prompt_history or [], ensure_ascii=False, sort_keys=True, default=str,
+            ),
+        )).encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    base = (
+        f"{action_type}:{detail_digest}:{path_digest}:"
+        f"{rules_fp}:{token_budget}:{budget_mode}:{agent_digest}:{llm_digest}:{script_digest}"
+    )
+    keys = [f"exact:{base}:{context_digest}:{history_digest}:{hint_digest}"]
+    return keys
+
+
+def _cacheable_judgment(judgment: SecurityJudgment) -> bool:
+    """只缓存高置信度、无降级的正常 Allow。"""
+    return (
+        bool(judgment.allowed)
+        and (judgment.risk_level or "low").lower() == "low"
+        and int(judgment.confidence or 0) >= 80
+        and not judgment.ask_recommended
+        and not judgment.degraded
+        and (judgment.source or "").lower() == "llm"
+    )
+
+
+def _l3_cache_get(keys: list[str], rules_fp: str) -> SecurityJudgment | None:
+    now = time.monotonic()
+    with _L3_CACHE_LOCK:
+        for key in keys:
+            item = _L3_CACHE.get(key)
+            if item is None:
+                continue
+            item_fp, expires_at, judgment = item
+            if item_fp != rules_fp or expires_at < now:
+                _L3_CACHE.pop(key, None)
+                continue
+            _L3_CACHE.move_to_end(key)
+            return deepcopy(judgment)
+    return None
+
+
+def _l3_cache_put(keys: list[str], rules_fp: str, judgment: SecurityJudgment) -> None:
+    if _L3_CACHE_MODE == "off" or not _cacheable_judgment(judgment):
+        return
+    expires_at = time.monotonic() + _L3_CACHE_TTL
+    with _L3_CACHE_LOCK:
+        for key in keys:
+            _L3_CACHE[key] = (rules_fp, expires_at, deepcopy(judgment))
+            _L3_CACHE.move_to_end(key)
+        while len(_L3_CACHE) > _L3_CACHE_MAX:
+            _L3_CACHE.popitem(last=False)
+
+
+def _reset_l3_cache() -> None:
+    """测试/Console 规则变更时清空缓存。"""
+    with _L3_CACHE_LOCK:
+        _L3_CACHE.clear()
+
+
+# ==================== L3 并发限制与观测（2026-12） ====================
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
+class _LlmConcurrencyLimiter:
+    """L3 并发上限 + observe 观测。
+
+    默认 ``MAX_CONCURRENCY=0``（不限，保持现状）；``ADAPTIVE=observe`` 只统计并
+    输出建议值，不改变实际上限。``on`` 模式才按建议值调整（本期先不默认开启）。
+    """
+
+    def __init__(self) -> None:
+        self._limit = max(0, _env_int("AGENT_MOSS_LLM_MAX_CONCURRENCY", 0))
+        self._wait_sec = max(
+            0.0, _env_float("AGENT_MOSS_LLM_CONCURRENCY_WAIT_SEC", 5.0)
+        )
+        self._mode = (
+            os.getenv("AGENT_MOSS_LLM_ADAPTIVE_CONCURRENCY", "observe") or "observe"
+        ).strip().lower()
+        self._min = max(1, _env_int("AGENT_MOSS_LLM_CONCURRENCY_MIN", 1))
+        self._max = max(self._min, _env_int("AGENT_MOSS_LLM_CONCURRENCY_MAX", 256))
+        self._init = min(
+            self._max, max(self._min, _env_int("AGENT_MOSS_LLM_CONCURRENCY_INIT", 16))
+        )
+        self._window_sec = max(
+            5.0, _env_float("AGENT_MOSS_LLM_CONCURRENCY_WINDOW_SEC", 30.0)
+        )
+        self._suggestion = self._init
+        self._cond = threading.Condition()
+        self._in_flight = 0
+        self._events: list[tuple[float, bool, str, float | None]] = []
+        self._last_report = time.monotonic()
+        if self._mode == "on" and self._limit <= 0:
+            self._limit = self._init
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def wait_sec(self) -> float:
+        return self._wait_sec
+
+    def acquire(self) -> bool:
+        if self._limit <= 0:
+            return True
+        deadline = time.monotonic() + self._wait_sec
+        with self._cond:
+            while self._in_flight >= self._limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            self._in_flight += 1
+            return True
+
+    def release(self) -> None:
+        if self._limit <= 0:
+            return
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._cond.notify()
+
+    def record(self, ok: bool, kind: str = "", duration: float | None = None) -> None:
+        if self._mode == "off":
+            return
+        now = time.monotonic()
+        with self._cond:
+            self._events.append((now, bool(ok), kind, duration))
+            cutoff = now - self._window_sec
+            while self._events and self._events[0][0] < cutoff:
+                self._events.pop(0)
+            if now - self._last_report < self._window_sec or len(self._events) < 20:
+                return
+            events = list(self._events)
+            self._last_report = now
+        total = len(events)
+        ok_n = sum(1 for e in events if e[1])
+        timeout_n = sum(1 for e in events if e[2] == "timeout")
+        rate_n = sum(1 for e in events if e[2] == "429")
+        durations = sorted(e[3] for e in events if e[3] is not None)
+        p95 = (
+            durations[min(len(durations) - 1, int(len(durations) * 0.95))]
+            if durations else None
+        )
+        success_rate = ok_n / total if total else 0.0
+        error_rate = 1.0 - success_rate
+        suggestion = self._suggestion
+        if error_rate > 0.05:
+            suggestion = max(self._min, int(suggestion * 0.75))
+        elif success_rate >= 0.99 and (p95 is None or p95 <= 30.0):
+            suggestion = min(self._max, suggestion + max(1, int(suggestion * 0.1)))
+        self._suggestion = suggestion
+        if self._mode == "on":
+            with self._cond:
+                self._limit = suggestion
+                self._cond.notify_all()
+        logger.info(
+            "L3 并发观测: 建议=%d（当前=%s；窗口 %.0fs：成功 %.1f%%，"
+            "超时 %d，429 %d，P95 %.1fs，样本 %d）",
+            suggestion,
+            str(self._limit) if self._limit > 0 else "不限",
+            self._window_sec,
+            success_rate * 100,
+            timeout_n,
+            rate_n,
+            p95 if p95 is not None else -1.0,
+            total,
+        )
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            return {
+                "limit": self._limit,
+                "in_flight": self._in_flight,
+                "mode": self._mode,
+                "suggested": self._suggestion,
+                "window_sec": self._window_sec,
+                "samples": len(self._events),
+            }
+
+
+_LLM_LIMITER = _LlmConcurrencyLimiter()
+
+
+def get_l3_limiter_snapshot() -> dict:
+    """health / doctor 读取 L3 并发观测快照。"""
+    return _LLM_LIMITER.snapshot()
+
+
 class LLMAnalyzer:
     """LLM 深度分析器 — 结合 Skill 规则进行安全判断"""
 
@@ -329,6 +639,8 @@ class LLMAnalyzer:
         llm_log_path: str | None = None,
         prompt_history: list[dict[str, object]] | None = None,
         path_context: str = "",
+        agent_id: str = "",
+        use_cache: bool = True,
     ) -> SecurityJudgment:
         """
         使用 LLM + Skill 进行深度安全分析。
@@ -348,34 +660,50 @@ class LLMAnalyzer:
                 按时间序。供 LLM 判断意图一致性与行为链。
             path_context: 路径事实上下文（可选，coordinator 产出的纯词法解析结果 +
                 运行时未验证标注；空 = 命令无主目录相关路径段，不注入）
+            use_cache: 是否读写 L3 判定缓存（默认 True）。异步审计 worker 传 False：
+                异步路径的提示词/上下文可能与实时路径不同（例如脚本调用链复用），
+                不能让弱化结果写进实时精确缓存，也不能靠缓存「假装审计过了」。
 
         Returns:
             SecurityJudgment: 安全判断结果
         """
         budget = get_llm_prompt_budget_config()
-
-        # 0. LLM 结果缓存查找
         action_type = a_next.get("action_type", "")
         action_detail = a_next.get("action_detail", "")
-        cache_key = None
-        if budget.max_prompt_tokens == 0:
-            # 动作详情可能含完整文件内容，缓存键只保留其摘要。
-            detail_digest = hashlib.sha256(action_detail.encode("utf-8", "ignore")).hexdigest()
-            # L3 判的是「这个动作在当前意图下是否安全」；只按动作缓存会把
-            # 上一个任务的 Deny 复用到另一个 prompt（2026-12 客户误报复现）。
-            context_digest = hashlib.sha256(
-                "\x00".join((
-                    prompt_session,
-                    reason,
-                    json.dumps(
-                        prompt_history or [], ensure_ascii=False, sort_keys=True, default=str,
-                    ),
-                )).encode("utf-8", "ignore")
-            ).hexdigest()[:16]
-            cache_key = f"{action_type}:{detail_digest}:{context_digest}"
-            cached = self._cache.get(cache_key)
+
+        # 脚本内容必须在缓存键之前算：同一个 bash /tmp/x.sh，脚本正文变了
+        # 不能复用旧 Allow（Python 以前只按 action_detail 做键）。
+        if script_chain_result is not None:
+            script_analysis_text = format_script_chain_for_prompt(script_chain_result)
+        else:
+            script_analysis = analyze_script_content(action_type, action_detail)
+            script_analysis_text = format_script_analysis_for_prompt(script_analysis)
+
+        # 0. L3 判定缓存（跨请求，2026-12）：只缓存高置信度 Allow；
+        #    精确键含上下文，只读键不含历史；规则指纹变化立即 miss。
+        rules_fp = _rules_fingerprint(config)
+        cache_keys = _l3_cache_keys(
+            action_type, action_detail, prompt_session, reason,
+            prompt_history, path_context, rules_fp,
+            budget.max_prompt_tokens, budget.mode,
+            agent_id, action_history, heuristic_result, logic_result,
+            "|".join(str(
+                (llm_config or {}).get(camel)
+                or (llm_config or {}).get(snake)
+                or getattr(config.llm, snake, "")
+            ) for snake, camel in (
+                ("model", "model"),
+                ("base_url", "baseUrl"),
+                ("temperature", "temperature"),
+                ("max_tokens", "maxTokens"),
+                ("provider", "provider"),
+            )),
+            script_analysis_text,
+        )
+        if use_cache and _L3_CACHE_MODE != "off":
+            cached = _l3_cache_get(cache_keys, rules_fp)
             if cached is not None:
-                logger.debug("LLM cache hit: %s", cache_key)
+                logger.debug("LLM cache hit: %s", cache_keys[0])
                 return cached
 
         # 1. 匹配相关 Skill
@@ -384,15 +712,6 @@ class LLMAnalyzer:
 
         # 3. 格式化特征匹配/逻辑规则提示
         hints_text = self._format_hints(heuristic_result, logic_result)
-
-        # 3.5 脚本内容分析
-        # 优先复用 coordinator 在 L1.2/L2.3 产出的 script_chain_result
-        # （已递归追踪 + 预处理 + L1/L2 扫描）；缺失时回退单文件关键词预扫。
-        if script_chain_result is not None:
-            script_analysis_text = format_script_chain_for_prompt(script_chain_result)
-        else:
-            script_analysis = analyze_script_content(action_type, action_detail)
-            script_analysis_text = format_script_analysis_for_prompt(script_analysis)
 
         prepared = prepare_l3_prompt(
             budget,
@@ -434,11 +753,31 @@ class LLMAnalyzer:
             raise
         if prepared.code:
             judgment.degraded.append(prepared.code)
-        if cache_key is not None:
-            if len(self._cache) >= self._cache_max:
-                self._cache.popitem(last=False)
-            self._cache[cache_key] = judgment
+        if use_cache:
+            _l3_cache_put(cache_keys, rules_fp, judgment)
         return judgment
+
+    @staticmethod
+    def _is_retryable(exc: Exception, retry_cfg) -> bool:
+        """按错误类型决定是否重试（2026-12）。
+
+        - 429/408/5xx/连接错误：重试；
+        - 其它 4xx：默认不重试（鉴权/参数错误，重试无意义）；
+        - 空响应：按 ``retry_on_empty``；
+        - 超时由调用方按 ``retry_on_timeout`` 单独处理，不走这里。
+        """
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(exc, "status", None)
+        if isinstance(status, int):
+            if status in (408, 429):
+                return True
+            if 400 <= status < 500:
+                return bool(getattr(retry_cfg, "retry_on_4xx", False))
+            return True
+        if isinstance(exc, LLMResponseError):
+            return bool(getattr(retry_cfg, "retry_on_empty", True))
+        return True
 
     def _judge_prompt(
         self,
@@ -552,17 +891,26 @@ class LLMAnalyzer:
             try:
                 # 上下文管理器退出时会 wait=True，反而等完已超时的请求。
                 # HTTP 传输自身也使用预算内超时，超时返回不等待工作线程退出。
-                executor = ThreadPoolExecutor(max_workers=1)
-                try:
-                    future = executor.submit(
-                        call_llm,
-                        prompt=judge_prompt,
-                        timeout=call_timeout,
-                        config=llm_config_to_use,
+                if not _LLM_LIMITER.acquire():
+                    _LLM_LIMITER.record(False, "wait_timeout", 0.0)
+                    raise LLMAnalysisFailure(
+                        f"L3 并发等待超时（{_LLM_LIMITER.wait_sec:.1f}s，"
+                        f"上限 {_LLM_LIMITER.limit}）"
                     )
-                    llm_result = future.result(timeout=call_timeout)
+                try:
+                    executor = ThreadPoolExecutor(max_workers=1)
+                    try:
+                        future = executor.submit(
+                            call_llm,
+                            prompt=judge_prompt,
+                            timeout=call_timeout,
+                            config=llm_config_to_use,
+                        )
+                        llm_result = future.result(timeout=call_timeout)
+                    finally:
+                        executor.shutdown(wait=False, cancel_futures=True)
                 finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    _LLM_LIMITER.release()
 
                 # 追踪日志：完整响应（full 级别）。
                 # 这里的 content 是**模型最终答案**；思考内容（reasoning_*）在
@@ -634,11 +982,13 @@ class LLMAnalyzer:
                     )
                 except Exception:  # noqa: BLE001
                     pass
+                _LLM_LIMITER.record(True, "", time.monotonic() - _attempt_start)
                 return judgment
 
             except FuturesTimeoutError:
                 # ThreadPoolExecutor 超时：LLM 调用在 llm_timeout 内未返回
                 elapsed = time.monotonic() - _call_start
+                _LLM_LIMITER.record(False, "timeout", elapsed)
                 logger.warning(
                     "LLM 安全分析超时（耗时 %.1fs，上限 %ds），第 %d/%d 次尝试",
                     elapsed,
@@ -646,15 +996,18 @@ class LLMAnalyzer:
                     attempt,
                     max_retries,
                 )
-                if attempt < max_retries:
+                if attempt < max_retries and config.retry.retry_on_timeout:
                     wait_for_retry()
                 else:
                     raise LLMAnalysisFailure(
-                        f"LLM 安全分析超时（耗时 {elapsed:.1f}s，上限 {llm_timeout}s，已重试 {max_retries} 次）"
+                        f"LLM 安全分析超时（耗时 {elapsed:.1f}s，上限 {llm_timeout}s，"
+                        + ("已重试" if config.retry.retry_on_timeout else "按策略不重试超时")
+                        + "）"
                     )
 
             except TimeoutError as e:
                 # call_llm 抛出的真正超时（网络/读取超时）
+                _LLM_LIMITER.record(False, "timeout", time.monotonic() - _attempt_start)
                 logger.warning(
                     "LLM 调用网络超时: %s | %s",
                     e,
@@ -668,17 +1021,20 @@ class LLMAnalyzer:
                         timeout=call_timeout,
                     ),
                 )
-                if attempt < max_retries:
+                if attempt < max_retries and config.retry.retry_on_timeout:
                     wait_for_retry()
                 else:
                     raise LLMAnalysisFailure(
-                        f"LLM 调用网络超时（已重试 {max_retries} 次）: {e}"
+                        "LLM 调用网络超时"
+                        + ("（已重试）" if config.retry.retry_on_timeout else "（按策略不重试超时）")
+                        + f": {e}"
                     )
 
             except LLMCircuitOpenError:
                 # 熔断打开：连请求都没发，重试只会让调用方多等两轮 —— 直接
                 # 向上抛原异常，让 coordinator 能把它与普通失败区分开
                 # （l3_outcome=circuit_open 而非 fail_open，2026-11）。
+                _LLM_LIMITER.record(False, "circuit", time.monotonic() - _attempt_start)
                 raise
 
             except Exception as e:
@@ -691,6 +1047,11 @@ class LLMAnalyzer:
                 # OpenAI SDK 的 APIStatusError 带 status_code / body：str(e) 往往
                 # 只有摘要，排查 4xx/5xx 需要网关返回的原始错误体。
                 status = getattr(e, "status_code", None)
+                _LLM_LIMITER.record(
+                    False,
+                    "429" if status == 429 else "error",
+                    time.monotonic() - _attempt_start,
+                )
                 body = getattr(e, "body", None)
                 if status is not None or body is not None:
                     logger.warning(
@@ -718,11 +1079,13 @@ class LLMAnalyzer:
                             timeout=call_timeout,
                         ),
                     )
-                if attempt < max_retries:
+                retryable = self._is_retryable(e, config.retry)
+                if retryable and attempt < max_retries:
                     wait_for_retry()
                 else:
+                    suffix = "" if retryable else "，按策略不重试"
                     raise LLMAnalysisFailure(
-                        f"LLM 安全分析失败（{max_retries} 次）[{error_type}]: {e} | "
+                        f"LLM 安全分析失败（{attempt} 次尝试{suffix}）[{error_type}]: {e} | "
                         + _llm_error_detail(
                             e,
                             config=llm_config_to_use,

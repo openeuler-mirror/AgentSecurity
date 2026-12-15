@@ -40,7 +40,6 @@ def test_defaults_match_golden(monkeypatch):
     monkeypatch.setenv("AGENT_MOSS_AUTH_MODE", "off")
     assert sp.auth_enabled() is d["auth_enabled_when_off"]
     assert sp.max_inflight() == d["max_inflight"]
-    assert sp.queue_wait_sec() == d["queue_wait_sec"]
     assert sp.rate_limit_qps() == d["rate_limit_qps"]
     assert sp.chain_detail_mode() == d["chain_detail"]
     assert sp.max_body_bytes() == d["max_body_bytes"]

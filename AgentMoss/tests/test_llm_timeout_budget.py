@@ -177,7 +177,11 @@ def test_stalled_retries_and_delay_share_total_deadline(monkeypatch):
     started = time.monotonic()
     try:
         with pytest.raises(llm_analyzer.LLMAnalysisFailure):
-            run_analysis(Config(retry=RetryConfig(max_retries=2, retry_interval=0.1)))
+            # 本用例专门验证「超时重试与间隔共享总预算」；默认策略已改为
+            # 超时不重试，这里显式打开以保留原语义。
+            run_analysis(Config(retry=RetryConfig(
+                max_retries=2, retry_interval=0.1, retry_on_timeout=True,
+            )))
 
         elapsed = time.monotonic() - started
         assert len(attempts) == 2

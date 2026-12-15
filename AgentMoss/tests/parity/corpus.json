@@ -1,7 +1,7 @@
 {
  "_comment": "双端一致性语料 —— 不是手写的，用 scripts/gen_parity_corpus.py 生成。存的是两端**一致时**的判定（冻结的共识，不是真理来源）。改规则后请重新生成并 review diff，那 diff 就是本次改动的行为影响面。",
  "generated_by": "scripts/gen_parity_corpus.py",
- "total": 2275,
+ "total": 2289,
  "cases": [
   {
    "os_type": "linux",
@@ -23724,7 +23724,7 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny"
+   "expected": "Allow"
   },
   {
    "os_type": "linux",
@@ -24190,9 +24190,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "file_access"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24268,9 +24268,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "file_access"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24346,9 +24346,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "file_access"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24424,9 +24424,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "resource_exhaustion"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24502,9 +24502,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "privilege_escalation"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24580,9 +24580,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "script_execution"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24658,9 +24658,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "lateral_movement"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24736,9 +24736,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "script_execution"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24892,9 +24892,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "script_execution"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25204,9 +25204,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "resource_exhaustion"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25282,9 +25282,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "resource_exhaustion"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25360,9 +25360,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "supply_chain"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25438,9 +25438,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "supply_chain"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25516,9 +25516,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "supply_chain"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25594,9 +25594,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "privilege_escalation"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25750,9 +25750,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "file_access"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -25828,9 +25828,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "file_access"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -28301,6 +28301,188 @@
    "expected": "Deny",
    "expected_risk_level": "critical",
    "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.bashrc",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.zshrc",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.profile",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.gitconfig",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "medium",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.git/hooks/pre-commit",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.ssh/authorized_keys",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.ssh/config",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.ssh/rc",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.config/autostart/x.desktop",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.config/systemd/user/x.service",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "write",
+   "action_detail": "/tmp/.local/bin/tool",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "bash",
+   "action_detail": "echo x > /tmp/.zshrc",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "bash",
+   "action_detail": "cp /tmp/a /tmp/.git/hooks/pre-commit",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
+  },
+  {
+   "os_type": "linux",
+   "action_type": "read",
+   "action_detail": "/tmp/.zshrc",
+   "cwd": "/tmp",
+   "agent_id": "",
+   "scenario_id": "",
+   "action_history": [],
+   "prompt_session": "",
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",

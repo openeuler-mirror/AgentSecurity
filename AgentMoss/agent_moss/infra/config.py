@@ -60,6 +60,11 @@ class RetryConfig:
 
     max_retries: int = 2
     retry_interval: float = 2.0
+    # 按错误类型重试（2026-12）：超时/4xx 默认不重试，空响应默认重试。
+    # 429/408/5xx/连接错误仍然重试，不受这三个开关影响。
+    retry_on_timeout: bool = False
+    retry_on_empty: bool = True
+    retry_on_4xx: bool = False
 
 
 @dataclass
@@ -271,9 +276,17 @@ def _build_config(data: dict) -> Config:
         cache_config.enabled = False
 
     retry_data = data.get("retry", {})
+
+    def _retry_bool(key: str, default: bool) -> bool:
+        raw = get_agent_moss_setting(key, "1" if default else "0")
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
     retry_config = RetryConfig(
         max_retries=retry_data.get("max_retries", 2),
         retry_interval=retry_data.get("retry_interval", 2.0),
+        retry_on_timeout=_retry_bool("AGENT_MOSS_LLM_RETRY_ON_TIMEOUT", False),
+        retry_on_empty=_retry_bool("AGENT_MOSS_LLM_RETRY_ON_EMPTY", True),
+        retry_on_4xx=_retry_bool("AGENT_MOSS_LLM_RETRY_ON_4XX", False),
     )
 
     sec_data = data.get("security", {})
@@ -647,6 +660,18 @@ def is_brain_enabled() -> bool:
         return False
     enable_value = get_agent_moss_setting("AGENT_MOSS_BRAIN_ENABLED", "")
     return enable_value == "1"
+
+
+def is_capability_enabled() -> bool:
+    """判断是否启用能力边界（Capability Policy）提前放行。
+
+    默认关闭，仅当显式设置 ``AGENT_MOSS_CAPABILITY_ENABLED=1``（env 或
+    agent_moss_settings.json）且场景配置了 ``capability_policy`` 时生效。
+    启用后只影响"能否跳过 L3"，不改变任何拦截行为。
+    """
+    if is_runtime_config_disabled():
+        return os.getenv("AGENT_MOSS_CAPABILITY_ENABLED") == "1"
+    return get_agent_moss_setting("AGENT_MOSS_CAPABILITY_ENABLED", "") == "1"
 
 
 def is_heuristic_enabled() -> bool:

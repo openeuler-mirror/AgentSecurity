@@ -416,6 +416,20 @@ async def import_brain_rules(rules: list[dict]):
 # ==================== 原有 API ====================
 
 
+@router.get("/l3-async/{task_id}")
+async def l3_async_result(task_id: str):
+    """L3 异步审计结果（默认关闭；仅开启时会有任务）。
+
+    结果只包含判定/原因/风险等级，不含原始 prompt/历史；接口走常规鉴权。
+    """
+    from ..engine.l3_async import get_result
+
+    data = get_result(task_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="L3 异步任务不存在")
+    return data
+
+
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request):
     """健康检查 + 运行态指标（2026-11 增强）。
@@ -428,6 +442,8 @@ async def health(request: Request):
     - ``loop_lag_ms`` / ``loop_lag_max_ms``：事件循环延迟。正常 <10ms；
       持续几百毫秒说明有同步代码在阻塞（2026-11 客户 console 打不开就是这个）。
     - ``pools``：各并发池当前占用。``pool:biz`` 打满 = 新 analyze 会被 503。
+    - ``rejected``：进程启动以来的拒绝次数（``busy``=并发池满，``rate_limited``=限流）。
+      服务"没崩"不等于"没拒绝"，这两个计数是现场判断的关键（进程重启归零）。
     - ``chain_nodes`` / ``chain_db_bytes``：链状态规模，用于提前发现膨胀。
     """
     metrics: dict = {}
@@ -447,6 +463,32 @@ async def health(request: Request):
         from ..infra.circuit_breaker import get_breaker
 
         metrics["llm_circuit"] = get_breaker().snapshot()
+    except Exception:  # noqa: BLE001
+        pass
+    # 拒绝计数（2026-12）：现场最常见的误判是「服务没崩 = 并发扛住了」——
+    # 实际可能是大量请求在准入层被 503。计数固定输出，方便 perf_doctor 对比。
+    try:
+        from ..infra import metrics as _m
+
+        rejected = _m.REJECTED_TOTAL.snapshot()
+        metrics["rejected"] = {
+            reason: int(rejected.get((reason,), 0))
+            for reason in ("busy", "rate_limited")
+        }
+    except Exception:  # noqa: BLE001
+        pass
+    # L3 并发上限/观测快照（2026-12）：当前上限、在途、建议值。
+    try:
+        from ..engine.llm_analyzer import get_l3_limiter_snapshot
+
+        metrics["l3_concurrency"] = get_l3_limiter_snapshot()
+    except Exception:  # noqa: BLE001
+        pass
+    # L3 异步审计队列快照（默认关闭，仅开启时出现）。
+    try:
+        from ..engine.l3_async import snapshot as l3_async_snapshot
+
+        metrics["l3_async"] = l3_async_snapshot()
     except Exception:  # noqa: BLE001
         pass
     # 线程池队列深度（2026-11）：TPS 低时区分「算得慢」还是「排不上队」。
@@ -1022,6 +1064,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             violation_graph=result.get("violation_graph"),
             degraded=_degraded,
             l3_outcome=str(result.get("l3_outcome", "") or ""),
+            l3_async_id=str(result.get("l3_async_id", "") or ""),
             ask_recommended=bool(result.get("ask_recommended", False)),
             ask_reason=str(result.get("ask_reason") or ""),
             **({"gate_call_id": gate_call_id} if gate_call_id is not None else {}),

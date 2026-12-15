@@ -176,6 +176,8 @@ class AnalyzeResponse(BaseModel):
     violated_policy: str = Field(default="", description="Violated policy clause (when denied)")
     confidence: int = Field(default=100, description="Confidence 0-100")
     analysis_duration_ms: float = Field(default=0.0, description="Analysis duration in milliseconds")
+    #: L3 异步模式：后台分析任务 ID（仅审计，不阻断实时请求）。
+    l3_async_id: str = Field(default="", description="Async L3 task id (audit only)")
 
     # 组合攻击链反例路径：每步 [session_id, seq, stage, timestamp]，含真实发生时间
     violation_chain: list[list] = Field(default_factory=list,
