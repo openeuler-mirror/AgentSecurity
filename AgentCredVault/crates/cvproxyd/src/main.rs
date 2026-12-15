@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -58,6 +59,40 @@ impl RunArgs {
         }
         Settings::resolve(file)
     }
+}
+
+/// Interval of the store reachability heartbeat.
+const STORE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Periodically probe the store with a no-op `HEALTH` request even when no
+/// management or refresh request is issued. `probe()` goes through
+/// `StoreClient`, so a closed connection is detected and reconnected here
+/// independently of callers.
+fn spawn_store_heartbeat(store: Arc<StoreClient>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(STORE_HEARTBEAT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick completes immediately; startup already connected.
+        ticker.tick().await;
+        let mut last_ok: Option<bool> = None;
+        loop {
+            ticker.tick().await;
+            match store.probe().await {
+                Ok(()) => {
+                    if last_ok == Some(false) {
+                        eprintln!("cvproxyd: store heartbeat recovered");
+                    }
+                    last_ok = Some(true);
+                }
+                Err(e) => {
+                    if last_ok != Some(false) {
+                        eprintln!("cvproxyd: store heartbeat failed: {e}");
+                    }
+                    last_ok = Some(false);
+                }
+            }
+        }
+    });
 }
 
 fn main() -> Result<()> {
@@ -149,6 +184,10 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let rt = Runtime::build(credentials, settings.upstream_ca.clone()).context("build runtime")?;
     let shared = credential::shared(rt);
 
+    spawn_store_heartbeat(store.clone());
+
+    let refresh_gate = credential::RefreshGate::new();
+
     // Credentials can change outside this process: another node writing the
     // shared etcd authority, or another local process. Pull them periodically
     // and swap the snapshot atomically so the data plane never blocks on the
@@ -156,6 +195,7 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     if settings.credential_refresh_ms > 0 {
         let store = store.clone();
         let shared = shared.clone();
+        let refresh_gate = refresh_gate.clone();
         let every = std::time::Duration::from_millis(settings.credential_refresh_ms);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(every);
@@ -164,38 +204,21 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                match credential::load_credentials(&store).await {
-                    Ok(fresh) => {
-                        let current = credential::snapshot(&shared).await;
-                        if current.credentials == fresh {
-                            continue;
-                        }
-                        let next = match current.with_credentials(fresh) {
-                            Ok(next) => next,
-                            Err(e) => {
-                                eprintln!("cvproxyd: credential refresh rejected: {e:#}");
-                                continue;
-                            }
-                        };
-                        // A management write may have published a newer
-                        // snapshot while this reload was in flight; only
-                        // replace the exact snapshot we compared against.
-                        let mut guard = shared.write().await;
-                        if guard.credentials == current.credentials {
-                            *guard = std::sync::Arc::new(next);
-                            eprintln!(
-                                "cvproxyd: refreshed {} credential(s) from the vault",
-                                guard.credentials.len()
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("cvproxyd: credential refresh failed: {e:#}"),
+                if let Err(e) =
+                    credential::refresh_credentials(&shared, &store, &refresh_gate).await
+                {
+                    eprintln!("cvproxyd: credential refresh failed: {e:#}");
                 }
             }
         });
     }
 
-    let ctx = Ctx::new(shared.clone(), store.clone(), listen.to_string());
+    let ctx = Ctx::new(
+        shared.clone(),
+        store.clone(),
+        listen.to_string(),
+        refresh_gate,
+    );
     // Bind before capture installation: a daemon without a management plane
     // must fail to start, not keep serving. The accept loop then runs as a
     // background task.

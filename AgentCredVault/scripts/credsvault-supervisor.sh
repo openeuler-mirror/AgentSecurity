@@ -27,6 +27,7 @@
 #   --mgmt-socket PATH   default /run/credsvault/mgmt.sock
 #   --store-config FILE  default <config-dir>/cvstore.json
 #   --proxy-config FILE  default <config-dir>/cvproxyd.json
+#   --python PATH        Python interpreter for trust-bootstrap.py (default python3)
 #   --systemd MODE       auto|yes|no (default auto, or CREDSVAULT_USE_SYSTEMD)
 
 set -u
@@ -42,6 +43,7 @@ STORE_SOCKET="${CREDSVAULT_STORE_SOCKET:-/run/credsvault/store.sock}"
 MGMT_SOCKET="${CREDSVAULT_MGMT_SOCKET:-/run/credsvault/mgmt.sock}"
 STORE_CONFIG="${CREDSVAULT_STORE_CONFIG:-}"
 PROXY_CONFIG="${CREDSVAULT_PROXY_CONFIG:-}"
+PYTHON_BIN="${CREDSVAULT_PYTHON:-python3}"
 SYSTEMD_MODE="${CREDSVAULT_USE_SYSTEMD:-auto}"
 
 SUPERVISOR_PID_FILE=""
@@ -96,6 +98,7 @@ parse_options() {
             --mgmt-socket)    need_value "$@"; MGMT_SOCKET="$2"; shift 2 ;;
             --store-config)   need_value "$@"; STORE_CONFIG="$2"; shift 2 ;;
             --proxy-config)   need_value "$@"; PROXY_CONFIG="$2"; shift 2 ;;
+            --python)         need_value "$@"; PYTHON_BIN="$2"; shift 2 ;;
             --systemd)        need_value "$@"; SYSTEMD_MODE="$2"; shift 2 ;;
             -h|--help)        usage; exit 0 ;;
             *) die "unknown argument: $1 (use --help)" ;;
@@ -110,6 +113,10 @@ parse_options() {
     LOG_FILE="${LOG_DIR}/supervisor.log"
     CVSTORE_LOG="${LOG_DIR}/cvstore.log"
     PROXYD_LOG="${LOG_DIR}/cvproxyd.log"
+    DEPLOY_CONFIG="${CREDSVAULT_DEPLOY_CONFIG:-${HOME:-/root}/.agentos/deploy/config.yaml}"
+    TRUST_BOOTSTRAP="${CREDSVAULT_TRUST_BOOTSTRAP:-$(dirname "$SELF")/trust-bootstrap.py}"
+    TRUST_BUNDLE="${CREDSVAULT_TRUST_BUNDLE:-${CONFIG_DIR}/etcd/node-ca.pem}"
+    TRUST_RETRY_TIMEOUT="${CREDSVAULT_TRUST_RETRY_TIMEOUT:-300}"
 }
 
 read_pid() {
@@ -204,7 +211,23 @@ cleanup() {
     rm -f "$SUPERVISOR_PID_FILE"
 }
 
+trust_bootstrap_before_store() {
+    [ -x "$TRUST_BOOTSTRAP" ] \
+        || die "trust bootstrap script not executable: ${TRUST_BOOTSTRAP}"
+    command -v "$PYTHON_BIN" >/dev/null 2>&1 \
+        || die "Python interpreter not found: ${PYTHON_BIN}"
+    log "bootstrapping node identity trust bundle"
+    "$PYTHON_BIN" "$TRUST_BOOTSTRAP" \
+        --config "$DEPLOY_CONFIG" \
+        --cvstore-config "$STORE_CONFIG" \
+        --cvstore-bin "${BIN_DIR}/cvstore" \
+        --bundle "$TRUST_BUNDLE" \
+        --retry-timeout "$TRUST_RETRY_TIMEOUT" \
+        || die "trust bootstrap failed; refusing to start cvstore"
+}
+
 start_store() {
+    trust_bootstrap_before_store
     log "starting cvstore"
     # A SIGKILLed cvstore leaves the socket behind and bind(2) would fail.
     rm -f "$STORE_SOCKET"
@@ -354,6 +377,7 @@ up_local() {
     export CREDSVAULT_MGMT_SOCKET="$MGMT_SOCKET"
     export CREDSVAULT_STORE_CONFIG="$STORE_CONFIG"
     export CREDSVAULT_PROXY_CONFIG="$PROXY_CONFIG"
+    export CREDSVAULT_PYTHON="$PYTHON_BIN"
     export CREDSVAULT_USE_SYSTEMD="no"
 
     nohup "$SELF" run >>"$LOG_FILE" 2>&1 &

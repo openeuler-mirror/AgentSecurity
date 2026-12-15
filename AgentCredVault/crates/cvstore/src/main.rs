@@ -42,10 +42,15 @@ struct Cli {
     command: Command,
 }
 
+/// Build-time sync token embedded by build.rs.
+const SYNC_TOKEN: &str = env!("CREDSVAULT_SYNC_TOKEN");
+
 #[derive(Subcommand)]
 enum Command {
     /// Serve the AF_UNIX store socket.
     Run(RunArgs),
+    /// Print the build-time sync token (used by trust-bootstrap.py).
+    SyncToken,
 }
 
 #[derive(clap::Args)]
@@ -68,6 +73,10 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Run(args) => run(args),
+        Command::SyncToken => {
+            println!("{}", SYNC_TOKEN);
+            Ok(())
+        }
     }
 }
 

@@ -27,12 +27,14 @@ pub use model::{
     parse_credential, valid_ident, valid_user_field, validate_credential, validate_real_cred,
     Credential, CredentialSet, CredentialType, SCHEMA_VERSION,
 };
-pub use ops::{execute, load_credentials, CtlError, CtlResult, Ctx};
+pub use ops::{
+    execute, load_credentials, refresh_credentials, CtlError, CtlResult, Ctx, RefreshGate,
+};
 pub use policy::HostPattern;
 pub use registry::{Entry, Registry};
 pub use runtime::{shared, snapshot, Runtime, Shared};
 pub use store_client::{
-    credential_from_object, credential_object, fatal_if_connection, Status, StoreClient, StoreError,
+    credential_from_object, credential_object, Status, StoreClient, StoreError,
 };
 
 // ---- internal interface (daemon only) ----

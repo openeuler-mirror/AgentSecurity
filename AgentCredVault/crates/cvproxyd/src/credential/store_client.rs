@@ -5,24 +5,26 @@
 //! connection requests are serial; at most 16 connections).
 //!
 //! A status error means the vault answered and the request is rejected.
-//! A connection or framing error on a connection the daemon has been using
-//! means the connection is unusable: the daemon must exit. The exception is
-//! the vault's own 60 s idle close: if the connection has been idle at least
-//! [`IDLE_CLOSE_GRACE`] and not a byte of the next request reached the wire,
-//! the request is retried once on a new connection instead of killing the
-//! daemon. If the vault is really gone, that reconnect fails and the daemon
-//! still exits.
+//! Connection failures are handled by the client:
+//! * transient send failures (backpressure/interrupted/stalled writes) are
+//!   retried gently on the existing connection with short backoff;
+//! * a closed socket drops the connection, immediately attempts to reconnect,
+//!   and retries the request once when no byte reached the wire;
+//! * if reconnect fails, the connection stays disconnected and the next
+//!   caller or the 2 s store heartbeat retries the connect.
+//! A closed connection is not fatal to `cvproxyd`.
 
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use super::placeholder;
 
@@ -39,6 +41,7 @@ const OP_DATA_PUT: u8 = 5;
 const OP_DATA_GET: u8 = 6;
 const OP_DATA_DELETE: u8 = 7;
 const OP_DATA_LIST: u8 = 8;
+const OP_HEALTH: u8 = 9;
 
 /// Storage key of one credential object: `data/<fake_cred>`.
 pub fn credential_object(fake_cred: &str) -> String {
@@ -97,12 +100,6 @@ pub enum StoreError {
     Protocol(String),
 }
 
-impl StoreError {
-    pub fn is_fatal(&self) -> bool {
-        matches!(self, StoreError::Connection(_) | StoreError::Protocol(_))
-    }
-}
-
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -121,33 +118,29 @@ impl From<Status> for StoreError {
     }
 }
 
+/// Delays between gentle retries when a write fails transiently (send buffer
+/// full, interrupted syscall, or a stalled send).
+const TRANSIENT_SEND_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
+
 pub struct StoreClient {
     path: PathBuf,
-    conn: Mutex<Conn>,
+    conn: Mutex<Option<Conn>>,
     next_id: AtomicU64,
 }
 
 struct Conn {
     stream: UnixStream,
-    /// When the last response on this connection was read. Used to tell the
-    /// vault's 60 s idle close apart from a connection lost while the daemon
-    /// was using it.
-    last_ok: Instant,
 }
 
 impl Conn {
     fn new(stream: UnixStream) -> Conn {
-        Conn {
-            stream,
-            last_ok: Instant::now(),
-        }
+        Conn { stream }
     }
 }
-
-/// A write that never started is retried once only if the connection has been
-/// idle at least this long; the vault closes idle connections at 60 s. Shorter
-/// failures mean the connection was lost while in use and stay fatal.
-const IDLE_CLOSE_GRACE: Duration = Duration::from_secs(50);
 
 impl StoreClient {
     pub async fn connect(path: &Path) -> Result<Self> {
@@ -156,7 +149,7 @@ impl StoreClient {
             .with_context(|| format!("connect cvstore socket {}", path.display()))?;
         Ok(StoreClient {
             path: path.to_path_buf(),
-            conn: Mutex::new(Conn::new(stream)),
+            conn: Mutex::new(Some(Conn::new(stream))),
             next_id: AtomicU64::new(0),
         })
     }
@@ -185,6 +178,29 @@ impl StoreClient {
         DEFAULT_RETRY_TOTAL
     }
 
+    async fn connect_locked(
+        &self,
+        conn: &mut Option<Conn>,
+        reconnecting: bool,
+    ) -> Result<(), StoreError> {
+        *conn = None;
+        match UnixStream::connect(&self.path).await {
+            Ok(stream) => {
+                *conn = Some(Conn::new(stream));
+                Ok(())
+            }
+            Err(e) => Err(StoreError::Connection(format!(
+                "{} {} failed: {e}",
+                if reconnecting {
+                    "reconnect to"
+                } else {
+                    "connect to"
+                },
+                self.path.display()
+            ))),
+        }
+    }
+
     async fn request(&self, opcode: u8, payload: Vec<u8>) -> Result<(Status, Vec<u8>), StoreError> {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let header = RawHeader {
@@ -197,36 +213,74 @@ impl StoreClient {
         frame.extend_from_slice(&header.encode());
         frame.extend_from_slice(&payload);
 
-        let mut conn = self.conn.lock().await;
-        match write_frame(&mut conn.stream, &frame).await {
-            Ok(()) => {
-                let reply = read_response(&mut conn.stream, opcode, request_id).await?;
-                conn.last_ok = Instant::now();
-                Ok(reply)
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            self.connect_locked(&mut guard, false).await?;
+        }
+        // A request may be resent only when zero bytes of it reached the old
+        // connection, and at most once per call. A partial write or a read
+        // failure leaves the outcome uncertain, so the caller gets an error
+        // and the next request uses a fresh connection.
+        let mut resend_allowed = true;
+        loop {
+            let write_result = {
+                let stream = &mut guard.as_mut().expect("store connection present").stream;
+                write_frame(stream, &frame).await
+            };
+            match write_result {
+                Ok(()) => {
+                    let read_result = {
+                        let stream = &mut guard.as_mut().expect("store connection present").stream;
+                        read_response(stream, opcode, request_id).await
+                    };
+                    match read_result {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => {
+                            *guard = None;
+                            let _ = self.connect_locked(&mut guard, true).await;
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(WriteFailure::Closed { written, detail }) => {
+                    *guard = None;
+                    let can_resend = written == 0 && resend_allowed;
+                    resend_allowed = false;
+                    eprintln!("cvproxyd: store socket closed ({detail}); reconnecting");
+                    match self.connect_locked(&mut guard, true).await {
+                        Ok(()) => {
+                            if can_resend {
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            if can_resend {
+                                return Err(err);
+                            }
+                            eprintln!("cvproxyd: reconnect to store failed: {err}");
+                        }
+                    }
+                    return Err(StoreError::Connection(if written == 0 {
+                        format!("connection closed before send: {detail}")
+                    } else {
+                        format!("connection closed after {written} bytes: {detail}")
+                    }));
+                }
+                Err(WriteFailure::Transient { written, detail }) => {
+                    if written == 0 {
+                        // The connection is still usable and the frame was not
+                        // sent; leave it open for the next periodic request.
+                        return Err(StoreError::Connection(format!(
+                            "write temporarily failed: {detail}"
+                        )));
+                    }
+                    *guard = None;
+                    let _ = self.connect_locked(&mut guard, true).await;
+                    return Err(StoreError::Connection(format!(
+                        "write temporarily failed after {written} bytes: {detail}"
+                    )));
+                }
             }
-            // The vault closes connections that stay idle for 60 s. If the
-            // connection had been idle long enough and not a byte of this
-            // request reached the wire, the request cannot have been applied,
-            // so reconnect once and resend. A connection lost while in use
-            // stays fatal.
-            Err(WriteFailure::NotStarted) if conn.last_ok.elapsed() >= IDLE_CLOSE_GRACE => {
-                eprintln!("cvproxyd: store connection was idle-closed; reconnecting");
-                let stream = UnixStream::connect(&self.path).await.map_err(|e| {
-                    StoreError::Connection(format!(
-                        "reconnect to {} failed: {e}",
-                        self.path.display()
-                    ))
-                })?;
-                conn.stream = stream;
-                conn.last_ok = Instant::now();
-                write_frame(&mut conn.stream, &frame)
-                    .await
-                    .map_err(WriteFailure::into_store)?;
-                let reply = read_response(&mut conn.stream, opcode, request_id).await?;
-                conn.last_ok = Instant::now();
-                Ok(reply)
-            }
-            Err(e) => Err(e.into_store()),
         }
     }
 
@@ -254,6 +308,15 @@ impl StoreClient {
         expect_empty(self.request(OP_DATA_DELETE, name_payload(name)).await?)
     }
 
+    /// Probes the store with a no-op `HEALTH` request.
+    ///
+    /// The server answers on the connection task without touching the store
+    /// or its backend. The round trip verifies both directions of the socket
+    /// and keeps the connection alive against the server's idle timeout.
+    pub async fn probe(&self) -> Result<(), StoreError> {
+        expect_empty(self.request(OP_HEALTH, Vec::new()).await?)
+    }
+
     pub async fn data_list(&self) -> Result<Vec<String>, StoreError> {
         let (status, body) = self.request(OP_DATA_LIST, Vec::new()).await?;
         if status != Status::Ok {
@@ -276,53 +339,85 @@ impl StoreClient {
 }
 
 /// Outcome of writing one request frame.
+#[derive(Debug)]
 enum WriteFailure {
-    /// Not a single byte of the frame reached the socket, so the vault cannot
-    /// have seen (let alone applied) the request.
-    NotStarted,
-    Other(StoreError),
+    /// The connection is closed or unusable. `written` is the number of frame
+    /// bytes that reached the socket before the failure.
+    Closed { written: usize, detail: String },
+    /// Temporary send failure after all gentle retries were exhausted.
+    Transient { written: usize, detail: String },
 }
 
-impl WriteFailure {
-    fn into_store(self) -> StoreError {
-        match self {
-            WriteFailure::NotStarted => {
-                StoreError::Connection("request never reached the vault".to_string())
-            }
-            WriteFailure::Other(e) => e,
-        }
-    }
+fn is_transient_send_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+    ) || matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == libc::EAGAIN
+                || code == libc::EWOULDBLOCK
+                || code == libc::EINTR
+                || code == libc::ETIMEDOUT
+                || code == libc::ENOBUFS
+                || code == libc::ENOMEM
+    )
 }
 
-/// Writes the whole frame, reporting whether any byte made it onto the wire.
-async fn write_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<(), WriteFailure> {
+fn transient_send_retry_delay(attempt: usize) -> Option<Duration> {
+    TRANSIENT_SEND_RETRY_DELAYS.get(attempt).copied()
+}
+
+/// Writes the whole frame, retrying temporarily failed sends with short
+/// backoff. A closed socket is reported separately with the byte count so the
+/// caller only resends when nothing reached the wire.
+async fn write_frame<W>(stream: &mut W, frame: &[u8]) -> Result<(), WriteFailure>
+where
+    W: AsyncWrite + Unpin,
+{
     let mut written = 0usize;
+    let mut transient_attempt = 0usize;
     while written < frame.len() {
-        let failed = |written: usize| match written {
-            0 => WriteFailure::NotStarted,
-            n => WriteFailure::Other(StoreError::Connection(format!(
-                "write failed after {n} bytes"
-            ))),
-        };
         match timeout(WRITE_TIMEOUT, stream.write(&frame[written..])).await {
-            Err(_) => {
-                return Err(match written {
-                    0 => WriteFailure::NotStarted,
-                    n => WriteFailure::Other(StoreError::Connection(format!(
-                        "write timed out after {n} bytes"
-                    ))),
+            Ok(Ok(n)) if n > 0 => written += n,
+            Ok(Ok(_)) => {
+                return Err(WriteFailure::Closed {
+                    written,
+                    detail: "write returned 0 bytes".to_string(),
                 })
+            }
+            Ok(Err(e)) if is_transient_send_error(&e) => {
+                match transient_send_retry_delay(transient_attempt) {
+                    Some(delay) => {
+                        transient_attempt += 1;
+                        sleep(delay).await;
+                    }
+                    None => {
+                        return Err(WriteFailure::Transient {
+                            written,
+                            detail: format!("write failed: {e}"),
+                        })
+                    }
+                }
             }
             Ok(Err(e)) => {
-                return Err(match written {
-                    0 => WriteFailure::NotStarted,
-                    n => WriteFailure::Other(StoreError::Connection(format!(
-                        "write failed after {n} bytes: {e}"
-                    ))),
+                return Err(WriteFailure::Closed {
+                    written,
+                    detail: e.to_string(),
                 })
             }
-            Ok(Ok(0)) => return Err(failed(written)),
-            Ok(Ok(n)) => written += n,
+            Err(_) => match transient_send_retry_delay(transient_attempt) {
+                Some(delay) => {
+                    transient_attempt += 1;
+                    sleep(delay).await;
+                }
+                None => {
+                    return Err(WriteFailure::Transient {
+                        written,
+                        detail: format!("write timed out after {}s", WRITE_TIMEOUT.as_secs()),
+                    })
+                }
+            },
         }
     }
     Ok(())
@@ -499,13 +594,243 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Log and terminate when the connection to the vault is gone: a store crash
-/// means the daemon exits, because the deployment script starts both processes
-/// and the daemon must not keep serving from a dead vault.
-pub fn fatal_if_connection(err: &StoreError) -> bool {
-    if err.is_fatal() {
-        eprintln!("cvproxyd: {err}; exiting (store connection is required)");
-        std::process::exit(1);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::net::UnixListener;
+    use tokio::sync::oneshot;
+
+    struct TempSocket {
+        path: PathBuf,
     }
-    false
+
+    impl TempSocket {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "cvproxyd-store-test-{}-{}.sock",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_file(&path);
+            TempSocket { path }
+        }
+    }
+
+    impl Drop for TempSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    async fn read_request(stream: &mut UnixStream) -> Option<(u8, u64)> {
+        let mut raw = [0u8; HEADER_LEN];
+        stream.read_exact(&mut raw).await.ok()?;
+        let header = RawHeader::decode(&raw).ok()?;
+        let mut payload = vec![0u8; header.payload_len as usize];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload).await.ok()?;
+        }
+        Some((header.opcode, header.request_id))
+    }
+
+    async fn send_list_ok(stream: &mut UnixStream, opcode: u8, request_id: u64) {
+        let mut payload = Vec::with_capacity(6);
+        payload.extend_from_slice(&0u16.to_le_bytes()); // Status::Ok
+        payload.extend_from_slice(&0u32.to_le_bytes()); // empty list
+        let header = RawHeader {
+            msg_type: MSG_RESPONSE,
+            opcode,
+            request_id,
+            payload_len: payload.len() as u32,
+        };
+        stream.write_all(&header.encode()).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+    }
+
+    async fn send_empty_ok(stream: &mut UnixStream, opcode: u8, request_id: u64) {
+        let payload = 0u16.to_le_bytes(); // Status::Ok only
+        let header = RawHeader {
+            msg_type: MSG_RESPONSE,
+            opcode,
+            request_id,
+            payload_len: payload.len() as u32,
+        };
+        stream.write_all(&header.encode()).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+    }
+
+    #[test]
+    fn classifies_transient_send_errors() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(is_transient_send_error(&io::Error::from(kind)), "{kind:?}");
+        }
+        assert!(!is_transient_send_error(&io::Error::from_raw_os_error(
+            libc::EPIPE
+        )));
+        assert!(!is_transient_send_error(&io::Error::from_raw_os_error(
+            libc::ECONNRESET
+        )));
+    }
+
+    struct MockWriter {
+        failures: Vec<Option<ErrorKind>>,
+        chunk: usize,
+        calls: usize,
+        output: Vec<u8>,
+    }
+
+    impl AsyncWrite for MockWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let call = self.calls;
+            self.calls += 1;
+            let failure = self.failures.get(call).and_then(|kind| *kind);
+            if let Some(kind) = failure {
+                return Poll::Ready(Err(io::Error::from(kind)));
+            }
+            let chunk = self.chunk.max(1);
+            let n = buf.len().min(chunk);
+            self.output.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_send_errors_are_retried_without_dropping_frame() {
+        let frame = b"hello";
+        let mut writer = MockWriter {
+            failures: vec![None, Some(ErrorKind::WouldBlock)],
+            chunk: 2,
+            calls: 0,
+            output: Vec::new(),
+        };
+        write_frame(&mut writer, frame).await.expect("frame sent");
+        assert_eq!(writer.output, frame);
+        // 2 bytes, WouldBlock, 2 bytes, 1 byte.
+        assert_eq!(writer.calls, 4);
+    }
+
+    #[tokio::test]
+    async fn closed_socket_reconnects_immediately_and_resends() {
+        let sock = TempSocket::new("closed-reconnect");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut stream).await.unwrap();
+            assert_eq!(opcode, OP_DATA_LIST);
+            send_list_ok(&mut stream, opcode, request_id).await;
+            drop(stream);
+            closed_tx.send(()).unwrap();
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut stream).await.unwrap();
+            assert_eq!(opcode, OP_DATA_LIST);
+            send_list_ok(&mut stream, opcode, request_id).await;
+        });
+
+        let client = StoreClient::connect(&sock.path).await.unwrap();
+        let first = client.data_list().await.unwrap();
+        assert!(first.is_empty());
+        closed_rx.await.unwrap();
+
+        // Next request must notice the closed socket, reconnect, and resend
+        // immediately instead of waiting for an idle-close grace period.
+        let second = timeout(Duration::from_secs(2), client.data_list())
+            .await
+            .expect("request timed out")
+            .expect("request failed");
+        assert!(second.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_is_retried_by_next_request() {
+        let sock = TempSocket::new("down-up");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut stream).await.unwrap();
+            send_list_ok(&mut stream, opcode, request_id).await;
+            drop(stream);
+            drop(listener);
+            closed_tx.send(()).unwrap();
+        });
+        let client = StoreClient::connect(&sock.path).await.unwrap();
+        client.data_list().await.unwrap();
+        closed_rx.await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&sock.path);
+
+        let err = timeout(Duration::from_secs(2), client.data_list())
+            .await
+            .expect("first failed request timed out")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Connection(_)), "{err:?}");
+
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut stream).await.unwrap();
+            send_list_ok(&mut stream, opcode, request_id).await;
+        });
+        let result = timeout(Duration::from_secs(2), client.data_list())
+            .await
+            .expect("retry timed out")
+            .expect("retry failed");
+        assert!(result.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_sends_health_and_reconnects_after_close() {
+        let sock = TempSocket::new("probe-reconnect");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let (second_tx, second_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+            closed_tx.send(()).unwrap();
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut second).await.unwrap();
+            assert_eq!(opcode, OP_HEALTH);
+            send_empty_ok(&mut second, opcode, request_id).await;
+            second_tx.send(()).unwrap();
+            let _ = release_rx.await;
+            drop(second);
+        });
+
+        let client = StoreClient::connect(&sock.path).await.unwrap();
+        closed_rx.await.unwrap();
+        timeout(Duration::from_secs(2), client.probe())
+            .await
+            .expect("probe timed out")
+            .expect("probe failed");
+        second_rx.await.unwrap();
+        release_tx.send(()).unwrap();
+        server.await.unwrap();
+    }
 }

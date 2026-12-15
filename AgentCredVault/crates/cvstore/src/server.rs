@@ -1,8 +1,9 @@
 //! AF_UNIX server and CSIP wire codec: accept loop, `SO_PEERCRED` gate,
 //! framing, request parsing, response encoding and dispatch.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,9 @@ const OP_DATA_PUT: u8 = 5;
 const OP_DATA_GET: u8 = 6;
 const OP_DATA_DELETE: u8 = 7;
 const OP_DATA_LIST: u8 = 8;
+/// No-op liveness probe. Answered on the connection task without touching
+/// the store or the backend.
+const OP_HEALTH: u8 = 9;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,14 +46,46 @@ pub struct ServerConfig {
     pub max_connections: usize,
 }
 
+/// Remove a stale socket left by an unclean cvstore exit (e.g. SIGKILL).
+/// A socket that still accepts connections means another cvstore is alive and
+/// must not be unlinked.
+fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(anyhow::anyhow!("inspect socket {}: {e}", path.display())),
+    };
+    if !meta.file_type().is_socket() {
+        anyhow::bail!("{} exists and is not a socket", path.display());
+    }
+    match StdUnixStream::connect(path) {
+        Ok(_) => anyhow::bail!(
+            "bind {}: another cvstore is already listening",
+            path.display()
+        ),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(anyhow::anyhow!(
+                    "remove stale socket {}: {e}",
+                    path.display()
+                )),
+            }
+        }
+        Err(e) => Err(anyhow::anyhow!("probe socket {}: {e}", path.display())),
+    }
+}
+
 pub async fn run(store: Arc<Store>, cfg: ServerConfig) -> anyhow::Result<()> {
-    let listener = UnixListener::bind(&cfg.socket).map_err(|e| {
-        anyhow::anyhow!(
-            "bind {}: {e} (another cvstore may be running; the socket is removed by systemd \
-             RuntimeDirectory on stop)",
-            cfg.socket.display()
-        )
-    })?;
+    remove_stale_socket(&cfg.socket)?;
+    let listener = UnixListener::bind(&cfg.socket)
+        .map_err(|e| anyhow::anyhow!("bind {}: {e}", cfg.socket.display()))?;
     std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600))?;
     eprintln!(
         "cvstore: listening on {} (allow_uid={:?}, data backend ready)",
@@ -243,6 +279,17 @@ async fn serve_connection(
             Ok(Ok(_)) => {}
         }
 
+        if opcode == OP_HEALTH {
+            if payload.is_empty() {
+                stream
+                    .write_all(&frame(&Response::Empty(Status::Ok), opcode, request_id))
+                    .await?;
+                continue;
+            }
+            send_error(&mut stream, opcode, request_id, Status::InvalidArgument).await?;
+            return Ok(());
+        }
+
         let request = match parse_request(opcode, &payload) {
             Ok(request) => request,
             Err(ParseError::InvalidArgument) => {
@@ -335,7 +382,7 @@ impl Header {
         }
         if !matches!(
             self.opcode,
-            OP_DATA_PUT | OP_DATA_GET | OP_DATA_DELETE | OP_DATA_LIST
+            OP_DATA_PUT | OP_DATA_GET | OP_DATA_DELETE | OP_DATA_LIST | OP_HEALTH
         ) {
             return Err(Status::Unsupported);
         }
@@ -506,6 +553,47 @@ mod tests {
         (dir, socket)
     }
 
+    fn health_frame(request_id: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"CSIP");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.push(MSG_REQUEST);
+        out.push(OP_HEALTH);
+        out.extend_from_slice(&request_id.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    async fn read_status_response(
+        stream: &mut UnixStream,
+        expected_opcode: u8,
+        expected_request_id: u64,
+    ) -> Status {
+        let mut header = [0u8; HEADER_LEN];
+        stream
+            .read_exact(&mut header)
+            .await
+            .expect("read response header");
+        assert_eq!(&header[0..4], b"CSIP");
+        assert_eq!(header[6], MSG_RESPONSE);
+        assert_eq!(header[7], expected_opcode);
+        assert_eq!(
+            u64::from_le_bytes(header[8..16].try_into().expect("8 bytes")),
+            expected_request_id
+        );
+        let len = u32::from_le_bytes(header[16..20].try_into().expect("4 bytes"));
+        assert_eq!(len, 2);
+        let mut body = [0u8; 2];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read response body");
+        match u16::from_le_bytes(body) {
+            0 => Status::Ok,
+            other => panic!("unexpected status code {other}"),
+        }
+    }
+
     fn put_frame() -> Vec<u8> {
         let name = b"k1";
         let content = b"v";
@@ -524,6 +612,73 @@ mod tests {
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&payload);
         out
+    }
+
+    #[test]
+    fn stale_socket_is_removed_before_rebind() {
+        let (dir, socket) = temp_socket("stale");
+        assert!(StdUnixStream::connect(&socket).is_err());
+        let stale = std::os::unix::net::UnixListener::bind(&socket).expect("bind stale");
+        drop(stale);
+        assert!(socket.exists());
+        remove_stale_socket(&socket).expect("remove stale");
+        assert!(!socket.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_socket_is_not_removed() {
+        let (dir, socket) = temp_socket("live");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind live");
+        assert!(remove_stale_socket(&socket).is_err());
+        assert!(socket.exists());
+        drop(listener);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_returns_ok_without_calling_backend() {
+        let (dir, socket) = temp_socket("health");
+        let store = Arc::new(Store::new(Box::new(PanicBackend)));
+        let cfg = ServerConfig {
+            socket: socket.clone(),
+            allow_uid: None,
+            max_connections: 4,
+        };
+        let server = tokio::spawn(run(store, cfg));
+
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(socket.exists(), "server did not bind");
+
+        let mut stream = UnixStream::connect(&socket).await.expect("connect");
+        stream
+            .write_all(&health_frame(42))
+            .await
+            .expect("write health");
+        assert_eq!(
+            read_status_response(&mut stream, OP_HEALTH, 42).await,
+            Status::Ok
+        );
+
+        // The connection remains usable for another health probe.
+        stream
+            .write_all(&health_frame(43))
+            .await
+            .expect("write second health");
+        assert_eq!(
+            read_status_response(&mut stream, OP_HEALTH, 43).await,
+            Status::Ok
+        );
+        drop(stream);
+        assert!(!server.is_finished(), "health must not touch the backend");
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

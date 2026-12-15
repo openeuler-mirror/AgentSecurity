@@ -544,13 +544,13 @@ CredVault 使用 AgentOS Python，不创建独立 venv：
 
 ```text
 openjiuwen-security==0.0.1b2
+etcd3gw>=2.4
 ```
 
-`openjiuwen-security` 提供 `security_gateway` 及其 etcd HTTP 客户端；
-AgentOS Python 环境统一安装该依赖。其 etcd 客户端走 HTTP JSON gateway，
-不依赖 protobuf 3 或 grpcio。
-
-etcd3gw 走 HTTP JSON gateway，不依赖 protobuf 3 或 grpcio。
+`openjiuwen-security` 提供 `security_gateway`；AgentOS Python 环境统一安装该
+依赖。etcd 客户端走 HTTP JSON gateway（`etcd.client = "etcd3gw"`），由
+`etcd3gw>=2.4` 提供（2.4 起自动探测 API path，适配 etcd 3.5），不依赖
+protobuf 3 或 grpcio。
 
 ## 7. 验证与验收
 

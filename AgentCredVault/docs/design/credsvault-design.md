@@ -248,7 +248,7 @@ sequenceDiagram
 | 上游异常 | 透传错误 |
 | 存储进程未启动/未就绪 | daemon 重试超时后退出（fail closed） |
 | 启动加载失败 | daemon 退出；不启动缺 cred 或只加载部分 cred 的实例 |
-| 运行期 `cvstore` 断开或崩溃 | 数据面继续用已加载的 `real_cred`；下一次管理面存储操作遇到致命错误时 daemon 退出 |
+| 运行期 `cvstore` 断开或崩溃 | 数据面继续用已加载的 `real_cred`；`StoreClient` 识别发送暂时失败时短退避重试，识别 socket 关闭后立即重连；`cvproxyd` 每 2 秒通过 CSIP `HEALTH`（无副作用）心跳探测 store，并在刷新/健康检查/心跳中周期重试；管理面存储操作返回错误（503），daemon 不退出 |
 | daemon 崩溃 | `cvstore` 关闭该连接继续服务；新 daemon 重连后重新加载全部 `real_cred` |
 | 第二个 daemon | 启动时获取独占锁失败即退出 |
 | 管理面 bind 失败 | 进程退出，不允许无管理入口的常驻进程 |
@@ -276,7 +276,7 @@ socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可�
 
 | 方法 | 路径 | 功能 | 入参 | 出参 |
 |---|---|---|---|---|
-| GET | `/v1/health` | 探活；`data_list` 探测 store 可达性，不改状态 | — | `status`（`ok`/`degraded`）<br>`version`<br>`listen_transparent`<br>`credentials`<br>`store`（`ok`/`unavailable`）<br>`uptime_ms` |
+| GET | `/v1/health` | 触发一次凭据刷新（重读 store 并更新运行时快照），等待刷新完成后返回最新凭据数与 store 可达性；与定时刷新通过 `RefreshGate` 单飞合并，刷新进行中时不再重复触发而是等待其结果；刷新失败保留旧快照并返回 degraded | — | `status`（`ok`/`degraded`）<br>`version`<br>`listen_transparent`<br>`credentials`<br>`store`（`ok`/`unavailable`）<br>`uptime_ms` |
 | GET | `/v1/credentials/list` | 列出全部 credential（含 fakecred，不含 `real_cred`） | — | `credentials[]`（每项为 credential 投影） |
 | GET | `/v1/credential/get` | 按 `fake_cred` 读取；不存在 404 | `fake_cred`（query） | credential 投影 |
 | POST | `/v1/credential/add` | 创建一条 credential（目标 + 认证方式 + real_cred 一起写入）；`name` 同名拒绝；`fake_cred` 可由调用方指定（须格式合法且未被占用），省略时由 daemon 生成 | `name`（body）<br>`type`（body，只允许 `https`）<br>`user_id`（body）<br>`user_name`（body）<br>`real_cred`（body）<br>`allowed_hosts`（body，非空）<br>`rules`（body，可选，v1 只接受空）<br>`fake_cred`（body，可选） | credential 投影（含 `fake_cred`） |
@@ -306,6 +306,7 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 | `data_get` | 读整个对象；不存在 → `NOT_FOUND` | `fake_cred` | `status`<br>`content`（`OK` 时） |
 | `data_delete` | 删除对象；不存在 → `NOT_FOUND` | `fake_cred` | `status` |
 | `data_list` | 枚举对象名，不返回 content | — | `status`<br>`fake_creds[]`（`OK` 时） |
+| `health` | 无副作用探活；不访问存储后端 | — | `status` |
 
 `data_list` 的 fakecred 名单超限返回 `TOO_LARGE`，不截断。错误按类别返回，
 错误体不含 content；调用方收到未知错误码按失败处理。`cvproxyd` 是唯一客户端；接口没有 credential
