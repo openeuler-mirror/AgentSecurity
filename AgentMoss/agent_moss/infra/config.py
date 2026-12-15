@@ -181,6 +181,8 @@ def load_config(config_path: str | Path | None = None) -> Config:
     suffix = path.suffix.lower()
     if suffix in (".yaml", ".yml"):
         data = _load_yaml(path)
+    elif suffix == ".toml":
+        data = _load_toml(path)
     else:
         data = _load_json(path)
     return _build_config(data)
