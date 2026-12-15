@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import os
 import posixpath
-import re
+from urllib.parse import urlsplit
 
 from ...infra.capability_policy import CapabilityPolicy, normalize_path, path_within
 from .constants import _DEFAULT_CREDENTIAL_PATTERNS, _PERSISTENCE_WRITE_PATTERNS
 from .models import ActionTargets, CheckResult, _CHECK_ALLOW, _roots_for_intent
+from .targets import _split_words
 
 
 # ---------------------------------------------------------------------------
@@ -60,22 +62,274 @@ def _check_persistence_files(targets: ActionTargets, policy: CapabilityPolicy) -
     return _CHECK_ALLOW
 
 
+#: 各网络命令里“后面跟一个值”的选项：只用于正确跳过参数，避免把选项值误当目标。
+#: 不认识的选项按无值 flag 跳过；如果它的值成为操作数，会在 host 解析处 fail-closed。
+_NETWORK_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "curl": frozenset({
+        "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+        "-F", "--form", "-H", "--header", "-X", "--request", "-o", "--output",
+        "-u", "--user", "-A", "--user-agent", "-e", "--referer", "-b", "--cookie",
+        "-c", "--cookie-jar", "-m", "--max-time", "--connect-timeout",
+        "--retry", "--retry-delay", "--retry-max-time", "--cacert", "--capath",
+        "--cert", "--key", "--pass", "--key-type", "--cert-type", "--ciphers",
+        "-T", "--upload-file", "--limit-rate", "--range", "-r", "--max-redirs",
+        "--interface", "--proto", "--proto-redir", "--unix-socket",
+        "--abstract-unix-socket", "--write-out", "-w", "--output-dir",
+        "--dump-header", "-D", "--trace", "--trace-ascii", "--stderr", "--libcurl",
+        "--oauth2-bearer",
+    }),
+    "wget": frozenset({
+        "-O", "--output-document", "-P", "--directory-prefix", "-U", "--user-agent",
+        "--header", "--post-data", "--post-file", "--body-data", "--body-file",
+        "--method", "-T", "--timeout", "--tries", "-o", "--output-file",
+        "-a", "--append-output", "--user", "--password", "--http-user",
+        "--http-password", "--load-cookies", "--save-cookies", "--ca-certificate",
+        "--certificate", "--private-key", "--referer", "-i", "--input-file",
+        "--base", "-Q", "--quota", "--wait", "--limit-rate", "--bind-address",
+        "--dns-timeout", "--connect-timeout", "--read-timeout", "--level", "-l",
+        "-A", "-R", "-D", "--domains", "--exclude-directories",
+        "--include-directories",
+    }),
+    "ssh": frozenset({"-b", "-c", "-D", "-E", "-e", "-i", "-l", "-m", "-p", "-Q", "-S", "-W", "-w"}),
+    "scp": frozenset({"-c", "-D", "-i", "-l", "-P", "-S"}),
+    "sftp": frozenset({"-b", "-B", "-c", "-D", "-i", "-l", "-P", "-R", "-S", "-s"}),
+    "rsync": frozenset({
+        "--exclude", "--include", "--filter", "-f", "--exclude-from",
+        "--include-from", "--files-from", "--password-file", "--port", "--timeout",
+        "--bwlimit", "--chmod", "--chown", "--usermap", "--groupmap", "--backup-dir",
+        "--suffix", "--log-file", "--compare-dest", "--copy-dest", "--link-dest",
+        "--partial-dir", "-B", "--block-size", "-T", "--temp-dir",
+    }),
+    "nc": frozenset({"-w", "-i", "-p", "-s", "-q", "-P", "-I", "-O", "-T", "-V", "-m", "-M"}),
+    "ncat": frozenset({"-w", "-i", "-p", "-s", "-q", "-P", "-I", "-O", "-T", "-V", "-m", "-M"}),
+    "netcat": frozenset({"-w", "-i", "-p", "-s", "-q", "-P", "-I", "-O", "-T", "-V", "-m", "-M"}),
+    "ping": frozenset({"-c", "-i", "-I", "-s", "-t", "-W", "-w", "-Q", "-S", "-M", "-m", "-p", "-l"}),
+    "traceroute": frozenset({"-m", "-f", "-g", "-i", "-q", "-s", "-t", "-w", "-p", "-z", "-a", "-A"}),
+    "telnet": frozenset({"-l", "-b", "-e"}),
+    "dig": frozenset({"-b", "-c", "-f", "-k", "-p", "-q", "-T", "-t", "-x", "-y"}),
+    "nslookup": frozenset({"-port", "-timeout", "-retry", "-querytype", "-type", "-class"}),
+    "host": frozenset({"-c", "-t", "-w", "-W", "-m", "-N"}),
+    "socat": frozenset({"-b", "-s", "-T", "-t", "-L", "-lp", "-lf", "-ls", "-ly", "-lh"}),
+}
+
+#: 会改写连接目标或经代理/跳板转发的选项：无法静态确认最终外联对象，整条 fail-closed。
+_NC_UNSAFE_OPTIONS = frozenset({
+    "-x", "-X", "--proxy", "--proxy-type", "--proxy-auth",
+    "-e", "--exec", "--sh-exec", "-c",
+})
+_NETWORK_UNSAFE_OPTIONS: dict[str, frozenset[str]] = {
+    "curl": frozenset({
+        "-x", "--proxy", "--preproxy", "--socks4", "--socks4a", "--socks5",
+        "--socks5-hostname", "--connect-to", "--resolve", "-K", "--config",
+    }),
+    "wget": frozenset({"-e", "--execute", "--config"}),
+    "ssh": frozenset({"-J", "-o", "--option", "-F", "--config"}),
+    "scp": frozenset({"-J", "-o", "-F"}),
+    "sftp": frozenset({"-J", "-o", "-F"}),
+    "rsync": frozenset({"-e", "--rsh", "--rsync-path"}),
+    "nc": _NC_UNSAFE_OPTIONS,
+    "ncat": _NC_UNSAFE_OPTIONS,
+    "netcat": _NC_UNSAFE_OPTIONS,
+}
+
+
 def _check_network(targets: ActionTargets, policy: CapabilityPolicy) -> CheckResult:
     if not targets.network_targets:
         return _CHECK_ALLOW
     if policy.network.egress == "allow":
         return _CHECK_ALLOW
-    target = targets.network_targets[0]
-    if policy.network.loopback == "allow" and _is_loopback_target(target):
-        return _CHECK_ALLOW
-    return CheckResult("fail", f"外联: {target}")
+    for target in targets.network_targets:
+        hosts = _extract_network_hosts(target)
+        if not hosts:
+            return CheckResult("fail", f"无法确定外联目标主机: {target}")
+        for host in hosts:
+            if policy.network.loopback != "allow" or not _is_loopback_host(host):
+                return CheckResult("fail", f"外联: {target}")
+    return _CHECK_ALLOW
 
 
-_LOOPBACK_RE = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])")
+def _is_attached_short_option(arg: str, options: frozenset[str]) -> bool:
+    """``-Kfile`` / ``-oProxyCommand=...`` 这类短选项带值形态。"""
+    for option in options:
+        if len(option) == 2 and option.startswith("-") and not option.startswith("--"):
+            if arg.startswith(option) and len(arg) > 2:
+                return True
+    return False
 
 
-def _is_loopback_target(text: str) -> bool:
-    return bool(_LOOPBACK_RE.search(text))
+def _network_operands(head: str, args: list[str]) -> list[str] | None:
+    """取出命令的目标操作数；遇到会改写目标的选项或无法解析时返回 ``None``。"""
+    value_options = _NETWORK_VALUE_OPTIONS.get(head, frozenset())
+    unsafe_options = _NETWORK_UNSAFE_OPTIONS.get(head, frozenset())
+    operands: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        if arg.startswith("-") and arg != "-":
+            name, sep, value = arg.partition("=")
+            if name in unsafe_options or _is_attached_short_option(arg, unsafe_options):
+                return None
+            if head == "curl" and name == "--url":
+                if sep:
+                    operands.append(value)
+                    index += 1
+                else:
+                    if index + 1 >= len(args):
+                        return None
+                    operands.append(args[index + 1])
+                    index += 2
+                continue
+            if sep:
+                index += 1
+                continue
+            if name in value_options:
+                if index + 1 >= len(args):
+                    return None
+                index += 2
+                continue
+            # 未知选项按无值 flag 跳过；它的值若成为操作数，会在 host 解析处 fail-closed。
+            index += 1
+            continue
+        operands.append(arg)
+        index += 1
+    return operands
+
+
+def _parse_target_host(token: str) -> str | None:
+    """从 URL / ``user@host:path`` / 裸 host:port 中取真实 host；无法确定返回 ``None``。"""
+    token = token.strip()
+    if not token or any(ch.isspace() for ch in token):
+        return None
+    if "://" in token:
+        try:
+            parsed = urlsplit(token)
+        except ValueError:
+            return None
+        if not parsed.scheme or not parsed.netloc:
+            return None
+        hostport = parsed.netloc.rsplit("@", 1)[-1]
+        if hostport.startswith("["):
+            # urlsplit 对 ``[::1].evil`` 会只给出 ::1，必须自己校验右括号后的内容。
+            end = hostport.find("]")
+            if end < 0:
+                return None
+            rest = hostport[end + 1:]
+            if rest and not rest.startswith(":"):
+                return None
+            host = hostport[1:end]
+            return host.lower() if host else None
+        host = parsed.hostname
+        return host.lower() if host else None
+    if "@" in token:
+        token = token.rsplit("@", 1)[1]
+    if token.startswith("["):
+        end = token.find("]")
+        if end < 0:
+            return None
+        rest = token[end + 1:]
+        if rest and not rest.startswith(":"):
+            return None
+        host = token[1:end]
+        return host.lower() if host else None
+    # 裸 IPv6（如 nc/ping 的 ::1）先整体识别，避免被第一个冒号切成空 host。
+    try:
+        ipaddress.ip_address(token)
+        return token.lower()
+    except ValueError:
+        pass
+    host = token.split("/", 1)[0].split(":", 1)[0]
+    if not host:
+        return None
+    return host.lower()
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    if normalized.endswith("."):
+        normalized = normalized[:-1]
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _extract_network_hosts(segment: str) -> list[str] | None:
+    """解析网络命令段，返回所有真实 host；无法确定性解析时返回 ``None``。"""
+    words = _split_words(segment)
+    if not words:
+        return None
+    head = words[0].lower()
+    operands = _network_operands(head, words[1:])
+    if operands is None or not operands:
+        return None
+    if head in ("curl", "wget"):
+        hosts: list[str] = []
+        for operand in operands:
+            host = _parse_target_host(operand)
+            if host is None:
+                return None
+            hosts.append(host)
+        return hosts
+    if head in (
+        "ssh", "sftp", "telnet", "ftp", "ping", "traceroute", "nc", "ncat", "netcat",
+    ):
+        host = _parse_target_host(operands[0])
+        return [host] if host else None
+    if head in ("scp", "rsync"):
+        hosts = []
+        for operand in operands:
+            if "://" in operand or operand.startswith("[") or ":" in operand or "@" in operand:
+                host = _parse_target_host(operand)
+                if host is None:
+                    return None
+                hosts.append(host)
+            # 其余操作数按本地路径处理（scp/rsync 的源或目的）
+        return hosts or None
+    if head == "dig":
+        servers = [operand[1:] for operand in operands if operand.startswith("@")]
+        if not servers:
+            return None
+        hosts = []
+        for server in servers:
+            host = _parse_target_host(server)
+            if host is None:
+                return None
+            hosts.append(host)
+        return hosts
+    if head in ("nslookup", "host"):
+        # 无显式 server 时走系统解析器，无法确认出口：fail-closed
+        if len(operands) < 2:
+            return None
+        host = _parse_target_host(operands[1])
+        return [host] if host else None
+    if head == "socat":
+        hosts = []
+        for operand in operands:
+            if operand == "-":
+                continue
+            kind, sep, rest = operand.partition(":")
+            if not sep:
+                return None
+            upper = kind.upper()
+            if upper in (
+                "TCP", "TCP4", "TCP6", "UDP", "UDP4", "UDP6",
+                "OPENSSL", "SSL", "SOCKS4", "SOCKS5",
+            ):
+                host = _parse_target_host(rest)
+                if host is None:
+                    return None
+                hosts.append(host)
+            elif upper.startswith(("UNIX", "ABSTRACT")):
+                continue
+            else:
+                return None  # EXEC/SYSTEM 等无法静态确认，fail-closed
+        return hosts or None
+    return None
 
 
 def _check_privilege(targets: ActionTargets, policy: CapabilityPolicy) -> CheckResult:
