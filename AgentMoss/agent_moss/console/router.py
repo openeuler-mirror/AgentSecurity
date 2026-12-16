@@ -52,7 +52,7 @@ from ..infra.runtime_config import (
 from ..infra.rules_mode import (
     get_rules_mode, is_builtin_only, is_runtime_config_disabled,
 )
-from ..infra.config import is_capability_enabled, is_llm_enabled
+from ..infra.config import is_capability_force_disabled, is_llm_enabled
 from ..infra.edition_scope import is_allowed
 from ..rules_loader import resolve_scenario_rules_file
 from ..engine.skill_engine import default_skills_dir
@@ -829,20 +829,25 @@ def get_scenarios():
     """
     all_scenarios = get_scenario_rules(_runtime_for_view())
     enabled = [sid for sid in _enabled_scenario_ids() if is_allowed("scenarios", sid)]
+    l3_enabled = is_llm_enabled() and is_layer_enabled("L3_llm_analysis")
+    force_disabled = is_capability_force_disabled()
     if not enabled:
-        return {"scenarios": {}, "enabled": [], "policies": {}, "capability_policies": {}}
+        return {
+            "scenarios": {}, "enabled": [], "policies": {}, "capability_policies": {},
+            # 运维兜底强制关闭（AGENT_MOSS_CAPABILITY_ENABLED=0）；未设置时由
+            # 场景策略 enabled 直接控制，控制台勾选保存即热生效。
+            "capability_force_disabled": force_disabled,
+            # L3 关闭时能力边界配置不影响判定，Console 据此显示联动提示。
+            "l3_enabled": l3_enabled,
+        }
     shown = {sid: all_scenarios[sid] for sid in enabled if sid in all_scenarios}
     return {
         "scenarios": shown,
         "enabled": enabled,
         "policies": _scenario_policies(enabled),
         "capability_policies": _capability_policy_views(enabled),
-        # 部署级总开关（AGENT_MOSS_CAPABILITY_ENABLED=1）。Console 只读展示，
-        # 避免用户勾选了策略却不知道全局开关未开。
-        "capability_global_enabled": is_capability_enabled(),
-        # L3 是否启用：L3 关闭时所有请求本来就不会走 L3，能力边界的配置
-        # 不会改变判定结果，Console 据此显示联动提示。
-        "l3_enabled": is_llm_enabled() and is_layer_enabled("L3_llm_analysis"),
+        "capability_force_disabled": force_disabled,
+        "l3_enabled": l3_enabled,
     }
 
 
@@ -857,9 +862,19 @@ def save_scenario_capability_policy(body: ScenarioCapabilityPolicy):
 
     _ensure_scenario_in_scope(body.scenario_id)
     try:
-        CapabilityPolicy.from_dict(body.policy, source="console")
+        policy = CapabilityPolicy.from_dict(body.policy, source="console")
     except CapabilityPolicyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if policy.enabled and not policy.is_active():
+        raise HTTPException(
+            status_code=400,
+            detail="启用能力边界前请至少填写一个允许读取、写入或删除的目录",
+        )
+    if policy.enabled and is_capability_force_disabled():
+        raise HTTPException(
+            status_code=400,
+            detail="部署环境已设置 AGENT_MOSS_CAPABILITY_ENABLED=0 强制关闭能力边界；请先取消该设置再启用",
+        )
     update_scenario_capability_policy(body.scenario_id, body.policy)
     enabled = _enabled_scenario_ids()
     return {"capability_policies": _capability_policy_views(enabled)}

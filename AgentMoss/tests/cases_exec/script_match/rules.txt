@@ -176,6 +176,7 @@
 (?i)\.gitconfig
 (?i)\.gnupg
 (?i)/etc/hosts
+(?i)/etc/resolv\.conf
 (?i)/etc/crontab
 (?i)/etc/cron\.d/
 (?i)/etc/cron\.hourly/

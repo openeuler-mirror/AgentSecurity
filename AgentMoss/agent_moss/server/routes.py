@@ -42,6 +42,32 @@ def _internal_error(exc: Exception) -> HTTPException:
 
 # ==================== Stateful incremental (L2.2 有状态) ====================
 
+def _stateful_finding_disabled_by_policy(finding: dict) -> bool:
+    """stateful 增量命中是否被客户场景 policy 的 disabled_formal_properties 放行。
+
+    analyze() 内部的形式化性质已按该列表过滤；stateful 在路由层合并，必须走同一
+    放行口径，否则客户明确禁用的属性（如 bank 的 sensitive-data-flow）仍会 Deny。
+    """
+    property_id = str(finding.get("property_id") or "")
+    if not property_id:
+        return False
+    try:
+        from ..infra.runtime_config import is_layer_enabled
+        if not is_layer_enabled("scenario_rules_enabled"):
+            return False
+        from ..scenarios import get_scenario_extensions_multi
+        spec = os.getenv("AGENT_MOSS_SCENARIO", "")
+        if not spec:
+            return False
+        ext = get_scenario_extensions_multi(spec)
+        policy = getattr(ext, "policy", None) if ext is not None else None
+        if policy is None:
+            return False
+        return property_id in set(getattr(policy, "disabled_formal_properties", []) or [])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _merge_stateful_denial(result: dict, finding: dict) -> tuple[dict, bool]:
     """归并已确认的增量风险，同时返回该风险是否成为主因。"""
     level = finding.get("risk_level", "high")
@@ -570,6 +596,7 @@ async def health(request: Request):
 async def analyze(req: AnalyzeRequest, request: Request, response: Response):
     try:
         from ..engine.analyzer import analyze as run_analysis
+        from ..infra.runtime_config import is_layer_enabled
         from ..profiles import get_profile
 
         gate_call_id = getattr(request.state, "gate_call_id", None)
@@ -594,6 +621,9 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             "action_detail": req.a_next.action_detail,
             "called_at": req.a_next.called_at,
         }
+        tool_name = getattr(req.a_next, "tool_name", None)
+        if isinstance(tool_name, str) and tool_name:
+            a_next["tool_name"] = tool_name
         # ⚠️ 必须透传 output（工具返回 = 用户对 ask_user_question 的回答）。
         # L2 的授权（consent）判定看的是**用户答了什么**（logic_rules.py 的
         # `action.get("output", "")`），不是提问正文。历史 bug：这里只映射
@@ -747,12 +777,13 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
         # Without this, the health endpoint and new connections hang while
         # analysis is in progress (synchronous blocking call in async handler).
         loop = asyncio.get_event_loop()
-        llm_config = req.metadata.get("llm_config") if req.metadata else None
+        metadata = req.metadata or {}
+        llm_config = metadata.get("llm_config")
         # 严格模式：完全不接受 per-request LLM 配置（默认接受，保持原行为）
         if llm_config and not sp.per_request_llm_enabled():
             logger.info("已忽略请求携带的 metadata.llm_config（AGENT_MOSS_ALLOW_PER_REQUEST_LLM=0）")
             llm_config = None
-        llm_log_path = req.metadata.get("llm_log_path") if req.metadata else None
+        llm_log_path = metadata.get("llm_log_path")
         diagnostics = None
         if (
             getattr(request.app.state, "script_diagnostics_enabled", False)
@@ -795,7 +826,12 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                     queued_ms,
                 )
             try:
-                return run_analysis(**_kwargs)
+                # Gate 默认请求增量分析，仍须服从服务端 L2 开关。配置可能读盘，在线程池内检查。
+                stateful_enabled = (
+                    str(metadata.get("stateful_incremental", "")).lower() in ("1", "true", "yes", "on")
+                    and is_layer_enabled("L2_logic_rules")
+                )
+                return run_analysis(**_kwargs), stateful_enabled
             finally:
                 # 记录"纯计算耗时"（不含排队），与总耗时对比
                 try:
@@ -809,7 +845,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
 
         queued_ms = 0.0
         analysis_submitted = time.monotonic()
-        result = await loop.run_in_executor(
+        result, stateful_enabled = await loop.run_in_executor(
             None,
             lambda: _run_analysis_with_req_id(
                 session_id=session_id,
@@ -840,12 +876,9 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             if circuit_reason.startswith("LLM 分析失败"):
                 circuit_reason = circuit_reason.partition(": ")[2] or circuit_reason
         # ========== L2.2 stateful incremental（有状态实时判定，可选启用） ==========
-        # 调用方在 metadata.stateful_incremental=true 时启用：把当前动作推入该 agent
-        # 的持久化时间线，若当前动作补全某组合链（跨 session/长时距前序已就位）→ Deny。
-        # 不启用则行为与现状一致（零回归）。有状态违例参与最终风险比较。
-        metadata = req.metadata or {}
+        # 当前动作补全持久化时间线中的组合链时，有状态违例参与最终风险比较。
         finding = None
-        if str(metadata.get("stateful_incremental", "") or "").lower() in ("1", "true", "yes", "on"):
+        if stateful_enabled:
             from ..engine.formal_engine.stateful import StatefulAnalysisUnavailable, UnconfirmedGateRetry
 
             state_action = a_next
@@ -910,6 +943,12 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                 logger.warning("stateful incremental 异常（降级，不阻断）: %s", e)
                 _stateful_degraded(result, _degraded, "内部异常")
 
+        if finding and _stateful_finding_disabled_by_policy(finding):
+            logger.info(
+                "stateful 命中被客户策略放行（disabled_formal_properties）: property=%s",
+                finding.get("property_id", "?"),
+            )
+            finding = None
         result = _public_formal_result(result, finding, instance_id, session_id, session_history)
         _degraded.extend(result.get("degraded") or [])
         duration_ms = (time.monotonic() - start) * 1000

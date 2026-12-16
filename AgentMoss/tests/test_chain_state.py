@@ -119,6 +119,50 @@ def test_analyze_stateful_incremental_denies_when_chain_completes():
     assert body["violation_graph"]["property_id"] == "cross-listener-exec-scan"
 
 
+@pytest.mark.parametrize("disable_via", ["env", "runtime"])
+def test_analyze_stateful_incremental_respects_l2_switch(monkeypatch, tmp_path, disable_via):
+    """Gate 默认请求增量分析，关闭 L2 时既不补判，也不推进已有时间线。"""
+    from agent_moss.infra import rules_mode, runtime_config
+    from agent_moss.server.routes import _chain_state_for_agent
+
+    monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
+    monkeypatch.delenv("AGENT_MOSS_DISABLE_HEURISTIC", raising=False)
+    monkeypatch.delenv("AGENT_MOSS_DISABLE_LOGIC_RULES", raising=False)
+    monkeypatch.setenv("AGENT_MOSS_RUNTIME_CONFIG_PATH", str(tmp_path / "runtime.json"))
+    if disable_via == "runtime":
+        monkeypatch.setattr(rules_mode, "_cached", rules_mode.MODE_HOT)
+
+    def set_l2(enabled):
+        if disable_via == "env":
+            monkeypatch.setenv("AGENT_MOSS_DISABLE_LOGIC_RULES", "0" if enabled else "1")
+        else:
+            runtime_config.update_layer_enabled("L2_logic_rules", enabled)
+
+    client = TestClient(create_app())
+    state = _chain_state_for_agent("switch-test")
+    state.store.apply_action(state.agent_id, _listener(), "A")
+    state.store.apply_action(state.agent_id, _exec(), "B")
+
+    def analyze(detail):
+        response = client.post("/api/v1/analyze", json={
+            "session_id": "C",
+            "agent_id": "switch-test",
+            "a_next": {"action_type": "bash", "action_detail": detail},
+            "metadata": {"stateful_incremental": True},
+        })
+        assert response.status_code == 200
+        body = response.json()
+        return body["decision"], body["violated_layers"]
+
+    set_l2(False)
+    assert analyze("crontab -e") == ("Allow", [])
+    assert analyze("chmod 777 /tmp/test_file") == ("Deny", ["L1.1"])
+    assert len(state.store.load(state.agent_id).nodes) == 2
+
+    set_l2(True)
+    assert analyze("crontab -e") == ("Deny", ["L2.2-stateful"])
+
+
 @pytest.mark.parametrize(
     ("decision", "risk", "outcome", "exfil", "expected_reason", "expected_risk", "expected_outcome"),
     [

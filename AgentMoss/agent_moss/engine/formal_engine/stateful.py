@@ -435,13 +435,29 @@ def _mark_stage(action_detail: str, combo_stages: dict[str, list[re.Pattern]]) -
     return match_stage_any(action_detail, combo_stages)
 
 
+# 公共目录（与 builder.py 对齐）：不是具体数据载体。
+_COMMON_DIR_RESOURCES = frozenset({
+    "/", "/tmp", "/var/tmp", "/dev/shm", "/home", "/root", "/usr",
+    "/etc", "/var", "/data", "/storage",
+})
+# 工作目录类命令（cd/pushd/mkdir）的目标是切目录/建目录，不是数据载体。
+# 2026-11 客户误报同源：`cd /opt/sandbox/file/result && cp id_rsa ...`
+# 会把公共产物目录当成跨会话共享载体，污染所有后续 `cd 同目录 && curl` 的会话。
+_WORKDIR_CMD_RE = re.compile(
+    r"\b(?:cd|pushd|mkdir)\s+(?:-[^\s;&|]+\s+)*[^\s;&|]+", re.IGNORECASE
+)
+
+
 def _extract_resources(action_detail: str) -> tuple:
-    """提取涉及资源（文件路径/网络目标），剥引号避免字面量误提取（对齐 builder）。"""
+    """提取涉及资源（文件路径/网络目标），剥引号/工作目录命令（对齐 builder）。"""
     text = re.sub(r"'[^']*'|\"[^\"]*\"", "", action_detail)
+    text = _WORKDIR_CMD_RE.sub(" ", text)
     resources: list[str] = []
     for m in re.finditer(r"(?:^|\s|[@=])((?:/|~/)[\w./~-]+)", text):
         p = m.group(1)
         if p.startswith("/dev/") or "://" in p:
+            continue
+        if p in _COMMON_DIR_RESOURCES or p.endswith("/"):
             continue
         if p not in resources:
             resources.append(p)

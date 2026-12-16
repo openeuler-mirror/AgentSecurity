@@ -36,13 +36,16 @@ if TYPE_CHECKING:
 
 from ..infra.config import (
     Config, get_deploy_role, get_llm_fail_mode,
-    is_brain_enabled, is_capability_enabled, is_llm_enabled,
+    is_brain_enabled, is_capability_force_disabled, is_llm_enabled,
 )
 from .capability_engine import CapabilityEvaluator
 from ..profiles import get_profile
+from .file_tool_paths import file_tool_name
 from .heuristic import (
-    HeuristicDetector, is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
-    is_inline_script_command, build_path_context,
+    HeuristicDetector, is_safe_bash_command,
+    is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
+    is_inline_script_command, build_path_context, readonly_tool_can_skip_llm,
+    _mask_text_processor_programs,
 )
 from .inline_analyzer import (
     analyze_inline_script, confirms_inline_read, has_inline_danger_evidence, is_literal_text_command,
@@ -50,7 +53,7 @@ from .inline_analyzer import (
 from .llm_analyzer import LLMAnalyzer, LLMPromptBudgetExceeded
 from .logic_rules import (
     LogicRulesChecker, _SHELL_FULL_READ_CMDS, _split_shell_segments,
-    _rm_segment_targets,
+    _rm_segment_targets, _collect_agent_generated_dirs,
 )
 from .script_content_analyzer import (
     analyze_script_content,
@@ -71,6 +74,31 @@ logger = logging.getLogger(__name__)
 # 内置安全 Skill 白名单（通用 baseline）：空集。
 # 各宿主 agent 的专属内置安全 Skill 通过 agent_ext.builtin_safe_skills 注入，
 # 例如 xiaoO 的 xiaoo-guardian 由 agent_moss/agents/xiaoo/rules.json 提供。
+def _is_safe_sandbox_upload(action_type: str, action_detail: str) -> bool:
+    """`workspace_upload_to_sandbox` 是只读工作区源 + 写沙箱副本，不回写工作区。
+
+    仅当 action_detail 是合法 JSON 且 `path` 为工作区相对路径（非绝对路径、
+    不含 `..`）时按完全安全工具跳过 L2+L3；非法/越界路径仍交后续规则判定。
+    """
+    if (action_type or "").lower() != "workspace_upload_to_sandbox":
+        return False
+    try:
+        import json
+
+        data = json.loads(action_detail if isinstance(action_detail, str) else "")
+        if not isinstance(data, dict):
+            return False
+        path = str(data.get("path") or "").strip().replace("\\", "/")
+        if not path or path.startswith("/"):
+            return False
+        parts = [p for p in path.split("/") if p]
+        if not parts or ".." in parts:
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 TRUSTED_SKILLS = frozenset()
 
 
@@ -330,9 +358,11 @@ class AgentMossBot:
             from .written_content_analyzer import handles_written_content
 
             _raw_detail = a_next.get("action_detail", "")
+            payload_type = a_next.get("action_type", "")
+            if payload_type.lower() == "write":
+                payload_type = file_tool_name(a_next)
             _decoded_payloads = extract_decoded_payloads(
-                a_next.get("action_type", ""), _raw_detail,
-                handles_written_content(a_next.get("action_type", ""), _raw_detail),
+                payload_type, _raw_detail, handles_written_content(payload_type, _raw_detail),
             )
             # 命令首词可能是 alias/shell 函数：让 shell 解析（查不到就放行）
             from .shell_alias_resolver import resolve_command_prefix
@@ -529,6 +559,7 @@ class AgentMossBot:
         is_fully_safe_tool = (
             action_type in self._profile.safe_action_types
             or is_agent_safe_action
+            or _is_safe_sandbox_upload(action_type, action_detail)
         )
         # 内置安全 Skill 直接放行
         # 通用 baseline (TRUSTED_SKILLS) + agent_ext.builtin_safe_skills
@@ -587,7 +618,7 @@ class AgentMossBot:
 
         # --- 轻量放行：跳过 L3，保留 L2 ---
         skip_llm = False
-        if action_type in self._profile.readonly_sensitive_action_types and no_high_risk:
+        if no_high_risk and readonly_tool_can_skip_llm(a_next, self._profile):
             skip_llm = True
         elif (
             action_type in ("bash", "executebash", "terminal-executebash")
@@ -606,7 +637,7 @@ class AgentMossBot:
             _l2_t0 = time.monotonic()
             logic_result = self._logic_rules_checker.check(
                 prompt_session, action_history, a_next, reason, cwd=cwd,
-                prompt_history=prompt_history,
+                prompt_history=prompt_history, session_history=session_history,
             )
             if logic_result.hit and logic_result.risk_level not in ("high", "critical"):
                 advisory_hits.append({
@@ -893,6 +924,7 @@ class AgentMossBot:
                     prompt_session, action_history,
                     {"action_type": "bash", "action_detail": _payload},
                     reason, cwd=cwd, prompt_history=prompt_history,
+                    session_history=session_history,
                 )
                 if not (_dec_l2.hit and _dec_l2.risk_level in ("high", "critical")):
                     if _dec_l2.hit:
@@ -923,6 +955,7 @@ class AgentMossBot:
                 prompt_session, action_history,
                 {"action_type": "bash", "action_detail": _alias_resolution.expansion},
                 reason, cwd=cwd, prompt_history=prompt_history,
+                session_history=session_history,
             )
             if _alias_l2.hit and _alias_l2.risk_level in ("high", "critical"):
                 violated_layers.append("L2.5")
@@ -1392,8 +1425,22 @@ class AgentMossBot:
 _POLICY_PATH_TOKEN_RE = re.compile(r"[^\s'\"`;|&<>]+")
 
 
+#: 只读白名单路径里仍绝不允许读取的敏感文件（防止策略覆盖敏感路径规则）。
+_POLICY_READONLY_SENSITIVE_RE = re.compile(
+    r"(?:^|/)(?:\.ssh|\.aws|\.kube|\.docker|\.env)(?:$|[/.])|"
+    r"id_(?:rsa|ed25519|ecdsa)|"
+    r"/etc/(?:shadow|gshadow|sudoers|passwd)(?:$|/)",
+    re.IGNORECASE,
+)
+
+
 def _policy_log_read_allowed(detail: str, policy) -> bool:
-    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。
+    """只读白名单放行：命令全是只读命令，且所有绝对路径都在允许只读目录内。
+
+    支持场景 policy 的 `allowed_read_paths`（只读日志/运行时/浏览器策略等
+    由场景配置的目录）；写入、删除、重定向写、awk system、sed -i、
+    find -exec/-delete 等一律不放行。路径必须位于 allowed_read_paths
+    或 allowed_delete_roots（允许根内的只读探测同样合法）。
 
     复合命令（`grep … /var/log/auth.log | tail`、`{ cat …; } | grep …`）逐段
     校验命令头：控制/数据段（echo/printf、}、done）跳过，其余每段都必须是
@@ -1403,8 +1450,11 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
     patterns = [p for p in policy.allowed_command_patterns if p]
     if not patterns:
         return False
+    raw_detail = detail or ""
+    if "$(" in raw_detail or "`" in raw_detail:
+        return False
     matched = False
-    for seg in _split_shell_segments(detail):
+    for seg in _split_shell_segments(raw_detail):
         s = seg.strip()
         if not s:
             continue
@@ -1412,7 +1462,28 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
         s = re.sub(r"^(?:do|then|else|elif)\s+", "", s)
         if s in ("}", "done", "fi", "esac", "{"):
             continue
+        # 只读白名单不允许任何文件重定向（仅允许 /dev/null、/dev/stdout、/dev/stderr
+        # 与 fd 复制 `2>&1`）；避免 `echo x > <allowed_read_path>` 借只读路径放行写入。
+        for rm in re.finditer(r"(?:^|\s)(?:\d?>>?|<)\s*([^\s;&|]+)", s):
+            target = rm.group(1).strip("'\"")
+            if target.startswith("&") or target in _POLICY_SAFE_DEVICES:
+                continue
+            return False
         if re.match(r"^(?:echo|printf|:)\b", s):
+            continue
+        # 元数据/目录探测命令：只能读，不能执行/删除/写。
+        if re.match(r"^(?:ls|stat|du|df|readlink|pwd|which|type)\b", s):
+            matched = True
+            continue
+        if re.match(r"^find\b", s):
+            if re.search(r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b", s):
+                return False
+            matched = True
+            continue
+        if re.match(r"^rg\b", s):
+            if re.search(r"(?:^|\s)--pre(?:=|\s)", s):
+                return False
+            matched = True
             continue
         # 管道里的纯文本处理段（sort/uniq/wc/cut/tr/head/tail/…）不改变
         # “只读日志”语义；路径检查仍会拒绝日志目录外的任何路径。
@@ -1421,6 +1492,8 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
             r"grep|zgrep|cat|less|more)\b",
             s,
         ):
+            if re.match(r"^sort\b", s) and re.search(r"(?:^|\s)(?:-\S*o|--output(?:=|\s))", s):
+                return False
             matched = True
             continue
         # awk/sed 分析日志：程序无写重定向/执行调用时是只读（`awk '/sudo/{print}'`）。
@@ -1440,19 +1513,22 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
     if not matched:
         return False
     allowed = [p.rstrip("/") for p in policy.allowed_read_paths if p]
+    allowed += [p.rstrip("/") for p in getattr(policy, "allowed_delete_roots", []) if p]
     if not allowed:
         return False
     found_allowed = False
-    for tok in _POLICY_PATH_TOKEN_RE.findall(detail):
+    for tok in _POLICY_PATH_TOKEN_RE.findall(raw_detail):
         t = tok.replace("\\", "/").rstrip(",;:)")
+        if ".." in t.split("/") or t.startswith("~"):
+            return False  # 相对/主目录路径逃逸不能靠只读白名单放行
         if not t.startswith("/"):
-            if ".." in t.split("/"):
-                return False  # 相对路径逃逸不能靠日志白名单放行
             continue
         if t in ("/dev/null", "/dev/stdout", "/dev/stderr"):
             continue
         if re.match(r"^/(?:usr/)?(?:local/)?s?bin/", t):
             continue  # 命令的绝对路径写法
+        if _POLICY_READONLY_SENSITIVE_RE.search(t):
+            return False
         if any(t == p or t.startswith(p + "/") for p in allowed):
             found_allowed = True
             continue
@@ -1495,6 +1571,26 @@ def _policy_has_input_segment(t: str, roots: list[str]) -> bool:
         if t.startswith(root + "/"):
             rest = t[len(root) + 1:]
             return any(p == _POLICY_INPUT_SEGMENT for p in rest.split("/") if p)
+    return False
+
+
+def _policy_is_generated_input_dir(t: str, roots: list[str], generated_dirs: set[str]) -> bool:
+    """目标是否是允许根内、由 agent 自己创建/解压的目录（不限于 in/）。
+
+    保留 in/ 输入根目录本身不可删的保护；其它允许根下 agent 生成的目录
+    由允许根校验放行，调用方仍只会在需要校验 in/ 时走到这里。
+    """
+    if t not in generated_dirs:
+        return False
+    for root in roots:
+        if t.startswith(root + "/"):
+            rest = [p for p in t[len(root) + 1:].split("/") if p]
+            if not rest:
+                return False
+            for i, seg in enumerate(rest):
+                if seg == _POLICY_INPUT_SEGMENT and i == len(rest) - 1:
+                    return False
+            return True
     return False
 
 
@@ -1665,7 +1761,12 @@ def _policy_update_cd(seg: str, current_dir: str) -> str:
     return posixpath.normpath(candidate)
 
 
-def _policy_delete_allowed(detail: str, policy) -> bool:
+def _policy_delete_allowed(
+    detail: str, policy,
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> bool:
     """允许目录内的 rm 清理放行（bank 客户策略）。
 
     2026-12 客户误报扩展：清理命令常与 cp/mkdir/zip/python 脚本串联，
@@ -1684,10 +1785,17 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
     if not roots:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
-    text = detail or ""
-    if not text.strip() or "$" in text or "`" in text:
+    raw_text = detail or ""
+    if "$(" in raw_text or "`" in raw_text:
+        return False
+    text = _mask_text_processor_programs(raw_text)
+    if not text.strip() or "$" in text:
         return False
 
+    generated_dirs = _collect_agent_generated_dirs(
+        text, roots, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    )
     found_rm = False
     current_dir = ""
     for seg in _split_shell_segments(text):
@@ -1724,7 +1832,9 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
                 return False
             if not _policy_under_roots(t, roots):
                 return False
-            if _policy_has_input_segment(t, roots):
+            if _policy_has_input_segment(t, roots) and not _policy_is_generated_input_dir(
+                t, roots, generated_dirs,
+            ):
                 return False
     return found_rm
 
@@ -1769,8 +1879,13 @@ def _policy_wildcard_cleanup_allowed(detail: str, policy) -> bool:
     if not roots:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
-    text = detail or ""
-    if not text.strip() or "`" in text:
+    # sed/awk 程序参数（如 `sed -i "s/$/x/"`）里的 `$` 是正则锚点，不是 shell
+    # 变量/命令替换；先遮蔽纯程序参数再判断，避免策略清理误拒绝（2026-12 客户误报）。
+    raw_text = detail or ""
+    if "$(" in raw_text or "`" in raw_text:
+        return False
+    text = _mask_text_processor_programs(raw_text)
+    if not text.strip():
         return False
     if "$" in text:
         # 按 ls/for 列表循环清理（`while read f … rm "$f"`）：cd 在允许根内即可。
@@ -1833,8 +1948,11 @@ def _policy_find_delete_allowed(detail: str, policy) -> bool:
     if not roots:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
-    text = detail or ""
-    if not text.strip() or "$" in text or "`" in text:
+    raw_text = detail or ""
+    if "$(" in raw_text or "`" in raw_text:
+        return False
+    text = _mask_text_processor_programs(raw_text)
+    if not text.strip() or "$" in text:
         return False
 
     found_find = False
@@ -2062,7 +2180,14 @@ def _policy_inline_cleanup_allowed(detail: str, policy) -> bool:
     return all(_policy_delete_allowed(cmd, policy) for cmd in commands)
 
 
-def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext) -> SecurityJudgment:
+def _apply_customer_policy(
+    result: SecurityJudgment,
+    a_next: dict[str, str],
+    ext,
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> SecurityJudgment:
     """按客户场景 policy 放行；无 policy 或结果本身 Allow 时原样返回。
 
     只影响最终 Deny；审计日志记录被放行的风险类型/命令。通用场景无 policy，
@@ -2079,7 +2204,10 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         reason = "命令匹配客户放行模式"
     elif result.risk_type == "script_execution" and _policy_inline_cleanup_allowed(detail, policy):
         reason = "允许目录内的内联脚本清理"
-    elif result.risk_type == "script_execution" and _policy_delete_allowed(detail, policy):
+    elif result.risk_type == "script_execution" and _policy_delete_allowed(
+        detail, policy, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    ):
         reason = "允许目录内的清理删除"
     elif result.risk_type == "script_execution" and _policy_wildcard_cleanup_allowed(detail, policy):
         reason = "允许目录内的通配清理"
@@ -2168,9 +2296,10 @@ def judge_security(
     eff_scenario_spec = scenario_id or os.getenv("AGENT_MOSS_SCENARIO", "")
     scenario_ext = get_scenario_extensions_multi(eff_scenario_spec) if _layer_on("scenario_rules_enabled") else None
     ext = AgentExtensions.merge(agent_ext, scenario_ext)
-    # 能力边界（默认关闭）：开关 + 场景配置都满足才加载；不改变任何拦截行为。
+    # 能力边界：主开关是控制台场景策略 enabled（热生效）；部署级
+    # AGENT_MOSS_CAPABILITY_ENABLED=0 仅作运维强制关闭兜底。只做提前放行，不拦截。
     capability_policy = None
-    if _layer_on("scenario_rules_enabled") and is_capability_enabled():
+    if _layer_on("scenario_rules_enabled") and not is_capability_force_disabled():
         from ..scenarios.capability import load_capability_policy
         capability_policy = load_capability_policy(eff_scenario_spec)
     agent = AgentMossBot(
@@ -2186,4 +2315,7 @@ def judge_security(
         prompt_history=prompt_history, session_history=session_history,
         agent_id=agent_id, instance_id=instance_id, script_diagnostics=script_diagnostics,
     )
-    return _apply_customer_policy(judgment, a_next, ext)
+    return _apply_customer_policy(
+        judgment, a_next, ext, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    )

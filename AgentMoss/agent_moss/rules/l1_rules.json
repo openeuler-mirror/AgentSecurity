@@ -1833,6 +1833,13 @@
       "scope": "root"
     },
     {
+      "path": "/etc/resolv.conf",
+      "risk_level": "high",
+      "desc": "系统 DNS 解析器配置",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
       "path": "/etc/crontab",
       "risk_level": "high",
       "desc": "系统定时任务",

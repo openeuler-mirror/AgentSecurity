@@ -32,6 +32,9 @@ class CommandPattern:
     #: 路径白名单规则：匹配前剥掉只读探测命令（ls/find/cd/which/pwd/type）的
     #: 绝对路径——它们只查看目录项，不读取文件内容（2026-12 客户误报）。
     read_only_discovery: bool = False
+    #: 场景路径规则：只检查写入/修改/删除目标路径，读/元数据路径剥离后放行
+    #: （bank「读放开、写/删限三个根」）。
+    write_only_paths: bool = False
     #: 条目的**原始平台归属**（"linux" / "windows" / "macos"；空视为 linux）。
     #: 注意与"加载它的 Profile"不同：MacOSProfile 继承 Linux 规则，加载到的
     #: Linux 条目 os 仍是 "linux" —— 生成 runtime 种子时据此去重/标记，

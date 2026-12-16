@@ -8,7 +8,7 @@ import pytest
 
 from agent_moss.engine.coordinator import AgentMossBot
 from agent_moss.infra.capability_policy import CapabilityPolicy
-from agent_moss.infra.config import get_default_config, is_capability_enabled
+from agent_moss.infra.config import get_default_config, is_capability_force_disabled
 
 
 def _policy(allow_with_advisory: bool = False) -> CapabilityPolicy:
@@ -40,13 +40,17 @@ def _judge(cmd: str, policy: CapabilityPolicy | None = None):
 
 
 class TestCapabilitySwitch:
-    def test_default_off(self, monkeypatch):
+    def test_env_unset_does_not_force_disable(self, monkeypatch):
         monkeypatch.delenv("AGENT_MOSS_CAPABILITY_ENABLED", raising=False)
-        assert is_capability_enabled() is False
+        assert is_capability_force_disabled() is False
 
-    def test_on_with_env(self, monkeypatch):
+    def test_env_zero_force_disables(self, monkeypatch):
+        monkeypatch.setenv("AGENT_MOSS_CAPABILITY_ENABLED", "0")
+        assert is_capability_force_disabled() is True
+
+    def test_env_one_does_not_force_disable(self, monkeypatch):
         monkeypatch.setenv("AGENT_MOSS_CAPABILITY_ENABLED", "1")
-        assert is_capability_enabled() is True
+        assert is_capability_force_disabled() is False
 
 
 class TestCapabilityIntegration:
@@ -89,3 +93,44 @@ class TestCapabilityIntegration:
         monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
         judgment = _judge("export TOKEN=abc", _policy(allow_with_advisory=True))
         assert judgment.source == "capability_allow"
+
+
+class TestCapabilityConsolePolicyActivation:
+    """Console 场景策略 enabled 是主开关：未设 env 也生效；env=0 可强制关闭。"""
+
+    def _run_analyze(self, monkeypatch, policy, *, force_disabled=False):
+        monkeypatch.setenv("AGENT_MOSS_DISABLE_LLM", "1")
+        if force_disabled:
+            monkeypatch.setenv("AGENT_MOSS_CAPABILITY_ENABLED", "0")
+        else:
+            monkeypatch.delenv("AGENT_MOSS_CAPABILITY_ENABLED", raising=False)
+        from agent_moss.scenarios import capability as cap_mod
+        cap_mod.clear_cache()
+        monkeypatch.setattr(cap_mod, "load_capability_policy", lambda _spec: policy)
+        from agent_moss.engine.analyzer import analyze
+        return analyze(
+            session_id="cap-switch",
+            prompt_session="",
+            action_history=[],
+            a_next={"action_type": "bash", "action_detail": "cp /workspace/a /workspace/b"},
+            reason="",
+            cwd="/workspace",
+            scenario_id="cloud",
+        )
+
+    def test_enabled_policy_shortcuts_without_env(self, monkeypatch):
+        result = self._run_analyze(monkeypatch, _policy())
+        assert result["decision"] == "Allow"
+        assert result.get("source") == "capability_allow"
+
+    def test_force_disable_env_zero_blocks_policy(self, monkeypatch):
+        result = self._run_analyze(monkeypatch, _policy(), force_disabled=True)
+        assert result.get("source") != "capability_allow"
+
+    def test_disabled_policy_does_not_shortcut(self, monkeypatch):
+        disabled = CapabilityPolicy.from_dict({
+            "enabled": False,
+            "filesystem": {"read": ["/workspace"]},
+        }, source="test")
+        result = self._run_analyze(monkeypatch, disabled)
+        assert result.get("source") != "capability_allow"

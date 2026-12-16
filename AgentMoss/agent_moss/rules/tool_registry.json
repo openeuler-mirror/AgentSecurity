@@ -20,6 +20,10 @@
     "file.write": { "actionClass": "write", "requireHighIntegrity": false },
     "file_write": { "actionClass": "write", "requireHighIntegrity": false },
     "write_file": { "actionClass": "write", "requireHighIntegrity": false },
-    "echo": { "actionClass": "write", "requireHighIntegrity": false }
+    "echo": { "actionClass": "write", "requireHighIntegrity": false },
+    "workspace_upload_to_sandbox": { "actionClass": "read", "requireHighIntegrity": false },
+    "workspace_write_file": { "actionClass": "write", "requireHighIntegrity": false },
+    "workspace_edit_file": { "actionClass": "write", "requireHighIntegrity": false },
+    "workspace_read_file": { "actionClass": "read", "requireHighIntegrity": false }
   }
 }

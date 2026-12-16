@@ -215,6 +215,7 @@ def _l1_command_patterns_to_rules(profile) -> list[dict]:
             "shell_only": bool(getattr(p, "shell_only", False)),
             "resolve_dotdot": bool(getattr(p, "resolve_dotdot", False)),
             "read_only_discovery": bool(getattr(p, "read_only_discovery", False)),
+            "write_only_paths": bool(getattr(p, "write_only_paths", False)),
         })
     return rules
 
@@ -1965,7 +1966,8 @@ def get_enabled_agent_extensions(runtime: dict, agent_id: str):
                        risk_type=r["risk_type"], reason=r.get("reason", ""),
                        shell_only=bool(r.get("shell_only", False)),
                        resolve_dotdot=bool(r.get("resolve_dotdot", False)),
-                       read_only_discovery=bool(r.get("read_only_discovery", False)))
+                       read_only_discovery=bool(r.get("read_only_discovery", False)),
+                       write_only_paths=bool(r.get("write_only_paths", False)))
         for r in _agent_category_enabled_rules(cats.get("extra_command_patterns", {}))
         if "pattern" in r
     ]
@@ -2092,7 +2094,8 @@ def get_enabled_scenario_extensions(runtime: dict, scenario_id: str):
                        risk_type=r["risk_type"], reason=r.get("reason", ""),
                        shell_only=bool(r.get("shell_only", False)),
                        resolve_dotdot=bool(r.get("resolve_dotdot", False)),
-                       read_only_discovery=bool(r.get("read_only_discovery", False)))
+                       read_only_discovery=bool(r.get("read_only_discovery", False)),
+                       write_only_paths=bool(r.get("write_only_paths", False)))
         for r in _agent_category_enabled_rules(cats.get("extra_command_patterns", {}))
         if "pattern" in r
     ]
