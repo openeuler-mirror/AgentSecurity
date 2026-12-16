@@ -1077,7 +1077,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
 
 
 @router.post("/review", response_model=ReviewResponse)
-async def review(req: ReviewRequest):
+async def review(request: Request, req: ReviewRequest):
     """低频全量回顾：seed 全量历史（AgentGate 本地存储直读或显式 sessions）→
     FormalEngine 全量验证 + 提取待攻击前序 → 写回链状态库。
 
@@ -1094,6 +1094,19 @@ async def review(req: ReviewRequest):
 
     路径解析与允许目录校验也在工作线程中执行，校验通过后才打开历史文件。
     """
+    # 与 /analyze 保持一致：启用 per-agent token 后，请求自报的 agent_id
+    # 必须与 token 对应。review 会往该 agent 的链状态桶 seed 历史，不能
+    # 让 token A 的调用方声明 agent_id=B 后读写 B 的状态。
+    principal = sp.principal_of(request.headers, request.url.path)
+    bound_ok, bound_agent_id = sp.bind_agent(principal, req.agent_id)
+    if not bound_ok:
+        raise HTTPException(
+            status_code=403,
+            detail=f"agent_id 与所持凭证不匹配: {bound_agent_id}",
+        )
+    bound_agent_id = bound_agent_id or "default"
+    if req.agent_id != bound_agent_id:
+        req = req.model_copy(update={"agent_id": bound_agent_id})
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _run_review, req)
 
