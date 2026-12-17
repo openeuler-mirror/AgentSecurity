@@ -8,7 +8,8 @@
 - 白名单式：只放行策略明确授权的路径/动作，未知一律不放行。
 
 配置位置：``scenarios/<id>/rules.json`` 顶层 ``capability_policy`` 字段。
-默认关闭；部署级还需 ``AGENT_MOSS_CAPABILITY_ENABLED=1`` 才启用。
+默认关闭；控制台场景策略的 ``enabled`` 是主开关（保存即热生效），
+部署级 ``AGENT_MOSS_CAPABILITY_ENABLED=0`` 仅作运维强制关闭兜底。
 """
 
 from __future__ import annotations

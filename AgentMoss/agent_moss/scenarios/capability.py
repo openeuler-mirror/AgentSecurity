@@ -5,7 +5,8 @@
 2. ``rules.json`` 顶层的 ``capability_policy``（出厂默认）；
 3. 都没有 → 不生效（能力边界保持关闭）。
 
-默认关闭，且需 ``AGENT_MOSS_CAPABILITY_ENABLED=1`` 才启用。
+默认关闭；控制台场景策略的 ``enabled`` 即主开关，部署级
+``AGENT_MOSS_CAPABILITY_ENABLED=0`` 仅作运维强制关闭兜底。
 配置非法时整份忽略并告警（fail-safe：退回原有 L1/L2/L3 流程），
 绝不做"半份策略生效"——那会让 allow_roots 意外变宽。
 """

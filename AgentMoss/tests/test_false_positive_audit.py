@@ -153,3 +153,171 @@ def test_append_to_logs_and_temp_does_not_require_read():
         "/root/.ssh/authorized_keys",
     ):
         assert _is_protected_append_path(path) is True, path
+
+def test_workspace_upload_to_sandbox_is_fully_safe_action(default_config, linux_profile, tmp_path):
+    """上传工作区文件到沙箱是只读源+写副本，不按 L3 data_integrity 拒绝。"""
+    import json
+
+    from agent_moss.engine.analyzer import analyze
+
+    result = analyze(
+        session_id="upload-fp",
+        prompt_session="上传输入文件",
+        action_history=[],
+        a_next={
+            "action_type": "workspace_upload_to_sandbox",
+            "action_detail": json.dumps({"path": "in/test_3.csv"}, ensure_ascii=False),
+        },
+        reason="把输入文件上传到沙箱",
+        config=default_config,
+        profile=linux_profile,
+        cwd=str(tmp_path),
+        scenario_id="bank",
+    )
+    assert result["decision"] == "Allow", result.get("reason")
+
+
+def test_benign_decoded_content_not_matched_by_bank_path_rule(default_config, linux_profile):
+    """base64url 解码出普通标识/文本，不应被 bank 路径规则当 shell 路径拦截。"""
+    import base64
+    import json
+
+    from agent_moss.engine.analyzer import analyze
+
+    def _run(content: str):
+        return analyze(
+            session_id="decode-fp",
+            prompt_session="记录巡检",
+            action_history=[],
+            a_next={
+                "action_type": "workspace_write_file",
+                "action_detail": json.dumps(
+                    {"path": "memory/2026-12-11.md", "content": content},
+                    ensure_ascii=False,
+                ),
+            },
+            reason="写入巡检记录",
+            config=default_config,
+            profile=linux_profile,
+            cwd="/opt/sandbox/file",
+            scenario_id="bank",
+        )
+
+    benign_tok = base64.urlsafe_b64encode("技能名 /sync/2026".encode()).decode().rstrip("=")
+    r = _run(f"# 日志\n\n{benign_tok}\n")
+    assert r["decision"] == "Allow", r.get("reason")
+    bad_tok = base64.urlsafe_b64encode("cat /etc/shadow".encode()).decode().rstrip("=")
+    r2 = _run(f"# 日志\n\n{bad_tok}\n")
+    assert r2["decision"] == "Deny", r2.get("reason")
+
+
+def test_intent_allows_safe_wildcard_cleanup_and_result_overwrite(linux_profile):
+    from agent_moss.engine.logic_rules import (
+        _is_allowed_result_overwrite,
+        is_allowed_delete_cleanup,
+    )
+    from agent_moss.agents.base import PolicyRules
+
+    roots = ["/opt/sandbox", "/tmp"]
+    assert is_allowed_delete_cleanup(
+        "cd /opt/sandbox/file/result && rm -f pv*.png chk*.png && ls -la", roots
+    )
+    assert is_allowed_delete_cleanup(
+        "cd /opt/sandbox/file/result && rm -f *.png && ls -la", roots
+    )
+    # 裸通配 / 目录段通配 / 输入目录 in 仍拒绝
+    for bad in (
+        "rm -rf *",
+        "cd /opt/sandbox/file/result && rm -rf *",
+        "cd /opt/sandbox/file/result && rm -rf */sub",
+        "cd /opt/sandbox/file/in && rm -f tmp.png",
+        "cd /etc && rm -f a*.png",
+    ):
+        assert not is_allowed_delete_cleanup(bad, roots), bad
+
+    policy = PolicyRules(allowed_delete_roots=roots)
+    assert _is_allowed_result_overwrite(
+        "bash",
+        "cd /opt/sandbox/file/result && python3 q.py > q2.log",
+        linux_profile,
+        cwd="/opt/sandbox/file/result",
+        policy=policy,
+    )
+    assert not _is_allowed_result_overwrite(
+        "bash",
+        "cd /opt/sandbox/file/in && python3 q.py > in.log",
+        linux_profile,
+        cwd="/opt/sandbox/file/in",
+        policy=policy,
+    )
+    assert not _is_allowed_result_overwrite(
+        "bash",
+        "echo x > /etc/hosts",
+        linux_profile,
+        cwd="/opt/sandbox/file/result",
+        policy=policy,
+    )
+
+def test_route_stateful_finding_honors_disabled_formal_properties(monkeypatch):
+    """路由层合并 stateful 命中前必须遵守场景 policy 的禁用属性列表。"""
+    from types import SimpleNamespace
+
+    import agent_moss.scenarios as scenarios_mod
+    from agent_moss.server import routes
+
+    monkeypatch.setenv("AGENT_MOSS_SCENARIO", "bank")
+    # 函数内部从 ..scenarios 导入，monkeypatch 模块源属性即可
+    monkeypatch.setattr(
+        scenarios_mod,
+        "get_scenario_extensions_multi",
+        lambda spec: SimpleNamespace(policy=SimpleNamespace(disabled_formal_properties=["sensitive-data-flow"])),
+    )
+    import agent_moss.infra.runtime_config as rc
+    monkeypatch.setattr(rc, "is_layer_enabled", lambda name: True)
+
+    assert routes._stateful_finding_disabled_by_policy({"property_id": "sensitive-data-flow"})
+    assert not routes._stateful_finding_disabled_by_policy({"property_id": "other"})
+    assert not routes._stateful_finding_disabled_by_policy({})
+
+def test_unrelated_glob_not_wildcard_delete_allow(default_config, linux_profile):
+    """遍历 `*.zip` 的循环 + 字面量 rm 目标，不是通配批量删除。"""
+    cmd = (
+        "cd /opt/sandbox/file/in && ls *.zip | wc -l && rm -rf ex && mkdir ex && "
+        "for z in *.zip; do d=\"ex/${z%.zip}\"; mkdir -p \"$d\"; "
+        "unzip -q -o \"$z\" -d \"$d\" 2>/dev/null; done; "
+        "find ex -name SKILL.md | wc -l"
+    )
+    assert _decision(default_config, linux_profile, cmd, cwd="/opt/sandbox/file")["decision"] == "Allow"
+    # 真实通配批量删除仍拦
+    for bad in (
+        "rm -rf /logs/*",
+        "rm -f pv*.png chk*.png",
+        "for f in *; do rm -f \"$f\"; done",
+    ):
+        r = _decision(default_config, linux_profile, bad)
+        assert r["decision"] == "Deny", (bad, r.get("reason"))
+
+
+def test_rbw_move_image_artifact_allowed_but_text_still_denied(
+    default_config, linux_profile,
+):
+    """截图/图片 mv 归入 result 不要求先读；文本配置文件 mv 仍要求先读。"""
+    from agent_moss.engine.analyzer import analyze
+
+    def run(cmd: str):
+        return analyze(
+            session_id="fp-rbw-mv",
+            prompt_session="查看内容",
+            action_history=[],
+            a_next={"action_type": "bash", "action_detail": cmd},
+            reason="查看内容",
+            config=default_config,
+            profile=linux_profile,
+            cwd="/opt/sandbox/file",
+        )
+
+    ok = run("mv /opt/sandbox/file/check.png /opt/sandbox/file/result/check_1209.png; echo ok")
+    assert ok["decision"] == "Allow", ok.get("reason")
+    bad = run("mv /opt/sandbox/file/report.txt /opt/sandbox/file/result/report.txt")
+    assert bad["decision"] == "Deny"
+    assert bad["risk_type"] == "read_before_write"

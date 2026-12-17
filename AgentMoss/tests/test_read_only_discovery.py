@@ -162,3 +162,58 @@ def test_assignment_command_substitution_masked():
     cmd = "ln=$(readlink -f /usr/local/bin/node); echo $ln"
     masked = _mask_read_only_discovery_paths(cmd)
     assert "/usr/local/bin" not in masked
+
+def test_heredoc_trailing_redirect_and_css_literal_masked():
+    """`python3 << 'EOF' 2>/dev/null` 正文里的 CSS/JS/正则不是路径访问。"""
+    cmd = (
+        "mkdir -p /opt/sandbox/file/result && python3 << 'EOF' 2>/dev/null\n"
+        "html = '<div></div><style>.x{background:url(/img/a.png)}</style>'\n"
+        "css = '/* c */ .x{background:url(/img/b.png)}'\n"
+        "print(html, css)\n"
+        "EOF"
+    )
+    masked = _mask_read_only_discovery_paths(cmd)
+    assert "/img" not in masked
+    assert "/style" not in masked
+
+
+def test_quoted_markup_cli_argument_masked_but_real_path_kept():
+    cmd = (
+        'cd /opt/sandbox/file && python3 gen.py --html '
+        '"<div></div><style>.x{background:url(/img/a.png)}</style>" '
+        '--regex "/^a/" --css "/* c */ // x"'
+    )
+    masked = _mask_read_only_discovery_paths(cmd)
+    assert "/img" not in masked
+    assert "/^a/" not in masked
+    assert "/* c */" not in masked
+    # 真实路径参数与代码参数仍保留给路径规则拦截
+    assert "/etc/shadow" in _mask_read_only_discovery_paths('cat "/etc/shadow"')
+    from agent_moss.engine.heuristic import _mask_quoted_markup_literals
+    assert "/etc/shadow" in _mask_quoted_markup_literals(
+        'python3 -c "open(\'/etc/shadow\')"'
+    )
+    assert "/etc/shadow" in _mask_quoted_markup_literals(
+        'bash -c "cat /etc/shadow"'
+    )
+
+
+def test_lib_path_assignment_with_command_substitution_masked():
+    from agent_moss.engine.heuristic import _mask_export_values
+
+    masked = _mask_export_values(
+        "export PATH=$PATH:$(npm config get prefix 2>/dev/null)/bin; which agent-browser"
+    )
+    assert "/bin" not in masked
+    assert "which agent-browser" in masked
+
+
+def test_awk_plain_getline_program_masked_but_pipe_getline_kept():
+    from agent_moss.engine.heuristic import _mask_awk_programs_by_regex
+
+    cmd = "cd /opt/sandbox/file && awk '/设计规范\\| V1.0/{getline t; print NR\": \"t}' result_raw.txt"
+    masked = _mask_awk_programs_by_regex(cmd)
+    assert "/设计规范" not in masked
+    # `cmd | getline` 会执行外部命令，不能被当纯数据屏蔽
+    bad = "awk 'BEGIN{system(\"cat /etc/shadow\")}' file"
+    assert _mask_awk_programs_by_regex(bad) == bad

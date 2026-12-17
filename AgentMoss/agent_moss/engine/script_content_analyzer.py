@@ -20,6 +20,7 @@
 """
 
 import ast
+import json
 import logging
 import os
 import re
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..rules_loader import compile_rule_regex, load_script_rules, resolve_keyword_set
+from .file_tool_paths import file_tool_name, file_transfer
 from .written_content_analyzer import extract_write_payload, is_file_write_action
 from .script_engine.backends.python_backend import (
     _LITERAL_PART,
@@ -1179,6 +1181,53 @@ def scan_script_chain_keywords(
 # ==================== 入口函数 ====================
 
 
+def _is_partial_write(tool: str, detail: str, content: str) -> bool:
+    """只判断工具及其参数，不能用正文中的示例判断是否为追加或编辑。"""
+    if not content.strip() or any(key in tool for key in ("append", "edit", "searchreplace", "search_replace")):
+        return True
+    if re.match(r"^(?:写入文件|写入|编辑文件|编辑)\s*[:：].*?[（(]\s*追加\s*[)）]\s*—", detail):
+        return True
+    if detail.endswith(content):
+        # QwenPaw 的纯文本正文没有 JSON 参数包装。
+        return False
+    start = detail.find("{")
+    if start < 0:
+        return False
+    try:
+        args = json.loads(detail[start:])
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(args, dict) and (
+        str(args.get("mode", "")).lower() == "append" or args.get("append") is True
+        or "newString" in args or "new_string" in args
+    )
+
+
+def _history_path_keys(path: str, cwd: str) -> set[str]:
+    """沿用 tracker 的路径解析逻辑，写入与失效使用相同的键。"""
+    if not path or path.startswith("~") or "$" in path:
+        return set()
+    if not os.path.isabs(path):
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            return set()
+        path = os.path.join(cwd, path)
+    keys = {os.path.normpath(path)}
+    try:
+        keys.add(str(Path(path).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return keys
+
+
+def _history_write_truncated(entry: dict, detail: str, content: str) -> bool:
+    truncated = entry.get("action_detail_truncated")
+    if truncated is not None:
+        return truncated is True
+    # 旧 QwenPaw 把路径和纯文本拼接后截断。成功解出的结构化正文
+    # （例如 Deep Agents 的 path + JSON）不受这两个长度上限约束。
+    return len(detail) in (2000, 8000) and "\n" in detail and detail.partition("\n")[2] == content
+
+
 def _history_script_contents(
     action_history: list[dict] | None, cwd: str,
 ) -> dict[str, str]:
@@ -1197,32 +1246,36 @@ def _history_script_contents(
     for entry in action_history:
         if not isinstance(entry, dict):
             continue
-        action_type = str(entry.get("action_type") or "")
-        if not is_file_write_action(action_type):
+        base = entry.get("cwd") or cwd
+        transfer = file_transfer(entry)
+        if transfer:
+            # 备份不改变源文件。移动还会删除源；方向未知时两端都是候选目标。
+            changed = transfer.destinations + (transfer.sources if transfer.removes_source else ())
+            for path in changed:
+                if not contents:
+                    break
+                for key in _history_path_keys(path, base):
+                    contents.pop(key, None)
             continue
-        lowered = action_type.lower()
-        if "edit" in lowered or "searchreplace" in lowered or "search_replace" in lowered:
+        tool = file_tool_name(entry)
+        if not is_file_write_action(tool):
             continue
-        payload = extract_write_payload(action_type, str(entry.get("action_detail") or ""))
-        if not payload:
-            continue
-        path, content = payload
-        if not path or not content or path.startswith("~") or "$" in path:
-            continue
-        if not os.path.isabs(path):
-            base = entry.get("cwd") or cwd
-            if not isinstance(base, str) or not base:
+        detail = str(entry.get("action_detail") or "")
+        payload = extract_write_payload(tool, detail, require_content=False)
+        if payload:
+            path, content = payload
+        else:
+            # QwenPaw 省略空串，空写只剩路径。裸路径只能使旧版本失效。
+            path = detail.strip().strip("'\"")
+            if "\n" in path or path.startswith(("{", "[")):
                 continue
-            path = os.path.join(base, path)
-        if not os.path.isabs(path):
-            continue
-        contents[os.path.normpath(path)] = content
-        # tracker 的 _resolve_path 会 resolve 符号链接；同一文件两种写法都登记，
-        # 避免 /opt/sandbox → /data 这类软链导致历史正文匹配不上。
-        try:
-            contents[str(Path(path).resolve())] = content
-        except OSError:
-            pass
+            content = ""
+        incomplete = _is_partial_write(tool, detail, content) or _history_write_truncated(entry, detail, content)
+        for key in _history_path_keys(path, base):
+            if incomplete:
+                contents.pop(key, None)
+            else:
+                contents[key] = content
     return contents
 
 

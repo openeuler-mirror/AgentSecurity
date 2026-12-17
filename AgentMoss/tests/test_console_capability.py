@@ -75,6 +75,64 @@ def test_save_rejects_invalid_policy(allow_cloud, monkeypatch):
     assert called == []
 
 
+def test_save_rejects_enabled_without_roots(allow_cloud, monkeypatch):
+    called = []
+    monkeypatch.setattr(
+        router, "update_scenario_capability_policy",
+        lambda sid, policy: called.append((sid, policy)),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        router.save_scenario_capability_policy(router.ScenarioCapabilityPolicy(
+            scenario_id="cloud",
+            policy={"enabled": True, "filesystem": {"read": [], "write": [], "delete": []}},
+        ))
+
+    assert exc.value.status_code == 400
+    assert "目录" in exc.value.detail
+    assert called == []
+
+
+def test_save_rejects_enabled_when_force_disabled(allow_cloud, monkeypatch):
+    monkeypatch.setenv("AGENT_MOSS_CAPABILITY_ENABLED", "0")
+    called = []
+    monkeypatch.setattr(
+        router, "update_scenario_capability_policy",
+        lambda sid, policy: called.append((sid, policy)),
+    )
+    policy = {"enabled": True, "filesystem": {"read": ["/workspace"]}}
+    with pytest.raises(HTTPException) as exc:
+        router.save_scenario_capability_policy(router.ScenarioCapabilityPolicy(
+            scenario_id="cloud", policy=policy,
+        ))
+    assert exc.value.status_code == 400
+    assert called == []
+
+
+def test_save_allows_disabled_without_roots(allow_cloud, monkeypatch):
+    stored = {}
+    monkeypatch.setattr(
+        router, "update_scenario_capability_policy",
+        lambda sid, policy: stored.setdefault(sid, policy),
+    )
+    monkeypatch.setattr(router, "get_scenario_capability_policy", lambda sid: stored.get(sid))
+    policy = {"enabled": False, "filesystem": {"read": []}}
+    result = router.save_scenario_capability_policy(router.ScenarioCapabilityPolicy(
+        scenario_id="cloud", policy=policy,
+    ))
+    assert stored["cloud"] == policy
+    assert result["capability_policies"]["cloud"]["policy"] == policy
+
+
+def test_get_scenarios_reports_force_disabled(allow_cloud, monkeypatch):
+    monkeypatch.setattr(router, "get_scenario_capability_policy", lambda _sid: None)
+    monkeypatch.setattr(router, "resolve_scenario_rules_file", lambda _sid: None)
+    monkeypatch.delenv("AGENT_MOSS_CAPABILITY_ENABLED", raising=False)
+    assert router.get_scenarios()["capability_force_disabled"] is False
+    monkeypatch.setenv("AGENT_MOSS_CAPABILITY_ENABLED", "0")
+    assert router.get_scenarios()["capability_force_disabled"] is True
+
+
 def test_save_persists_valid_policy(allow_cloud, monkeypatch):
     stored = {}
     monkeypatch.setattr(

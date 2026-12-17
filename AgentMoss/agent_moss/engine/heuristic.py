@@ -28,6 +28,7 @@ from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
 from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
+from .file_tool_paths import file_tool_name, file_transfer, native_file_paths
 
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
@@ -265,6 +266,8 @@ def _env_file_input_sample(action_detail: str) -> bool:
 
 def _classify_shell_path_roles(
     command: str,
+    *,
+    grep_pattern_stripped: bool = False,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     """把 shell 命令里的路径分成「读源 / 写目标 / 未知 / 仅元数据」四组。
 
@@ -432,13 +435,37 @@ def _classify_shell_path_roles(
                 for a in args
             )
             (unknown if unsafe else meta).extend(roots)
+        elif head == "sort":
+            sort_out = None
+            sort_reads: list[str] = []
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a in ("-o", "--output") and j + 1 < len(args):
+                    sort_out = args[j + 1]
+                    j += 2
+                    continue
+                if a.startswith("--output="):
+                    sort_out = a.split("=", 1)[1]
+                elif a.startswith("-o") and len(a) > 2:
+                    sort_out = a[2:]
+                elif not a.startswith("-"):
+                    sort_reads.append(a)
+                j += 1
+            read.extend(sort_reads)
+            if sort_out:
+                write.append(sort_out)
         elif head in (
             "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
             "file", "wc", "md5sum", "sha1sum", "sha256sum",
-            "strings", "xxd", "od", "hexdump", "base64", "sort", "uniq", "cut",
+            "strings", "xxd", "od", "hexdump", "base64", "uniq", "cut",
             "tr", "diff", "cmp",
         ):
-            files = nonopts[1:] if head in ("grep", "egrep", "fgrep", "rg") else nonopts
+            is_grep = head in ("grep", "egrep", "fgrep", "rg")
+            files = (
+                nonopts if (is_grep and grep_pattern_stripped)
+                else nonopts[1:] if is_grep else nonopts
+            )
             read.extend(files)
         elif head in ("dpkg", "dpkg-query", "rpm"):
             # 查询模式（-S/-L/-l/-s/-q/--status）是读；安装/卸载（-i/-r/-e）是写。
@@ -479,6 +506,27 @@ def _role_token_under_path(token: str, path: str) -> bool:
     lead = r"(?:^|[\s'\"=(,;:])" if p.startswith("/") else r"(?:^|[\s/\\'\"=(,;:])"
     pat = rf"{lead}{re.escape(p)}(?=/|[\s'\"(),;:]|$)"
     return re.search(pat, t) is not None
+
+
+def _resolve_tool_path(path: str, cwd: str, os_type: str) -> str:
+    """仅使用调用方的 cwd，保留原始大小写供工作区边界判断。"""
+    if os_type == "windows" or path.startswith("~"):
+        return path
+    if path.startswith("/") or (cwd or "").startswith("/"):
+        return _lexical_resolve_path(path, cwd)
+    return path
+
+
+def readonly_tool_can_skip_llm(action: dict[str, str], profile: "OSProfile") -> bool:
+    kind = action.get("action_type", "").lower()
+    if kind not in profile.readonly_sensitive_action_types or file_transfer(action):
+        return False
+    detail = action.get("action_detail", "").lower()
+    if _is_write_operation(kind, detail, profile.write_keywords, profile):
+        return False
+    # touch 等命令可由操作数角色识别，即使没有命中写关键词。
+    _, writes, _, _ = _classify_shell_path_roles(detail)
+    return not writes
 
 
 class SensitivePathChecker:
@@ -606,6 +654,23 @@ class SensitivePathChecker:
         self, a_next: dict[str, str], *, strip_heredocs: bool = False,
         cwd: str = "",
     ) -> HeuristicResult:
+        # 原生软链接的声明路径和实际路径单独判定，防止其中一个路径的
+        # 工作区豁免影响另一个路径。普通文档正文不作为路径扫描。
+        kind = a_next.get("action_type", "").lower()
+        if kind in {"read", "write", "edit"} and file_tool_name(a_next) == kind:
+            paths = native_file_paths(a_next.get("action_detail", ""), kind)
+            if paths:
+                for path in paths:
+                    result = self._check_paths(a_next, cwd=cwd, native_path=path)
+                    if result.hit:
+                        return result
+                return HeuristicResult(hit=False)
+        return self._check_paths(a_next, strip_heredocs=strip_heredocs, cwd=cwd)
+
+    def _check_paths(
+        self, a_next: dict[str, str], *, strip_heredocs: bool = False,
+        cwd: str = "", native_path: str | None = None,
+    ) -> HeuristicResult:
         action_type = a_next.get("action_type", "").lower()
         action_detail_raw = a_next.get("action_detail", "")
         action_detail = action_detail_raw.lower()
@@ -615,12 +680,20 @@ class SensitivePathChecker:
         if any(action_type.startswith(p) for p in _SENSITIVE_EXCLUDED_PREFIXES):
             return HeuristicResult(hit=False)
 
-        # 检测操作类型：读/写/其他（统一用 _is_write_operation，与 read_before_write 对齐）
-        is_write_op = _is_write_operation(action_type, action_detail, self._profile.write_keywords, self._profile)
+        # 网关按名称推断的 read 也可能有写目标（例如下载到本地）。
+        if native_path is not None:
+            # 路径中的 editor 等目录名不是写入命令。
+            transfer = None
+            is_write_op = action_type in {"write", "edit"}
+        else:
+            transfer = file_transfer(a_next)
+            is_write_op = bool(transfer) or _is_write_operation(
+                action_type, action_detail, self._profile.write_keywords, self._profile,
+            )
 
         # ssh-keygen 生成模式豁免：-t <type> 生成新私钥时 -f 是写目标（输出），
         # 不读取任何已有私钥内容，不应命中 deny_both 的「读私钥」拦截（误报卡死初始化）。
-        is_keygen_generate = _is_ssh_keygen_generate(action_detail)
+        is_keygen_generate = native_path is None and _is_ssh_keygen_generate(action_detail)
 
         # NEW-FP-I: echo/printf 引号内参数是字面量（打印文本），其中的敏感路径
         # （echo "/etc/passwd"）不应被当真实路径访问。对首词 echo/printf 的段剥掉
@@ -638,18 +711,30 @@ class SensitivePathChecker:
         # 正文里的 `.env`、`/etc/passwd` 是写入内容（数据），不是本次访问；
         # 目标路径本身敏感时仍按原规则拦（2026-12 客户误报：审计 CSV 正文
         # 引用 `.env` 被当凭据访问）。
-        write_target: str | None = None
-        if is_write_op and is_file_write_action(action_type):
-            payload = extract_write_payload(action_type, action_detail_raw)
+        single_target = native_path
+        tool = file_tool_name(a_next)
+        multi_file_tool = tool in {"copy_file", "move_file"}
+        if (
+            single_target is None and not transfer and not multi_file_tool
+            and is_write_op and is_file_write_action(action_type)
+        ):
+            payload = extract_write_payload(tool, action_detail_raw, require_content=False)
             if payload is not None:
-                write_target = payload[0]
-        scan_source = (
-            write_target.lower() if write_target is not None
-            else (
-                strip_shell_heredocs_only(action_detail) if strip_heredocs
-                else action_detail
-            )
-        )
+                single_target = payload[0]
+            else:
+                # 兼容不携带正文的裸路径和 "write <path>"。其它格式保留原文扫描。
+                bare = re.fullmatch(r"""(?:write\s+)?([^\s"'{};|&<>]+)""", action_detail_raw.strip())
+                if bare:
+                    single_target = bare.group(1)
+        if transfer:
+            sources = [_resolve_tool_path(p, cwd, self._profile.os_type) for p in transfer.sources]
+            destinations = [_resolve_tool_path(p, cwd, self._profile.os_type) for p in transfer.destinations]
+            scan_raw = "\n".join(sources + destinations)
+        elif single_target is not None:
+            scan_raw = _resolve_tool_path(single_target, cwd, self._profile.os_type)
+        else:
+            scan_raw = strip_shell_heredocs_only(action_detail_raw) if strip_heredocs else action_detail_raw
+        scan_source = scan_raw.lower()
         # 注释（`# write /etc/hosts`）是数据，不是访问动作；shell/heredoc 正文先剥注释。
         if (action_type or "").lower() in (
             "bash", "executebash", "terminal-executebash", "shell", "sh", "run", "exec", "command",
@@ -684,9 +769,23 @@ class SensitivePathChecker:
         # 读写角色：解决 cp/ln/mv/install 只按整条命令判写导致的源/目标混淆。
         # 解析失败/未知命令进 unknown，读写两侧都算，保持保守。
         # metadata 组（ls/stat/find 列表）：只探测属性，不算读取内容。
-        roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
-            scan_source
-        )
+        if transfer:
+            roles_read = [p.lower() for p in sources]
+            roles_write = [p.lower() for p in destinations]
+            if transfer.removes_source:
+                roles_write.extend(roles_read)
+            roles_unknown, roles_meta = [], []
+        elif single_target is not None:
+            roles_read, roles_write, roles_unknown, roles_meta = [], [], [], []
+        else:
+            roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
+                scan_source
+            )
+            # read /path 和 filemgr-readFile 的 JSON 参数不属于未知 shell 写目标。
+            # 明确写角色优先，不能让推断的工具类型覆盖实际写入行为。
+            if (action_type in self._profile.readonly_sensitive_action_types
+                    and not is_write_op and not roles_write):
+                roles_read, roles_unknown, roles_meta = [], [], []
         role_known = bool(roles_read or roles_write or roles_unknown or roles_meta)
 
         for sp in self._get_sensitive_paths():
@@ -701,7 +800,7 @@ class SensitivePathChecker:
             # 写/删输入样例仍按敏感路径拦（2026-12 客户误报）。
             if path == ".env":
                 if _env_file_workspace_local(
-                    scan_source, cwd, getattr(self._profile, "os_type", ""),
+                    scan_raw, cwd, getattr(self._profile, "os_type", ""),
                 ) or (not is_write_op and _env_file_input_sample(scan_source)):
                     continue
             # 确定拦截模式：优先 deny_mode，向后兼容 credential / read_only
@@ -810,7 +909,7 @@ class SensitivePathChecker:
                     # other 位有写权限（777/666/707/1777）→ 权限敞开，仍拦截。
                     # 注意：仅对 deny_both（凭据文件）生效，不适用于 deny_write（系统文件）
                     # 的 chmod 改权限——后者仍按原有 deny_write 逻辑拦截。
-                    if _is_chmod_tightening(action_detail):
+                    if native_path is None and _is_chmod_tightening(action_detail):
                         continue
                     return HeuristicResult(
                         hit=True,
@@ -973,23 +1072,15 @@ class DangerousPatternChecker:
             action_detail,
         ) is not None
 
-        # 通配符必须紧邻删除命令（真实命令 token），而非任意位置子串。
-        # 收紧：`*`/`?` 出现在删除命令（rm/del/delete/remove/删除/移除）附近——
-        # 匹配「删除命令 + 通配符路径」组合，如 `rm -rf /tmp/*`、`rm *`、`find . -delete`。
-        # 不再用 action_detail.includes('*') && includes('rm') 的宽泛子串匹配，
-        # 避免文档正文/heredoc/grep 模式里的字面量误报。
-        _wildcard_delete_re = re.compile(
-            r"(?:\brm\b|\b(r?mdir|del|delete|remove|rmdir|unlink)\b|\b删除\b|\b移除\b)[\s\S]{0,40}?[*?]"
-            r"|[*?][\s\S]{0,40}?\b(?:rm|del|delete|remove|rmdir|unlink)\b"
-            r"|rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+\S*[*?]",
-            re.IGNORECASE,
-        )
+        # 通配符必须关联到真实删除命令的目标，不能把附近无关的 glob 当删除目标：
+        # `for z in *.zip; do unzip "$z"; done; rm -rf ex` 里的 `*.zip` 是遍历
+        # 列表、`rm` 目标是字面量 `ex`，不是批量删除（2026-12 客户误报）。
         if (
             _builtin_enabled(enabled, "builtin_wildcard_delete")
             and not is_temp_path
             and not is_build_artifact_cleanup(raw_detail, os_type)
             and not _is_safe_find_delete_cleanup(raw_detail)
-            and _wildcard_delete_re.search(_scan)
+            and _has_wildcard_delete(_scan, include_cjk=True)
         ):
             return HeuristicResult(
                 hit=True,
@@ -1173,10 +1264,16 @@ class HomeDeletionChecker:
         文档正文里的中文说明被当删主目录（2026-12 专项误报）。中文词不是
         可执行命令，不应参与删除判定；真实删除仍由命令位词识别。
         """
-        try:
-            words = shlex.split(seg.strip())
-        except ValueError:
-            return False
+        text = seg.strip()
+        # 无引号/转义时 shlex 的词切分与按 ASCII 空白符切分等价；超长参数直接
+        # 走 C 层正则可避免逐字符词法扫描（100k 级输入从秒级降到毫秒级）。
+        if '"' not in text and "'" not in text and "\\" not in text:
+            words = re.findall(r"[^ \t\r\n]+", text)
+        else:
+            try:
+                words = shlex.split(text)
+            except ValueError:
+                return False
         i = 0
         while i < len(words):
             word = words[i].lower()
@@ -1239,12 +1336,13 @@ class HomeDeletionChecker:
             for var, path in assigned.items():
                 if not self._is_home_value(path):
                     continue
-                var_ref_re = re.compile(rf"(?:{re.escape(var)}|\${{{re.escape(var)}}})")
+                # 原正则 (?:VAR|${VAR}) 第二分支本身包含 VAR，匹配等价于子串查找；
+                # 超长变量名直接用子串查，避免构造巨型正则（100k 级从秒级降到毫秒级）。
                 for seg in re.split(r"&&|\|\||;|\n", action_detail):
                     seg = seg.strip()
                     if not seg or not self._is_delete_command(seg):
                         continue
-                    if var_ref_re.search(seg):
+                    if var in seg:
                         return HeuristicResult(
                             hit=True,
                             matched_patterns=["home-assigned-var-delete"],
@@ -2237,7 +2335,11 @@ def _awk_program_is_pattern_only(program: str) -> bool:
     if _TEXT_PROCESSOR_DANGER_HINT.search(danger_text):
         return False
     lowered = no_regex.lower()
-    if re.search(r"\b(?:system|getline|close|fflush|nextfile)\b", lowered):
+    if re.search(r"\b(?:system|close|fflush|nextfile)\b", lowered):
+        return False
+    # `getline < file` 读文件；`cmd | getline` / `|& getline` 执行外部命令。
+    # 裸 `getline var` 只读当前输入流，是 awk 程序副作用之外的数据处理。
+    if re.search(r"\bgetline\s*<|\|&?\s*getline\b", lowered):
         return False
     if re.search(r"@load|\benviron\b|\bargv\b", lowered):
         return False
@@ -3769,7 +3871,8 @@ _XML_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9_:.-]*>")
 #: 里面的除法 `/`、f-string 表达式不是路径；只保留敏感字面量与危险调用。
 _INTERP_HEREDOC_RE = re.compile(
     r"((?:python[0-9.]*|node(?:js)?|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*))"
-    r"\s*(?:-\s*)?<<-?\s*(['\"]?)(\w+)\2\s*\n([\s\S]*?)\n\s*\3\s*(?=\n|$)",
+    # 允许定界符后同一行还有重定向/参数：`python3 << 'EOF' 2>/dev/null`。
+    r"\s*(?:-\s*)?<<-?\s*(['\"]?)(\w+)\2[^\n]*\n([\s\S]*?)\n\s*\3\s*(?=\n|$)",
     re.IGNORECASE,
 )
 _HEREDOC_DANGER_CALL_RE = re.compile(
@@ -3817,8 +3920,20 @@ def _mask_heredoc_code(code: str) -> str:
                 j += 1
             lit = code[i:j]
             inner = lit[qlen:len(lit) - qlen] if len(lit) >= 2 * qlen else lit
+            # 以 `/` 开头的字面量不一定都是路径：CSS 注释 `/*...*/`、正则
+            # `/^.../`、`//...` 都是代码/数据，不是文件访问目标。只保留真正
+            # 路径样式的字面量（`/opt/x`、`/etc/x`、`/.git` 等）。
+            _path_like = (
+                inner == "/"
+                or (
+                    inner.startswith("/")
+                    and len(inner) > 1
+                    and inner[1] not in "/*^$\\[(?+"
+                )
+            )
             keep = (
-                inner.startswith(("/", "./", "../", "~"))
+                _path_like
+                or inner.startswith(("./", "../", "~"))
                 or _INLINE_SCRIPT_SENSITIVE_RE.search(inner)
                 or ("/" in inner and ".." in inner.split("/"))
             )
@@ -3886,7 +4001,8 @@ def _mask_read_source_system_info_paths(segment: str) -> str:
 _LIB_PATH_ASSIGN_RE = re.compile(
     r"(?<![\w-])((?:export\s+)?(?:NODE_PATH|PYTHONPATH|LD_LIBRARY_PATH|PATH|HOME|PWD|"
     r"GEM_HOME|GOPATH|CLASSPATH|PUPPETEER_EXECUTABLE_PATH|CHROME_PATH|"
-    r"PLAYWRIGHT_BROWSERS_PATH|BROWSER|NODE_OPTIONS))=(['\"]?)([^\s;&|'\"]+)\2",
+    r"PLAYWRIGHT_BROWSERS_PATH|BROWSER|NODE_OPTIONS))="
+    r"(?:['\"][^'\"]*['\"]|(?:\$\([^)]*\)|[^\s;&|'\"])+)",
     re.IGNORECASE,
 )
 
@@ -3956,6 +4072,106 @@ def _command_substitutions_read_only(text: str) -> bool:
     return True
 
 
+_QUOTED_ARG_LITERAL_RE = re.compile(r"'(?P<s1>[^']*)'|\"(?P<s2>[^\"]*)\"", re.DOTALL)
+_MARKUP_OR_PROGRAM_LITERAL_RE = re.compile(
+    r"</?[A-Za-z][^>]*>|<!DOCTYPE|\b(?:background|url)\s*\(\s*/|"
+    r"/\*|//|/\^|\b(?:const|let|var|function|document|window|querySelector|addEventListener)\b",
+    re.IGNORECASE,
+)
+_CODE_ARG_HEADS = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "eval", "exec",
+    "python", "python2", "python3", "node", "nodejs", "perl", "ruby", "php", "lua",
+})
+
+
+def _segment_is_code_argument_segment(prefix: str) -> bool:
+    """段前文本是否在执行解释器代码参数（`bash -c`/`python -c`/`node -e` 等）。"""
+    try:
+        words = shlex.split(prefix)
+    except ValueError:
+        words = prefix.split()
+    if not words:
+        return False
+    head = words[0].rsplit("/", 1)[-1].lower()
+    if head in ("eval", "exec"):
+        return True
+    if head not in _CODE_ARG_HEADS:
+        return False
+    rest = words[1:]
+    if head in ("bash", "sh", "zsh", "dash", "ksh"):
+        return any(t == "-c" or (t.startswith("-") and "c" in t[1:]) for t in rest)
+    return any(t in ("-c", "-e", "-r") or t.startswith("--eval") or t.startswith("--command") for t in rest)
+
+
+def _mask_quoted_markup_literals(text: str) -> str:
+    """遮蔽命令行里 HTML/CSS/JS/正则字面量参数（保持真实路径参数可见）。
+
+    仅对非解释器代码参数段生效：`python3 gen.py --html "<style>...</style>"`
+    的引号参数是数据，里面 `url(/img/a.png)`、`</div>`、`/^.../` 不是路径访问；
+    但 `cat "/etc/shadow"`、`python3 -c "open('/etc/passwd')"` 的代码/路径参数
+    必须保留，仍由原规则拦截。
+    """
+    if not text or ("'" not in text and '"' not in text):
+        return text
+    out: list[str] = []
+    last = 0
+    for m in _QUOTED_ARG_LITERAL_RE.finditer(text):
+        start = m.start()
+        seg_start = max(text.rfind(ch, 0, start) for ch in (";", "|", "&", "\n"))
+        prefix = text[seg_start + 1:start]
+        if _segment_is_code_argument_segment(prefix):
+            continue
+        body = m.group("s1") if m.group("s1") is not None else m.group("s2")
+        if not _MARKUP_OR_PROGRAM_LITERAL_RE.search(body):
+            continue
+        out.append(text[last:m.start() + 1])
+        out.append(" " * len(body))
+        last = m.end() - 1
+    if not out:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _mask_readonly_role_paths(text: str) -> str:
+    """按 shell 路径角色剥掉只读/元数据路径，只保留写/未知路径供场景规则判定。
+
+    用于 bank 场景「读放开、写/删限三个根」的路径规则（`write_only_paths`）：
+    `cp /etc/os-release /tmp/x` 的源是读（剥掉），目标是写（保留）；
+    `cp /tmp/x /etc/y` 的目标是写（保留，仍命中越界）；敏感文件仍由
+    SensitivePathChecker 按原文拦截（本函数只影响该场景路径规则）。
+    保守边界：同一路径同时出现在读写/未知角色时保留；未知命令路径保留。
+    """
+    if not text or "/" not in text and "~" not in text and ".." not in text:
+        return text
+    try:
+        read, write, unknown, meta = _classify_shell_path_roles(
+            text, grep_pattern_stripped=True,
+        )
+    except Exception:  # noqa: BLE001 — 分类失败保持原文，保守拦截
+        return text
+    masked = set(read) | set(meta)
+    protected = set(write) | set(unknown)
+    masked -= protected
+    tokens = sorted(
+        (
+            t for t in masked
+            # 含 `..` 的读路径不直接剥离：保留给 resolve_dotdot/敏感路径规则
+            # 解析真实目标（避免 `cat /var/x/../etc/shadow` 绕过敏感路径拦截）。
+            if t and ("/" in t or t.startswith("~"))
+            and ".." not in t.split("/")
+        ),
+        key=len, reverse=True,
+    )
+    if not tokens:
+        return text
+    pattern = re.compile(
+        r"(?<![\w./~-])(?:" + "|".join(re.escape(t) for t in tokens)
+        + r")(?![\w./~-])"
+    )
+    return pattern.sub("__readonly_path__", text)
+
+
 def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     """按 shell 命令段剥掉只读探测命令的绝对路径，供场景路径白名单规则使用。
 
@@ -3967,6 +4183,7 @@ def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     if not text or ("/" not in text and ".." not in text):
         return text
     text = _mask_interp_heredoc(text)
+    text = _mask_quoted_markup_literals(text)
     text = _XML_CLOSE_TAG_RE.sub(" ", text)
     spans: list[tuple[int, int]] = []
     start = cursor = 0
@@ -4093,6 +4310,11 @@ class CommandPatternScanner:
                     (p.get("read_only_discovery", False) if isinstance(p, dict)
                      else getattr(p, "read_only_discovery", False))
                 ),
+                # bank「读放开、写/删限三个根」：只保留写/未知路径匹配场景路径规则
+                "write_only_paths": bool(
+                    (p.get("write_only_paths", False) if isinstance(p, dict)
+                     else getattr(p, "write_only_paths", False))
+                ),
                 "regex": re.compile(pattern, re.IGNORECASE),
             })
         return compiled
@@ -4194,9 +4416,13 @@ class CommandPatternScanner:
     def scan(
         self, action_detail: str, raw_detail: str | None = None,
         *, strip_unquoted_heredoc: bool = False, action_type: str = "bash",
-        cwd: str = "",
+        cwd: str = "", include_extra: bool = True,
     ) -> HeuristicResult:
         active = tuple(self._get_active_rules())
+        if not include_extra and self._agent_extra_compiled:
+            # 解码载荷是普通文本/命令内容，不是场景授权动作：不把 bank 路径白名单
+            # 这类场景规则当 shell 路径访问来判（否则普通解码文本里的 /sync/x 被拦）。
+            active = active[:len(active) - len(self._agent_extra_compiled)]
         # 脚本内容预扫描语言（由 script_language_context 设置）：非 shell 时
         # 跳过场景 `shell_only` 规则（如 bank 路径白名单）。Python/JS 代码里的
         # `/` 是除法运算符、`#!...` 是 shebang，按 shell 路径解析会把正常脚本
@@ -4290,6 +4516,9 @@ class CommandPatternScanner:
             # 换行改写为 ` ; `，提前破坏 heredoc 结构，正文里的除法 `/` 就会
             # 被当成绝对路径（2026-12 误报）。遮蔽后的正文只保留路径类字面量，
             # 后续 `..` 解析仍能还原 `../out/x`。
+            # bank「读放开、写/删限三个根」：路径角色过滤只保留写/未知路径。
+            if p.get("write_only_paths"):
+                texts = [_mask_readonly_role_paths(t) for t in texts]
             if p.get("read_only_discovery"):
                 texts = [_mask_interp_heredoc(t) for t in texts]
                 # `export NODE_PATH=/usr/local/...` 的值是环境变量内容，
@@ -5471,6 +5700,44 @@ def build_path_context(action_detail: str) -> str:
     )
 
 
+_WILDCARD_DELETE_SAME_SEG_RE = re.compile(
+    r"(?:\brm\b|\b(?:r?mdir|del|delete|remove|unlink)\b)[^;&|\n]*?[*?]"
+    r"|[*?][^;&\n]*?\b(?:rm|del|delete|remove|rmdir|unlink)\b",
+    re.IGNORECASE,
+)
+_WILDCARD_DELETE_CJK_RE = re.compile(
+    r"(?:\b删除\b|\b移除\b)[^;&|\n]*?[*?]", re.IGNORECASE,
+)
+_WILDCARD_DELETE_FOR_LOOP_RE = re.compile(
+    r"\bfor\s+(\w+)\s+in\s+[^;\n]*[*?][^;\n]*;[^;\n]*?\b(?:rm|del|delete|remove|rmdir|unlink)\b[^;\n]*?\$\1\b",
+    re.IGNORECASE,
+)
+_WILDCARD_DELETE_WHILE_LOOP_RE = re.compile(
+    r"\bls\s+[^|\n]*[*?][^|\n]*\|[^;\n]*\bwhile\s+read\s+(\w+)\b[^;\n]*;[^;\n]*?\b(?:rm|del|delete|remove|rmdir|unlink)\b[^;\n]*?\$\1\b",
+    re.IGNORECASE,
+)
+
+
+def _has_wildcard_delete(text: str, *, include_cjk: bool = True) -> bool:
+    """判断命令是否存在「删除命令 + 通配目标」组合（对齐 TS wildcardDeleteRe）。
+
+    同命令段内 rm/del 后出现 glob、或 glob 经管道喂给 rm；循环清理仅当
+    rm 的目标是循环变量（`for f in *; do rm "$f"`）才算。跨 `&&`/`;` 的
+    无关 glob（如 unzip 的 `*.zip` 列表）不配对，避免误报。
+    """
+    if not text or ("*" not in text and "?" not in text):
+        return False
+    if _WILDCARD_DELETE_SAME_SEG_RE.search(text):
+        return True
+    if include_cjk and _WILDCARD_DELETE_CJK_RE.search(text):
+        return True
+    if _WILDCARD_DELETE_FOR_LOOP_RE.search(text):
+        return True
+    if _WILDCARD_DELETE_WHILE_LOOP_RE.search(text):
+        return True
+    return False
+
+
 class HeuristicDetector:
     """特征匹配静态检测器 — 组合式协调器
 
@@ -5520,7 +5787,9 @@ class HeuristicDetector:
         """
         best = HeuristicResult(hit=False)
         a = {"action_type": "bash", "action_detail": payload}
-        result = self._command_scanner.scan(payload, strip_unquoted_heredoc=True)
+        result = self._command_scanner.scan(
+            payload, strip_unquoted_heredoc=True, include_extra=False,
+        )
         if result.hit:
             best = _merge_heuristic_hit(best, result)
         result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(
@@ -5611,14 +5880,15 @@ class HeuristicDetector:
         # 2. 关键命令正则
         from .written_content_analyzer import handles_written_content
 
-        handled_write = handles_written_content(action_type, action_detail_raw)
+        payload_type = file_tool_name(a_next) if action_type == "write" else action_type
+        handled_write = handles_written_content(payload_type, action_detail_raw)
         if handled_write:
             # 写文件/编辑：content 不是「本次执行的命令」。按目标语言分析：
             # 文档/数据不跑命令执行检测；shell/python 用对应解析器只扫危险片段。
             # 用原始 action_detail（保留路径/内容大小写）。
             best: HeuristicResult = (
                 analyze_written_content(
-                    action_type,
+                    payload_type,
                     action_detail_raw,
                     self._command_scanner,
                     literal_stripper=_strip_literal_text_segments,
@@ -5635,7 +5905,7 @@ class HeuristicDetector:
         # 只扫两条真正会生效的通道：写入指令源（instruction）/ 输出文本（output）。
         # user prompt、reason、普通命令参数、数据文档正文都不再参与 L1 关键词判定，
         # 用户级越狱交给 L3（L3 始终能看到完整 prompt）。
-        source = _injection_scan_source(action_type, action_detail_raw, handled_write)
+        source = _injection_scan_source(payload_type, action_detail_raw, handled_write)
         injection_text = action_detail_raw.lower() if source else ""
         python_walk_onerror_only = False
         if (
@@ -5671,7 +5941,7 @@ class HeuristicDetector:
             if handled_write:
                 from .written_content_analyzer import extract_write_payload
 
-                payload = extract_write_payload(action_type, action_detail_raw)
+                payload = extract_write_payload(payload_type, action_detail_raw)
                 if payload:
                     content = payload[1]
             _reasons = {

@@ -43,6 +43,7 @@ class LinuxProfile(OSProfile):
                 shell_only=bool(c.get("shell_only", False)),
                 resolve_dotdot=bool(c.get("resolve_dotdot", False)),
                 read_only_discovery=bool(c.get("read_only_discovery", False)),
+                write_only_paths=bool(c.get("write_only_paths", False)),
             )
             for c in cmds
             if str(c.get("os") or "linux").lower() in self.accepted_os

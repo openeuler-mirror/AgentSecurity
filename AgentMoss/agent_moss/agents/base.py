@@ -169,6 +169,7 @@ class AgentExtensions:
                 shell_only=bool(p.get("shell_only", False)),
                 resolve_dotdot=bool(p.get("resolve_dotdot", False)),
                 read_only_discovery=bool(p.get("read_only_discovery", False)),
+                write_only_paths=bool(p.get("write_only_paths", False)),
             ))
 
         # extra_injection_keywords: dict → InjectionKeyword

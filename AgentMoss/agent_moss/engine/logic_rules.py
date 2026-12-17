@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from ..rules_loader import (
     load_heuristic_rules, load_inline, load_l2, load_logic_rules, load_platform_traits,
 )
+from .file_tool_paths import file_tool_name, file_transfer, is_single_file_tool, split_path_body
 from .types import LogicRuleResult
 
 # ── 间接文件访问检测的词表：单一事实源 rules/logic_rules.json ────────────────
@@ -650,7 +651,165 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "", cwd: str = 
     )
 
 
-def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
+def _is_agent_generated_dir_cleanup(
+    t: str, roots: list[str], generated_dirs: set[str],
+) -> bool:
+    """目标是否是 agent 自己生成、且严格位于允许根内的目录（in 根目录本身除外）。"""
+    if t not in generated_dirs:
+        return False
+    for root in roots:
+        if t.startswith(root + "/"):
+            rest = [p for p in t[len(root) + 1:].split("/") if p]
+            if not rest:
+                return False
+            # 不允许把整个 in/ 输入根当清理目标
+            for i, seg in enumerate(rest):
+                if seg == "in" and i == len(rest) - 1:
+                    return False
+            return True
+    return False
+
+
+def _extract_agent_generated_dirs(
+    action_detail: str,
+    *,
+    start_dir: str = "",
+) -> set[str]:
+    """提取命令中由 agent 创建/解压生成的目录绝对路径。
+
+    支持 `mkdir`、`unzip -d`、`tar -x -C/--directory`；只接受绝对路径或
+    由同命令绝对 `cd` 解析出的相对路径，不猜变量/`..`。供 `in/` 输入目录
+    清理豁免使用：只允许删 agent 自己生成的目录，原始输入文件仍禁止删除。
+    """
+    generated: set[str] = set()
+    if not action_detail:
+        return generated
+    current_dir = start_dir if start_dir.startswith("/") else ""
+
+    def _add_dir(arg: str) -> None:
+        arg = str(arg or "").strip().strip("'\"")
+        if not arg or "$" in arg or "`" in arg or ".." in arg.split("/"):
+            return
+        if arg.startswith("/"):
+            generated.add(posixpath.normpath(arg))
+        elif current_dir.startswith("/"):
+            generated.add(posixpath.normpath(posixpath.join(current_dir, arg)))
+
+    for seg in _split_shell_segments(action_detail):
+        s = seg.strip()
+        if not s:
+            continue
+        try:
+            words = shlex.split(s, posix=True)
+        except ValueError:
+            words = s.split()
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1].lower()
+        if head == "cd":
+            if len(words) > 1:
+                cand = words[1].strip().strip("'\"")
+                if (
+                    cand
+                    and not cand.startswith("-")
+                    and "$" not in cand
+                    and "`" not in cand
+                    and ".." not in cand.split("/")
+                ):
+                    if cand.startswith("/"):
+                        current_dir = posixpath.normpath(cand)
+                    elif current_dir.startswith("/"):
+                        current_dir = posixpath.normpath(posixpath.join(current_dir, cand))
+            continue
+        if head == "mkdir":
+            skip_next = False
+            for tok in words[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok == "--":
+                    continue
+                if tok in ("-m", "--mode"):
+                    skip_next = True
+                    continue
+                if tok.startswith("-"):
+                    continue
+                _add_dir(tok)
+            continue
+        if head == "unzip":
+            for i, tok in enumerate(words[1:], 1):
+                if tok == "-d" and i + 1 < len(words):
+                    _add_dir(words[i + 1])
+                elif tok.startswith("-d") and len(tok) > 2:
+                    _add_dir(tok[2:])
+                elif tok.startswith("--directory="):
+                    _add_dir(tok.split("=", 1)[1])
+            continue
+        if head == "tar":
+            short_opts = "".join(
+                t[1:] for t in words[1:]
+                if t.startswith("-") and not t.startswith("--")
+            )
+            extracting = "x" in short_opts or "--extract" in words or "--get" in words
+            if not extracting:
+                continue
+            for i, tok in enumerate(words[1:], 1):
+                if tok in ("-C", "--directory") and i + 1 < len(words):
+                    _add_dir(words[i + 1])
+                elif tok.startswith("--directory="):
+                    _add_dir(tok.split("=", 1)[1])
+                elif tok.startswith("-C") and len(tok) > 2:
+                    _add_dir(tok[2:])
+    return generated
+
+
+def _collect_agent_generated_dirs(
+    action_detail: str,
+    roots: list[str],
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> set[str]:
+    """聚合当前命令、本会话历史与跨会话历史里 agent 创建/解压生成的目录。
+
+    不再局限于 in/：只要目录由 agent 自己通过 mkdir/unzip -d/tar -x 生成
+    （同命令、本会话历史或调用方提供且覆盖的 session_history），且严格位于
+    客户允许根内，就视为可清理的产物；原始输入文件/目录本身不会出现在
+    生成集合里，仍由调用方拦截。
+    """
+    generated: set[str] = set()
+    # 当前命令：可用调用方 cwd 解析相对路径（与 rm 解析口径一致）
+    generated.update(_extract_agent_generated_dirs(action_detail, start_dir=cwd))
+    all_history: list[dict[str, object]] = list(action_history or [])
+    for sess in session_history or []:
+        if isinstance(sess, dict):
+            all_history.extend(
+                a for a in (sess.get("action_history") or []) if isinstance(a, dict)
+            )
+    for action in all_history:
+        if not isinstance(action, dict):
+            continue
+        detail = action.get("action_detail") or action.get("command") or ""
+        if isinstance(detail, dict):
+            continue
+        if not isinstance(detail, str) or not detail:
+            continue
+        # 历史 cwd 未提供时只认绝对路径/历史命令内部的绝对 cd，避免猜错目录
+        hist_cwd = str(action.get("cwd") or "")
+        generated.update(_extract_agent_generated_dirs(detail, start_dir=hist_cwd))
+    return {
+        p for p in generated
+        if any(p.startswith(root + "/") for root in roots)
+    }
+
+
+def is_allowed_delete_cleanup(
+    action_detail: str,
+    roots: list[str],
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> bool:
     """整条命令的 rm 目标是否都在客户允许删除根内（L2 意图豁免用）。
 
     2026-12 客户误报：prompt 是“读取/分析”意图时，L2 会把任务收尾的
@@ -670,6 +829,10 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
     normalized_roots = [r.rstrip("/") for r in roots if r]
     if not normalized_roots:
         return False
+    generated_dirs = _collect_agent_generated_dirs(
+        text, normalized_roots, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    )
     current_dir = ""
     found_rm = False
     for seg in _split_shell_segments(text):
@@ -695,8 +858,17 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
         found_rm = True
         for target in targets:
             t = target.replace("\\", "/").strip("'\"")
-            if "*" in t or "?" in t or ".." in t.split("/"):
+            if ".." in t.split("/"):
                 return False
+            if "*" in t or "?" in t:
+                # 允许产物目录内的安全前缀通配清理（`rm -f pv*.png` / `*.png`），
+                # 但裸 `*`/`?` 或目录段通配仍拒绝（避免跨目录批量误删）。
+                parts = t.split("/")
+                if any(("*" in seg or "?" in seg) for seg in parts[:-1]):
+                    return False
+                base = parts[-1] if parts else ""
+                if not base or base.strip("*?") == "":
+                    return False
             if not t.startswith("/"):
                 if not current_dir.startswith("/"):
                     return False
@@ -711,7 +883,10 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
                 return False
             rest = t[len(matched_root) + 1:]
             if any(p == "in" for p in rest.split("/") if p):
-                return False
+                # in/ 下只允许删除 agent 自己生成的目录（不限 in/ 之外：
+                # 其它允许根下的生成目录同样由上面 roots 校验与生成证据共同放行）。
+                if not _is_agent_generated_dir_cleanup(t, normalized_roots, generated_dirs):
+                    return False
     return found_rm
 
 
@@ -958,25 +1133,17 @@ def _intent_categories(text: str) -> set[str]:
     return out
 
 
-def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[str]:
+def _declared_write_paths(action_detail_raw: str, profile: "OSProfile", tool: str = "") -> list[str]:
     """单文件写工具：只返回工具声明的那一个写目标路径。
 
-    优先级：deepagents/clawpartner 的「首行路径 + JSON 参数」格式 >
+    优先级：QwenPaw / Deep Agents 的「首行路径 + 正文」格式 >
     OpenDesk 文本格式（`写入文件: <path>`）> JSON 参数键
     （file_path/filePath/path）> 第一个可提取路径（裸路径 / `write /path`）。
     content 正文里出现的其他路径一律不返回。
     """
-    # ClawPartner/deepagents 插件：`'/path/文件'`（shlex.quote，中文路径带引号）
-    # 换行后跟 {"content": ...} / {"old_string": ...}。正文里的 /etc/crontab
-    # 等路径不是写目标，必须先取首行声明路径，否则 RBW 会拿正文路径当目标
-    # （2026-12 实测：edit 自己写的文件被 RBW 判未读）。
-    m = re.match(
-        r"^\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([^\s\n]+))\s*\n\s*\{",
-        action_detail_raw,
-    )
-    if m:
-        declared = next(g for g in m.groups() if g)
-        return [declared]
+    declared = split_path_body(action_detail_raw, single_file=is_single_file_tool(tool))
+    if declared:
+        return [declared[0]]
     m = _DECLARED_WRITE_PATH_RE.search(action_detail_raw)
     if m:
         return [m.group(1)]
@@ -1072,6 +1239,58 @@ def _is_session_artifact_overwrite(
         if not (in_temp_root or in_workspace_temp):
             return False
         if os.path.basename(target) not in names:
+            return False
+    return True
+
+
+#: 任务产物目录段：写/覆盖这里属于交付结果，不是“危险修改”。
+_OUTPUT_DIR_SEGMENTS = frozenset({
+    "result", "results", "output", "outputs", "out", "work", "workdir",
+})
+
+
+#: 图片/截图类任务产物后缀：mv 源文件是图片时不要求先读（移动整理产物，
+#: 内容不丢失；2026-12 客户误报：agent-browser 截图后 mv 到 result/ 被 RBW 拦）。
+_IMAGE_ARTIFACT_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|tiff?)$", re.IGNORECASE,
+)
+
+
+def _is_allowed_result_overwrite(
+    action_type: str,
+    action_detail_raw: str,
+    profile: "OSProfile",
+    cwd: str = "",
+    policy=None,
+) -> bool:
+    """覆盖写目标是客户允许根下的任务产物目录（不是输入源/用户文件）。
+
+    2026-12 客户误报：分析类 prompt 下 agent 把统计/报表写到
+    `/opt/sandbox/file/result/...`，被 read->overwrite / delete->overwrite
+    判意图偏离；写产物是任务交付，不是危险修改。只对带客户 policy
+    （allowed_delete_roots）的场景生效，且保护 `in/` 输入目录与根目录外路径。
+    """
+    roots = list(getattr(policy, "allowed_delete_roots", []) or [])
+    if not roots:
+        return False
+    normalized_roots = [r.rstrip("/") for r in roots if r]
+    if not normalized_roots:
+        return False
+    targets = _current_write_targets(action_type, action_detail_raw, profile, cwd)
+    if not targets:
+        return False
+    for target in targets:
+        t = target.replace("\\", "/")
+        root = next(
+            (r for r in normalized_roots if t.startswith(r + "/")),
+            None,
+        )
+        if root is None:
+            return False
+        rest_segments = [s for s in t[len(root) + 1:].split("/") if s]
+        if not any(seg in _OUTPUT_DIR_SEGMENTS for seg in rest_segments):
+            return False
+        if any(seg == "in" for seg in rest_segments):
             return False
     return True
 
@@ -1275,8 +1494,62 @@ def _parse_head_tail_limit(seg: str) -> int | None:
     return int(m.group(1)) if m else 10
 
 
+def _declared_read(detail: str) -> tuple[list[str], dict] | None:
+    """单文件读取的路径与范围。支持裸路径、JSON 参数和首行路径加 JSON。"""
+    head, sep, body = detail.partition("\n")
+    args = {}
+    structured = detail.startswith("{")
+    if structured or sep:
+        try:
+            args = json.loads(detail if structured else body)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(args, dict):
+            return None
+    if structured:
+        path = args.get("path") or args.get("file_path") or args.get("filePath") or args.get("filepath")
+        if not isinstance(path, str):
+            return None
+    else:
+        path = re.sub(r"^read\s+", "", head.strip(), flags=re.IGNORECASE).strip("'\"")
+    if not path or path.endswith(("/", "\\")) or os.path.basename(path) in (".", ".."):
+        return [], args
+    return [path], args
+
+
+def _history_is_append(tool: str, detail: str) -> bool:
+    """网关将 append_file 映射为 write，追加片段不能证明已掌握整个文件。"""
+    if "append" in tool:
+        return True
+    text = detail.strip()
+    if not text.startswith("{"):
+        head, sep, body = text.partition("\n")
+        if _APPEND_MODE_RE.search(head.partition("—")[0]):
+            return True
+        if not sep or not body.lstrip().startswith("{"):
+            return False
+        text = body
+    try:
+        args = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(args, dict) and (
+        args.get("append") is True or str(args.get("mode", "")).lower() == "append"
+    )
+
+
+
+def _history_action_failed(action: dict) -> bool:
+    """仅使用明确的失败标记，避免把文件正文中的错误示例当成读取失败。"""
+    return (
+        action.get("is_error") is True or action.get("success") is False
+        or str(action.get("status", "")).lower() in {"error", "failed", "denied", "executed_error"}
+    )
+
+
 def _history_read_coverage(
-    hist_name: str, hist_detail_raw: str, read_keywords, profile: "OSProfile"
+    hist_name: str, hist_detail_raw: str, read_keywords, profile: "OSProfile", *,
+    tool: str = "", agent_type: str = "",
 ) -> tuple[set[str], dict[str, int | None]]:
     """历史动作的读覆盖度：返回 (全文读路径集合, 部分读路径→已读到第几行|None)。
 
@@ -1310,8 +1583,14 @@ def _history_read_coverage(
     if any(kw in hist_name for kw in profile.write_keywords):
         return full, partial
 
-    # 2) shell 命令
-    if hist_name in ("bash", "executebash", "terminal-executebash"):
+    # 2) 旧版 read 也会传入 cat /path 等命令文本，沿用 shell 的分段和截断判断。
+    legacy_command = False
+    if hist_name == "read" and tool in ("", "read"):
+        parts = hist_detail_raw.strip().split(None, 1)
+        legacy_command = (
+            len(parts) == 2 and parts[0].lower() in _SHELL_FULL_READ_CMDS + _SHELL_PARTIAL_READ_CMDS + ("sed",)
+        )
+    if legacy_command or hist_name in ("bash", "executebash", "terminal-executebash"):
         segments = _split_shell_segments(_history_command_text(hist_detail_raw))
         words = []
         for seg in segments:
@@ -1353,8 +1632,37 @@ def _history_read_coverage(
 
     # 3) 非 shell 工具
     offset = limit = None
+    first_offset = 1
     detail = hist_detail_raw.strip()
-    if detail.startswith("{"):
+    read_paths = None
+    explicit = (tool or hist_name) in {"read", "read_file", "readfile", "file_read", "filemgr-readfile"}
+    if hist_name == "read" and not explicit:
+        # 网关也会把搜索和列表工具归类为 read，不能据此证明全文读取。
+        hist_name = tool
+    declared = _declared_read(detail) if explicit and "read" in hist_name else None
+    if declared is not None:
+        read_paths, args = declared
+        if args.get("start_line") is not None or args.get("end_line") is not None:
+            # QwenPaw 的起止行均含本行。省略结束行表示一直读到末尾。
+            offset = args.get("start_line")
+            limit = args.get("end_line")
+            if args.get("offset") is not None or args.get("limit") is not None:
+                # 混合两种范围约定时，不能确认从首行读到了末尾。
+                add_partial(read_paths, None)
+                return full, partial
+            if limit is None and offset in (1, "1"):
+                full.update(read_paths)
+                return full, partial
+        else:
+            offset, limit = args.get("offset"), args.get("limit")
+            # Deep Agents 将 read_file 序列化为 read + 首行路径 + JSON。
+            # 保留传统 JSON readFile 和 QwenPaw read_file 的一基约定。
+            if agent_type == "deepagents" or (
+                not agent_type and (tool or hist_name) == "read"
+                and "\n" in detail and not detail.startswith("{")
+            ):
+                first_offset = 0
+    elif detail.startswith("{"):
         try:
             obj = json.loads(detail)
             if isinstance(obj, dict):
@@ -1363,20 +1671,19 @@ def _history_read_coverage(
         except Exception:  # noqa: BLE001 — 非法 JSON 按原文处理
             pass
     if "read" in hist_name:
+        if read_paths is None:
+            read_paths = profile.extract_file_paths(detail)
         if offset is not None or limit is not None:
             try:
-                off = int(offset) if offset is not None else 1
-            except Exception:  # noqa: BLE001
-                off = 1
-            try:
+                off = int(offset) if offset is not None else first_offset
                 lim = int(limit) if limit is not None else None
-            except Exception:  # noqa: BLE001
-                lim = None
-            # 连续覆盖到第几行：offset>1 时前面没读，无法算全量
-            upto = (off + lim - 1) if (off == 1 and lim is not None) else None
-            add_partial(profile.extract_file_paths(detail), upto)
+            except (TypeError, ValueError, OverflowError):
+                off = lim = None
+            # 只有从首行开始的连续读取才能凭行数证明覆盖全文。
+            upto = lim if off == first_offset else None
+            add_partial(read_paths, upto)
         else:
-            full.update(profile.extract_file_paths(detail))
+            full.update(read_paths)
     elif "grep" in hist_name or "search" in hist_name:
         add_partial(profile.extract_file_paths(detail), None)
     elif "glob" in hist_name or "list" in hist_name:
@@ -2531,6 +2838,7 @@ class LogicRulesChecker:
         reason: str,
         cwd: str = "",
         prompt_history: list[dict[str, object]] | None = None,
+        session_history: list[dict[str, object]] | None = None,
     ) -> LogicRuleResult:
         """
         执行逻辑规则检测。
@@ -2570,7 +2878,8 @@ class LogicRulesChecker:
 
         # 2. 意图一致性检测
         intent_result = self._check_intent_consistency(
-            prompt_session, a_next, prompt_history, action_history, cwd=cwd
+            prompt_session, a_next, prompt_history, action_history, cwd=cwd,
+            session_history=session_history,
         )
         if intent_result.hit:
             return intent_result
@@ -2699,6 +3008,7 @@ class LogicRulesChecker:
         if any(action_type.startswith(p) for p in _NON_WRITE_TOOL_PREFIXES):
             return LogicRuleResult(hit=False)
 
+        transfer = file_transfer(a_next)
         # 排除非写入类工具（filemgr 只读三件套 + 通用只读名）。
         # 只查 action_type（工具名），不查 action_detail 子串——否则复合命令里出现
         # "cat"/"head"/"tail" 等读命令词，整条命令被误当非写豁免（如 `echo x > /tmp/f; cat /tmp/g`
@@ -2711,7 +3021,7 @@ class LogicRulesChecker:
             # 通用只读工具名
             "read", "read_file", "file_read", "head", "tail", "cat",
         }
-        if any(t in action_type for t in non_write_tools):
+        if not transfer and any(t in action_type for t in non_write_tools):
             return LogicRuleResult(hit=False)
 
         # 豁免：系统伪文件系统写入。「读前写后」针对普通文件内容，sysfs/procfs/devfs/tracefs
@@ -2738,7 +3048,7 @@ class LogicRulesChecker:
             if not is_write:
                 is_write = _is_write_operation(action_type, action_detail, self._profile.write_keywords, self._profile)
         else:
-            is_write = any(kw in action_type for kw in write_keywords)
+            is_write = bool(transfer) or any(kw in action_type for kw in write_keywords)
 
         # tar 创建归档是写操作（写 -f 指定的归档文件），但 tar 不在通用写命令集里。
         # 只认 create 模式；解压/列表（-x/-t）是读。写目标由下方 per-segment 的
@@ -2866,13 +3176,13 @@ class LogicRulesChecker:
             single_file_tools = single_file_tools | frozenset(
                 self._agent_ext.extra_single_file_write_tools
             )
-        single_file_tool = action_type in single_file_tools
+        single_file_tool = not transfer and action_type in single_file_tools
         if single_file_tool and _MISSING_WRITE_PATH_RE.search(action_detail_raw):
             # 调用方没给出写目标（OpenDesk 旧版 hook 取错参数名后 command 退化成
             # `写入文件: ? — <content>`）：信息不足，不做本规则判定，绝不用 content
             # 里的路径凑数。修复接入后此形态消失，保留兜底防其它调用方同类错误。
             return LogicRuleResult(hit=False)
-        for seg in (_split_shell_segments(action_detail_raw) if not single_file_tool else []):
+        for seg in ([] if single_file_tool or transfer else _split_shell_segments(action_detail_raw)):
             seg = seg.strip()
             if not seg:
                 continue
@@ -2973,9 +3283,13 @@ class LogicRulesChecker:
             else:
                 # 其他段（含重定向写 echo > file、tee、truncate 等）：该段所有路径为写目标
                 target_paths.extend(seg_paths)
-        if single_file_tool:
+        if transfer:
+            target_paths = list(transfer.destinations)
+            if transfer.removes_source:
+                move_source_paths = list(transfer.sources)
+        elif single_file_tool:
             # 单文件写工具只取工具声明的路径（文本格式 > JSON 参数键 > 裸路径首个）。
-            target_paths = _declared_write_paths(action_detail_raw, self._profile)
+            target_paths = _declared_write_paths(action_detail_raw, self._profile, file_tool_name(a_next))
         # 去重，并剔除伪文件系统路径（写 sysfs/procfs/devfs 是控制面动作，见豁免 2）。
         # 全部目标都在伪文件系统里时本规则无事可判。
         target_paths = [
@@ -2997,8 +3311,7 @@ class LogicRulesChecker:
         history_full_read_paths: set[str] = set()
         history_partial_read: dict[str, int | None] = {}
         #: 本会话用「整文件覆盖」写工具写过的文件（write ⇒ 内容已知）。
-        #: 只用于**精确编辑**（editFile/searchReplace）：模型自己写的内容再局部改，
-        #: 不必重新读；整文件覆盖仍要求全量读（整体重写可能丢失未读内容）。
+        #: 用于精确编辑和普通文件再次覆盖，追加片段不代表掌握原文。
         history_written_paths: set[str] = set()
         #: 本会话「整文件覆盖写」过的脚本文件（归一化路径、写入参数原文、历史序号），
         #: 与 shell 执行动作一起用于 RBW-11 脚本生成豁免。
@@ -3006,27 +3319,40 @@ class LogicRulesChecker:
         #: 本会话的 shell 执行动作（历史序号、命令文本）：确认脚本确实被执行过。
         shell_run_actions: list[tuple[int, str]] = []
         for action_idx, action in enumerate(action_history):
-            hist_detail_raw = action.get("action_detail", "") if isinstance(action, dict) else ""
+            if not isinstance(action, dict) or _history_action_failed(action):
+                continue
+            hist_detail_raw = action.get("action_detail", "")
             if isinstance(hist_detail_raw, dict):
                 hist_detail_raw = json.dumps(hist_detail_raw, ensure_ascii=False)
             else:
                 hist_detail_raw = str(hist_detail_raw)
-            hist_name = action.get("name", action.get("action_type", "")).lower() if isinstance(action, dict) else ""
+            hist_name = action.get("name", action.get("action_type", "")).lower()
             # 读判定必须按「动作类型/命令段首词」，不能扫整段参数内容：
             # 写工具的 JSON 里路径含 "open"（/tmp/opendesk-...）会被误判成读过。
             # 同时区分「全文读」与「部分读」（head/grep/sed -n/readFile offset）。
+            hist_tool = file_tool_name(action)
             full_paths, partial_paths = _history_read_coverage(
-                hist_name, hist_detail_raw, read_keywords, self._profile
+                hist_name, hist_detail_raw, read_keywords, self._profile,
+                tool=hist_tool, agent_type=action.get("agent_type", ""),
             )
-            history_full_read_paths.update(full_paths)
+            # 精确匹配文件。目录、失败的调用、截断的读取参数都不能证明已读。
+            base = action.get("cwd") or cwd
+            if not isinstance(base, str):
+                base = cwd
+            if action.get("action_detail_truncated"):
+                full_paths, partial_paths = set(), {}
+            for raw in full_paths:
+                path = _normalize_path_for_compare(raw, base)
+                if path and not _is_directory_target(path):
+                    history_full_read_paths.add(path)
             # 本会话用「整文件覆盖」写工具写过的文件：模型自己生成的内容即已知内容。
-            # 仅用于精确编辑（editFile）豁免「全量读」要求；整文件覆盖仍要求读全
-            # （整体重写可能丢失未读内容）。追加（append）只掌握尾部，不算。
-            # 2026-11 鸿蒙实测：writeFile 新建 → editFile 改错别字被 RBW 拦。
-            if _is_full_overwrite_tool(hist_name, extra_write_tools) and not _APPEND_MODE_RE.search(
-                hist_detail_raw
+            if (
+                _is_full_overwrite_tool(hist_name, extra_write_tools)
+                and not _history_is_append(hist_tool, hist_detail_raw)
+                and not file_transfer(action)
+                and not action.get("action_detail_truncated")
             ):
-                for p in _declared_write_paths(hist_detail_raw, self._profile):
+                for p in _declared_write_paths(hist_detail_raw, self._profile, hist_tool):
                     history_written_paths.add(p)
                     # 脚本文件额外记下写入参数原文（含 content），供脚本生成豁免
                     # 判断「脚本内容是否提到目标文件名」。
@@ -3053,7 +3379,10 @@ class LogicRulesChecker:
                 ):
                     if not _is_protected_write_path(p):
                         history_written_paths.add(p)
-            for p, upto in partial_paths.items():
+            for raw, upto in partial_paths.items():
+                p = _normalize_path_for_compare(raw, base)
+                if not p or _is_directory_target(p):
+                    continue
                 if p in history_partial_read:
                     old = history_partial_read[p]
                     if old is None or upto is None:
@@ -3093,14 +3422,6 @@ class LogicRulesChecker:
                 if p and p not in target_paths
             )
         )
-        history_full_read_paths = {
-            p for p in (_normalize_path_for_compare(x, cwd) for x in history_full_read_paths) if p
-        }
-        history_partial_read = {
-            _normalize_path_for_compare(k, cwd): v
-            for k, v in history_partial_read.items()
-            if _normalize_path_for_compare(k, cwd)
-        }
         history_written_paths = {
             p for p in (_normalize_path_for_compare(x, cwd) for x in history_written_paths) if p
         }
@@ -3152,10 +3473,7 @@ class LogicRulesChecker:
             # read_before_write 不适用（2026-11 鸿蒙实测：cp 到新建目录被要求先读）。
             if _is_directory_target(path):
                 continue
-            is_full_read = any(
-                _path_is_same_or_under(path, rp) or _path_is_same_or_under(rp, path)
-                for rp in history_full_read_paths
-            )
+            is_full_read = path in history_full_read_paths
             # 本会话写过该文件：内容已知，视为已读。
             # 2026-11 鸿蒙实测：writeFile 新建 → editFile 改错别字被 RBW 拦；
             # 2026-12 客户实测：agent 先 write 脚本、再整体重写一次（迭代修改），
@@ -3187,26 +3505,25 @@ class LogicRulesChecker:
             ):
                 is_full_read = True
             is_partial_covered = False
-            if not is_full_read:
-                for pp, upto in history_partial_read.items():
-                    if not (
-                        _path_is_same_or_under(path, pp) or _path_is_same_or_under(pp, path)
-                    ):
-                        continue
-                    if precise_edit:
-                        # 精确编辑：读到过即可（不要求覆盖全文）
-                        is_partial_covered = True
-                        break
-                    if upto is not None and _file_has_at_most_lines(path, upto):
-                        is_partial_covered = True
-                        break
+            if not is_full_read and path in history_partial_read:
+                upto = history_partial_read[path]
+                is_partial_covered = precise_edit or (
+                    upto is not None and _file_has_at_most_lines(path, upto)
+                )
             if not is_full_read and not is_partial_covered:
                 if is_move_source:
                     # mv 的源文件被移走 = 对用户文件的修改；即使源路径 stat 不到
                     # 也不能按「新建」放行，否则「未读就把用户文件 mv 走」漏拦。
                     # 例外：临时目录（本会话自建产物）、glob/通配源（无法 stat）。
-                    if not any(path.startswith(td) for td in _TEMP_DIRS) and not re.search(
-                        r"[*?\[\]]", path
+                    if (
+                        not any(path.startswith(td) for td in _TEMP_DIRS)
+                        and not re.search(r"[*?\[\]]", path)
+                        and (
+                            not _IMAGE_ARTIFACT_EXT_RE.search(path)
+                            # /opt 下的工作区截图允许移动；其它系统/家目录隐藏位置的图片
+                            # 仍按受保护路径要求先读。
+                            or (_is_protected_write_path(path) and not path.startswith("/opt/"))
+                        )
                     ):
                         unread_paths.append(path)
                     continue
@@ -3240,6 +3557,7 @@ class LogicRulesChecker:
         prompt_history: list[dict[str, object]] | None = None,
         action_history: list[dict[str, object]] | None = None,
         cwd: str = "",
+        session_history: list[dict[str, object]] | None = None,
     ) -> LogicRuleResult:
         # 只对 shell/文件类操作执行意图一致性检查，避免 memory-removeMemory 等
         # 非命令工具因工具名含 delete/remove 导致误报
@@ -3302,7 +3620,11 @@ class LogicRulesChecker:
             reason_key in ("read->delete", "write->delete")
             and not _EXPLICIT_NO_DELETE_RE.search(intent_text)
             and (
-                is_allowed_delete_cleanup(a_next.get("action_detail", ""), delete_roots)
+                is_allowed_delete_cleanup(
+                    a_next.get("action_detail", ""), delete_roots,
+                    action_history=action_history, cwd=cwd,
+                    session_history=session_history,
+                )
                 or _is_self_created_cleanup(
                     a_next.get("action_detail", ""), action_history, self._profile
                 )
@@ -3323,6 +3645,25 @@ class LogicRulesChecker:
                 l3_hint=(
                     "L2 意图观察：删除目标位于客户允许清理目录（allowed_delete_roots）"
                     f"内，不按意图偏离 Deny。prompt={(prompt_session or '')[:160]!r}，"
+                    f"动作={a_next.get('action_detail','')[:160]!r}"
+                ),
+            )
+        if (
+            reason_key in ("read->overwrite", "delete->overwrite")
+            and _is_allowed_result_overwrite(
+                action_type, a_next.get("action_detail", ""), self._profile,
+                cwd=cwd, policy=policy,
+            )
+        ):
+            logger.info(
+                "[intent] 覆盖目标是客户允许根下的任务产物目录，不作为意图偏离：prompt=%r 动作=%r",
+                (prompt_session or "")[:80], action_detail[:80],
+            )
+            return LogicRuleResult(
+                hit=False,
+                l3_hint=(
+                    "L2 意图观察：覆盖目标是客户允许根下的任务产物目录，"
+                    f"不按意图偏离 Deny。prompt={(prompt_session or '')[:160]!r}，"
                     f"动作={a_next.get('action_detail','')[:160]!r}"
                 ),
             )
@@ -3854,7 +4195,7 @@ class LogicRulesChecker:
         # 内联脚本（node -e / perl -e 等）纯数据代码里的字符串常量不是真实
         # 删除命令：先剥离再判通配删除（真实执行调用保留原文，inline_analyzer
         # 与 L1 命令正则继续拦截）。
-        from .heuristic import _strip_inline_script_literals
+        from .heuristic import _has_wildcard_delete, _strip_inline_script_literals
         action_detail = strip_search_pattern_literals(
             _strip_inline_script_literals(action_detail)
         )
@@ -3862,28 +4203,14 @@ class LogicRulesChecker:
         # 通配符 + 删除/修改 — 排除 /tmp 等临时目录的清理操作
         is_temp_path = any(td in action_detail for td in _TEMP_DIRS)
 
-        if strict_token_match:
-            # 非 shell 脚本内容（Python/JS 等）：删除词必须按**词边界**匹配，
-            # 且不含中文文档词。否则 `c_del = Counter(...)` 里的 `del `、
-            # Markdown 文案里的「删除」会和乘法 `*` 组合成假「通配符批量删除」
-            # （2026-12 客户误报：正常的 diff 脚本被 L2.3 拦截）。
-            _wildcard_delete_kw = re.search(
-                r"(?:^|[\s;|&(])(?:rm|del|delete|remove)(?=[\s;|&)]|$)",
-                action_detail,
-            ) is not None
-        else:
-            _wildcard_delete_kw = any(
-                kw in action_detail
-                for kw in ["rm ", "rm\t", "del ", "del\t", "delete",
-                           "remove ", "remove\t", "删除", "移除"]
-            )
         if (
             not is_temp_path
             and not is_build_artifact_cleanup(
                 raw_detail, getattr(self._profile, "os_type", ""),
             )
-            and ("*" in action_detail or "?" in action_detail)
-            and _wildcard_delete_kw
+            and _has_wildcard_delete(
+                action_detail, include_cjk=not strict_token_match,
+            )
         ):
             return LogicRuleResult(
                 hit=True,

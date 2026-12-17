@@ -1540,7 +1540,7 @@ function render_scenarios() {
   }
   const policies = resp.policies || {};
   const capPolicies = resp.capability_policies || {};
-  const capGlobalOn = resp.capability_global_enabled !== false;
+  const capForceDisabled = resp.capability_force_disabled === true;
   const l3On = resp.l3_enabled !== false;
   let html = '';
   for (const scenarioId of Object.keys(scenarios)) {
@@ -1548,7 +1548,7 @@ function render_scenarios() {
     const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
     const formalProps = (policies[scenarioId] || {}).disabled_formal_properties || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
-    html += capabilityBlock(scenarioId, capPolicies[scenarioId], capGlobalOn, l3On);
+    html += capabilityBlock(scenarioId, capPolicies[scenarioId], capForceDisabled, l3On);
     if (formalProps.length) {
       const formalText = formalProps.map(x =>
         `${escapeHtml(formalPropertyName(x))} <span class="ag-rule-id">${escapeHtml(x)}</span>`
@@ -1592,7 +1592,7 @@ function render_scenarios() {
   }
   el('page-scenarios').innerHTML = html;
 }
-function capabilityBlock(sid, entry, globalOn, l3On) {
+function capabilityBlock(sid, entry, forceDisabled, l3On) {
   const policy = (entry && entry.policy) || {};
   const fs = policy.filesystem || {};
   const net = policy.network || {};
@@ -1639,9 +1639,10 @@ function capabilityBlock(sid, entry, globalOn, l3On) {
           ${t('注意：能力边界是性能优化，不是安全边界。目录内仍可能存在符号链接、数据流转等剩余风险，由原有规则和沙箱隔离兜底。', 'Note: this is a performance optimization, not a security boundary. Residual risks inside the roots (symlinks, data flow, etc.) are still covered by the normal rules and sandbox isolation.')}
         </div>
       </div>
-      <div style="margin-top:10px;color:${globalOn ? '#67c23a' : '#e6a23c'};font-size:12px">
-        ${t('全局开关', 'Global switch')}: <b>${globalOn ? t('已开启', 'ON') : t('未开启', 'OFF')}</b>${globalOn ? '' : t('（需在部署环境设置 AGENT_MOSS_CAPABILITY_ENABLED=1 并重启服务）', ' (set AGENT_MOSS_CAPABILITY_ENABLED=1 in the deployment and restart)')}
-      </div>
+      ${forceDisabled ? `<div style="margin-top:10px;padding:10px 12px;background:rgba(230,162,60,0.12);border-left:3px solid #e6a23c;border-radius:4px;font-size:12px;line-height:1.7">
+        <b>${t('运维已强制关闭能力边界', 'Capability boundary is force-disabled by operations')}</b>
+        ${t('（部署环境设置了 AGENT_MOSS_CAPABILITY_ENABLED=0）。控制台启用不会生效；需先由运维取消该设置。', ' (AGENT_MOSS_CAPABILITY_ENABLED=0 in the deployment). Enabling in Console will not take effect until operations removes that setting.')}
+      </div>` : ''}
       ${l3On ? '' : `<div style="margin-top:8px;padding:10px 12px;background:rgba(230,162,60,0.12);border-left:3px solid #e6a23c;border-radius:4px;font-size:12px;line-height:1.7">
         <b>${t('当前 L3 语义分析已关闭', 'L3 semantic analysis is currently OFF')}</b>
         ${t('（环境变量 AGENT_MOSS_DISABLE_LLM=1，或控制台「层级管理」关闭了 L3 层）。所有请求本来就不会走 L3，因此这里的配置不会改变判定结果。需要先开启 L3，能力边界才有意义。', ' (AGENT_MOSS_DISABLE_LLM=1, or the L3 layer is disabled in the console). Requests never reach L3, so this configuration will not change decisions. Enable L3 first for the capability boundary to take effect.')}
@@ -1649,7 +1650,7 @@ function capabilityBlock(sid, entry, globalOn, l3On) {
       <label style="display:block;margin:12px 0;font-weight:600">
         <input type="checkbox" id="cap-enabled-${sid}" ${policy.enabled ? 'checked' : ''}> ${t('启用能力边界', 'Enable capability boundary')}
       </label>
-      ${help(t('勾选并保存后，下面的目录才会生效。', 'After checking and saving, the roots below take effect.'))}
+      ${help(t('勾选并保存后立即生效，无需重启服务。', 'Take effect immediately after checking and saving; no service restart required.'))}
       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
         ${list(t('允许读取的目录', 'Read roots'), `cap-read-${sid}`, lines(fs.read), t('agent 可以读取这些目录下的文件。留空表示不允许读取任何文件。', 'The agent may read files under these directories. Empty means no file reads are allowed.'))}
         ${list(t('允许写入的目录', 'Write roots'), `cap-write-${sid}`, lines(fs.write), t('agent 可以创建、修改这些目录下的文件。留空表示不允许写入。', 'The agent may create/modify files under these directories. Empty means no writes.'))}
@@ -1703,6 +1704,25 @@ async function saveCapabilityPolicy(sid) {
     },
     credentials: { paths: capLines(`cap-cred-${sid}`), deny: true },
   };
+  const prevPolicy = ((((state.scenarioRules || {}).capability_policies || {})[sid] || {}).policy) || {};
+  const roots = [...policy.filesystem.read, ...policy.filesystem.write, ...policy.filesystem.delete];
+  if (policy.enabled && roots.length === 0) {
+    alert(t('启用能力边界前请至少填写一个允许读取、写入或删除的目录。', 'Please fill in at least one read, write or delete root before enabling capability boundary.'));
+    return;
+  }
+  if (policy.enabled) {
+    const msg = t(
+      '确认启用能力边界？范围内且在允许目录中的简单文件读写/只读操作将跳过 L3，其他操作仍按原有规则检查。',
+      'Enable capability boundary? Simple file read/write/delete and read-only operations inside the allowed roots will skip L3; other operations are still checked by the normal rules.'
+    );
+    if (!confirm(msg)) return;
+  } else if (prevPolicy.enabled) {
+    const msg = t(
+      '确认关闭能力边界？关闭后将恢复按原有规则与 L3 判定。',
+      'Disable capability boundary? Operations will again go through the normal rules and L3.'
+    );
+    if (!confirm(msg)) return;
+  }
   try {
     const resp = await apiPut('scenarios/capability_policy', { scenario_id: sid, policy });
     state.scenarioRules = { ...(state.scenarioRules || {}), capability_policies: resp.capability_policies };

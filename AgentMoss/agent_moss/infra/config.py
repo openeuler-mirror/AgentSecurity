@@ -662,16 +662,24 @@ def is_brain_enabled() -> bool:
     return enable_value == "1"
 
 
-def is_capability_enabled() -> bool:
-    """判断是否启用能力边界（Capability Policy）提前放行。
+def is_capability_force_disabled() -> bool:
+    """运维兜底开关：显式强制关闭能力边界。
 
-    默认关闭，仅当显式设置 ``AGENT_MOSS_CAPABILITY_ENABLED=1``（env 或
-    agent_moss_settings.json）且场景配置了 ``capability_policy`` 时生效。
-    启用后只影响"能否跳过 L3"，不改变任何拦截行为。
+    能力边界的主开关是控制台场景策略里的 ``capability_policy.enabled``；
+    部署级 ``AGENT_MOSS_CAPABILITY_ENABLED`` 仅保留为运维兜底：
+    显式设为 ``0``/``false``/``off``/``no`` 时强制关闭；未设置或设为
+    ``1``/``true``/``on``/``yes`` 时不干预，由控制台场景开关决定。
+    cold / builtin 模式只认环境变量。
     """
-    if is_runtime_config_disabled():
-        return os.getenv("AGENT_MOSS_CAPABILITY_ENABLED") == "1"
-    return get_agent_moss_setting("AGENT_MOSS_CAPABILITY_ENABLED", "") == "1"
+    raw = os.getenv("AGENT_MOSS_CAPABILITY_ENABLED")
+    if raw is None or str(raw).strip() == "":
+        if is_runtime_config_disabled():
+            return False
+        raw = get_agent_moss_setting("AGENT_MOSS_CAPABILITY_ENABLED", "")
+    text = str(raw or "").strip().lower()
+    if not text or text in ("1", "true", "on", "yes"):
+        return False
+    return True
 
 
 def is_heuristic_enabled() -> bool:
