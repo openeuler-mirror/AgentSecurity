@@ -169,7 +169,7 @@ def _parse_segment(segment: str, cwd: str, targets: ActionTargets) -> str:
     elif head in _DELETE_COMMANDS:
         _add_command_paths(head, args, cwd, "delete", targets)
     elif head in _NETWORK_COMMANDS:
-        targets.network_targets.append(seg[:120])
+        targets.network_targets.append(seg)
     elif head in _PRIVILEGE_COMMANDS:
         targets.privilege_ops.append(head)
     elif head in _PERSISTENCE_COMMANDS:
