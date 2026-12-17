@@ -14,6 +14,7 @@ from .constants import (
     _SHELL_ACTIONS, _UNSAFE_TOKEN_RE, _WRITE_COMMANDS,
 )
 from .models import ActionTargets, PathIntent
+from .network import parse_network_command, split_words as _split_words
 
 # ---------------------------------------------------------------------------
 # 解析：action_type + action_detail → ActionTargets
@@ -170,6 +171,10 @@ def _parse_segment(segment: str, cwd: str, targets: ActionTargets) -> str:
         _add_command_paths(head, args, cwd, "delete", targets)
     elif head in _NETWORK_COMMANDS:
         targets.network_targets.append(seg)
+        parsed_network = parse_network_command(seg)
+        if parsed_network is not None:
+            for raw_path, intent in parsed_network.path_refs:
+                _append_path(raw_path, cwd, intent, targets)
     elif head in _PRIVILEGE_COMMANDS:
         targets.privilege_ops.append(head)
     elif head in _PERSISTENCE_COMMANDS:
@@ -489,32 +494,6 @@ def _extract_redirections(segment: str, cwd: str, targets: ActionTargets) -> Non
 def _operands(args: list[str]) -> list[str]:
     """去掉选项后的操作数（简化版：忽略以 ``-`` 开头的参数）。"""
     return [a for a in args if a and not a.startswith("-")]
-
-
-def _split_words(segment: str) -> list[str]:
-    """引号感知的简单分词（不处理转义，遇到未闭合引号返回原文）。"""
-    words: list[str] = []
-    buf: list[str] = []
-    quote = ""
-    for ch in segment:
-        if quote:
-            if ch == quote:
-                quote = ""
-            else:
-                buf.append(ch)
-        elif ch in ("'", '"'):
-            quote = ch
-        elif ch.isspace():
-            if buf:
-                words.append("".join(buf))
-                buf = []
-        else:
-            buf.append(ch)
-    if quote:
-        return [segment]
-    if buf:
-        words.append("".join(buf))
-    return words
 
 
 # ---------------------------------------------------------------------------
