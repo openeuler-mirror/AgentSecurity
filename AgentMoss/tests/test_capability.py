@@ -247,6 +247,9 @@ class TestCapabilityNetworkHosts:
         "ssh user@localhost",
         "nc 127.0.0.1 22",
         "scp /workspace/a user@[::1]:/tmp",
+        "wget http://127.0.0.1:9222/health",
+        "dig @127.0.0.1 example.com",
+        "curl http://127.0.0.1:9222/health" + " " * 130,
     ])
     def test_only_loopback_targets_allowed(self, cmd):
         assert _evaluate(cmd) is True
@@ -269,11 +272,16 @@ class TestCapabilityNetworkHosts:
         # 从文件读取目标或做端口转发：无法确认最终外联对象，不能走能力边界放行
         "wget -i /workspace/urls.txt http://127.0.0.1:9222/health",
         "wget --input-file=/workspace/urls.txt http://127.0.0.1:9222/health",
+        "wget --input-file /workspace/urls.txt http://127.0.0.1:9222/health",
         "dig -f /workspace/queries.txt @127.0.0.1",
+        "dig -f/workspace/queries.txt @127.0.0.1",
         "ssh -W evil.example.com:80 user@127.0.0.1",
+        "ssh -Wevil.example.com:80 user@127.0.0.1",
         "ssh -L 8080:evil.example.com:80 user@127.0.0.1",
+        "ssh -L8080:evil.example.com:80 user@127.0.0.1",
         "ssh -R 8080:localhost:80 user@127.0.0.1",
         "ssh -D 8080 user@127.0.0.1",
+        "ssh -oProxyCommand=evil user@127.0.0.1",
     ])
     def test_non_loopback_or_lookalike_not_allowed(self, cmd):
         assert _evaluate(cmd) is False
