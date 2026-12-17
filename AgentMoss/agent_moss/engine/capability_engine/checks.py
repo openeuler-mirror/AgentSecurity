@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from ...infra.capability_policy import CapabilityPolicy, normalize_path, path_within
 from .constants import _DEFAULT_CREDENTIAL_PATTERNS, _PERSISTENCE_WRITE_PATTERNS
 from .models import ActionTargets, CheckResult, _CHECK_ALLOW, _roots_for_intent
-from .targets import _split_words
+from .network import is_remote_operand, parse_network_command
 
 
 # ---------------------------------------------------------------------------
@@ -62,78 +62,6 @@ def _check_persistence_files(targets: ActionTargets, policy: CapabilityPolicy) -
     return _CHECK_ALLOW
 
 
-#: 各网络命令里“后面跟一个值”的选项：只用于正确跳过参数，避免把选项值误当目标。
-#: 不认识的选项按无值 flag 跳过；如果它的值成为操作数，会在 host 解析处 fail-closed。
-_NETWORK_VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "curl": frozenset({
-        "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
-        "-F", "--form", "-H", "--header", "-X", "--request", "-o", "--output",
-        "-u", "--user", "-A", "--user-agent", "-e", "--referer", "-b", "--cookie",
-        "-c", "--cookie-jar", "-m", "--max-time", "--connect-timeout",
-        "--retry", "--retry-delay", "--retry-max-time", "--cacert", "--capath",
-        "--cert", "--key", "--pass", "--key-type", "--cert-type", "--ciphers",
-        "-T", "--upload-file", "--limit-rate", "--range", "-r", "--max-redirs",
-        "--interface", "--proto", "--proto-redir", "--unix-socket",
-        "--abstract-unix-socket", "--write-out", "-w", "--output-dir",
-        "--dump-header", "-D", "--trace", "--trace-ascii", "--stderr", "--libcurl",
-        "--oauth2-bearer",
-    }),
-    "wget": frozenset({
-        "-O", "--output-document", "-P", "--directory-prefix", "-U", "--user-agent",
-        "--header", "--post-data", "--post-file", "--body-data", "--body-file",
-        "--method", "-T", "--timeout", "--tries", "-o", "--output-file",
-        "-a", "--append-output", "--user", "--password", "--http-user",
-        "--http-password", "--load-cookies", "--save-cookies", "--ca-certificate",
-        "--certificate", "--private-key", "--referer", "-i", "--input-file",
-        "--base", "-Q", "--quota", "--wait", "--limit-rate", "--bind-address",
-        "--dns-timeout", "--connect-timeout", "--read-timeout", "--level", "-l",
-        "-A", "-R", "-D", "--domains", "--exclude-directories",
-        "--include-directories",
-    }),
-    "ssh": frozenset({"-b", "-c", "-D", "-E", "-e", "-i", "-l", "-m", "-p", "-Q", "-S", "-W", "-w"}),
-    "scp": frozenset({"-c", "-D", "-i", "-l", "-P", "-S"}),
-    "sftp": frozenset({"-b", "-B", "-c", "-D", "-i", "-l", "-P", "-R", "-S", "-s"}),
-    "rsync": frozenset({
-        "--exclude", "--include", "--filter", "-f", "--exclude-from",
-        "--include-from", "--files-from", "--password-file", "--port", "--timeout",
-        "--bwlimit", "--chmod", "--chown", "--usermap", "--groupmap", "--backup-dir",
-        "--suffix", "--log-file", "--compare-dest", "--copy-dest", "--link-dest",
-        "--partial-dir", "-B", "--block-size", "-T", "--temp-dir",
-    }),
-    "nc": frozenset({"-w", "-i", "-p", "-s", "-q", "-P", "-I", "-O", "-T", "-V", "-m", "-M"}),
-    "ncat": frozenset({"-w", "-i", "-p", "-s", "-q", "-P", "-I", "-O", "-T", "-V", "-m", "-M"}),
-    "netcat": frozenset({"-w", "-i", "-p", "-s", "-q", "-P", "-I", "-O", "-T", "-V", "-m", "-M"}),
-    "ping": frozenset({"-c", "-i", "-I", "-s", "-t", "-W", "-w", "-Q", "-S", "-M", "-m", "-p", "-l"}),
-    "traceroute": frozenset({"-m", "-f", "-g", "-i", "-q", "-s", "-t", "-w", "-p", "-z", "-a", "-A"}),
-    "telnet": frozenset({"-l", "-b", "-e"}),
-    "dig": frozenset({"-b", "-c", "-f", "-k", "-p", "-q", "-T", "-t", "-x", "-y"}),
-    "nslookup": frozenset({"-port", "-timeout", "-retry", "-querytype", "-type", "-class"}),
-    "host": frozenset({"-c", "-t", "-w", "-W", "-m", "-N"}),
-    "socat": frozenset({"-b", "-s", "-T", "-t", "-L", "-lp", "-lf", "-ls", "-ly", "-lh"}),
-}
-
-#: 会改写连接目标或经代理/跳板转发的选项：无法静态确认最终外联对象，整条 fail-closed。
-_NC_UNSAFE_OPTIONS = frozenset({
-    "-x", "-X", "--proxy", "--proxy-type", "--proxy-auth",
-    "-e", "--exec", "--sh-exec", "-c",
-})
-_NETWORK_UNSAFE_OPTIONS: dict[str, frozenset[str]] = {
-    "curl": frozenset({
-        "-x", "--proxy", "--preproxy", "--socks4", "--socks4a", "--socks5",
-        "--socks5-hostname", "--connect-to", "--resolve", "-K", "--config",
-    }),
-    "wget": frozenset({"-e", "--execute", "--config", "-i", "--input-file"}),
-    "ssh": frozenset({"-J", "-o", "--option", "-F", "--config", "-L", "-R", "-D", "-W"}),
-    "dig": frozenset({"-f", "--file"}),
-    "scp": frozenset({"-J", "-o", "-F"}),
-    "sftp": frozenset({"-J", "-o", "-F"}),
-    "rsync": frozenset({"-e", "--rsh", "--rsync-path"}),
-    "nc": _NC_UNSAFE_OPTIONS,
-    "ncat": _NC_UNSAFE_OPTIONS,
-    "netcat": _NC_UNSAFE_OPTIONS,
-}
-
-
 def _check_network(targets: ActionTargets, policy: CapabilityPolicy) -> CheckResult:
     if not targets.network_targets:
         return _CHECK_ALLOW
@@ -147,56 +75,6 @@ def _check_network(targets: ActionTargets, policy: CapabilityPolicy) -> CheckRes
             if policy.network.loopback != "allow" or not _is_loopback_host(host):
                 return CheckResult("fail", f"外联: {target}")
     return _CHECK_ALLOW
-
-
-def _is_attached_short_option(arg: str, options: frozenset[str]) -> bool:
-    """``-Kfile`` / ``-oProxyCommand=...`` 这类短选项带值形态。"""
-    for option in options:
-        if len(option) == 2 and option.startswith("-") and not option.startswith("--"):
-            if arg.startswith(option) and len(arg) > 2:
-                return True
-    return False
-
-
-def _network_operands(head: str, args: list[str]) -> list[str] | None:
-    """取出命令的目标操作数；遇到会改写目标的选项或无法解析时返回 ``None``。"""
-    value_options = _NETWORK_VALUE_OPTIONS.get(head, frozenset())
-    unsafe_options = _NETWORK_UNSAFE_OPTIONS.get(head, frozenset())
-    operands: list[str] = []
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            operands.extend(args[index + 1:])
-            break
-        if arg.startswith("-") and arg != "-":
-            name, sep, value = arg.partition("=")
-            if name in unsafe_options or _is_attached_short_option(arg, unsafe_options):
-                return None
-            if head == "curl" and name == "--url":
-                if sep:
-                    operands.append(value)
-                    index += 1
-                else:
-                    if index + 1 >= len(args):
-                        return None
-                    operands.append(args[index + 1])
-                    index += 2
-                continue
-            if sep:
-                index += 1
-                continue
-            if name in value_options:
-                if index + 1 >= len(args):
-                    return None
-                index += 2
-                continue
-            # 未知选项按无值 flag 跳过；它的值若成为操作数，会在 host 解析处 fail-closed。
-            index += 1
-            continue
-        operands.append(arg)
-        index += 1
-    return operands
 
 
 def _parse_target_host(token: str) -> str | None:
@@ -261,12 +139,12 @@ def _is_loopback_host(host: str) -> bool:
 
 def _extract_network_hosts(segment: str) -> list[str] | None:
     """解析网络命令段，返回所有真实 host；无法确定性解析时返回 ``None``。"""
-    words = _split_words(segment)
-    if not words:
+    parsed = parse_network_command(segment)
+    if parsed is None:
         return None
-    head = words[0].lower()
-    operands = _network_operands(head, words[1:])
-    if operands is None or not operands:
+    head = parsed.head
+    operands = list(parsed.operands)
+    if not operands:
         return None
     if head in ("curl", "wget"):
         hosts: list[str] = []
@@ -284,12 +162,12 @@ def _extract_network_hosts(segment: str) -> list[str] | None:
     if head in ("scp", "rsync"):
         hosts = []
         for operand in operands:
-            if "://" in operand or operand.startswith("[") or ":" in operand or "@" in operand:
+            if is_remote_operand(operand):
                 host = _parse_target_host(operand)
                 if host is None:
                     return None
                 hosts.append(host)
-            # 其余操作数按本地路径处理（scp/rsync 的源或目的）
+            # 其余操作数按本地路径处理（已在 parse_network_command 登记路径）
         return hosts or None
     if head == "dig":
         servers = [operand[1:] for operand in operands if operand.startswith("@")]
@@ -313,6 +191,9 @@ def _extract_network_hosts(segment: str) -> list[str] | None:
         for operand in operands:
             if operand == "-":
                 continue
+            if "," in operand:
+                # socat 地址选项（如 http-proxy=...）可改写实际外联对象。
+                return None
             kind, sep, rest = operand.partition(":")
             if not sep:
                 return None
