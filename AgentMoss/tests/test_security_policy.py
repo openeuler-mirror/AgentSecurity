@@ -121,6 +121,29 @@ def test_per_agent_token_binds_agent_id(monkeypatch):
     assert r.status_code == 200
 
 
+def test_per_agent_token_binds_review_agent_id(monkeypatch):
+    monkeypatch.setenv("AGENT_MOSS_AUTH_MODE", "auto")
+    monkeypatch.setenv("AGENT_MOSS_AGENT_TOKENS", "xiaoo=tok-x,opendesk=tok-o")
+    client = TestClient(create_app())
+    body = {"agent_id": "opendesk", "sessions": [
+        {"session_id": "s", "action_history": [
+            {"action_type": "bash", "action_detail": "echo x"}
+        ]}
+    ]}
+    # review 会 seed/读取指定 agent 的链状态，不能允许跨 agent 声明。
+    r = client.post("/api/v1/review", json=body,
+                    headers={"Authorization": "Bearer tok-x"})
+    assert r.status_code == 403
+    r = client.post("/api/v1/review", json={**body, "agent_id": "xiaoo"},
+                    headers={"Authorization": "Bearer tok-x"})
+    assert r.status_code == 200
+    # 省略 agent_id 时，per-agent token 应落到 token 绑定的 agent。
+    r = client.post("/api/v1/review", json={"sessions": body["sessions"]},
+                    headers={"Authorization": "Bearer tok-x"})
+    assert r.status_code == 200
+    assert r.json()["agent_id"] == "xiaoo"
+
+
 def test_principal_hash_not_plaintext():
     h = sp.principal_hash("agent:xiaoo")
     assert h and "xiaoo" not in h and len(h) == 12
