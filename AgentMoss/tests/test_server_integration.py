@@ -90,12 +90,18 @@ class _Server:
 @contextlib.contextmanager
 def _running_server(data_dir: Path, extra_env: dict[str, str] | None = None):
     data_dir.mkdir(parents=True, exist_ok=True)
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = (
+        f"{REPO_ROOT}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(REPO_ROOT)
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_MOSS_")}
     env.update(
         {
             "AGENT_MOSS_DATA_DIR": str(data_dir),
             "AGENT_MOSS_DISABLE_LLM": "1",
-            "PYTHONPATH": str(REPO_ROOT),
+            "PYTHONPATH": pythonpath,
         }
     )
     if extra_env:
