@@ -173,3 +173,17 @@ print(json.dumps({{'decision': r['decision'], 'degraded': r.get('degraded', [])}
     payload = json.loads(out.stdout.strip().splitlines()[-1])
     assert payload["decision"] == "Allow"
     assert any("script_content_unavailable" in x for x in payload["degraded"])
+
+
+def test_env_raised_limit_still_rejects_script_above_new_limit(tmp_path):
+    """上限设为 8MB 后，9MB 脚本仍按「无法静态分析」拒绝（不因放宽而放行）。"""
+    script = tmp_path / "nine.sh"
+    filler = "# filler " + "x" * 70 + "\n"
+    body = filler * ((9 * 1024 * 1024) // len(filler))
+    script.write_text("#!/bin/bash\n" + body + "rm -rf /\n", encoding="utf-8")
+    assert script.stat().st_size > 8 * 1024 * 1024
+    assert _decide(
+        f"bash {script}",
+        str(tmp_path),
+        {"AGENT_MOSS_SCRIPT_MAX_FILE_SIZE": str(8 * 1024 * 1024)},
+    ) == "Deny"
