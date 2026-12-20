@@ -1,0 +1,42 @@
+# 修改指南：改什么、改哪里
+
+先判断改动属于哪一类，再按对应位置修改；不要为了某个版本复制一套核心代码。
+
+| 我要修改 | 修改位置 | 配套动作 |
+|---|---|---|
+| 通用判定 / 引擎 / API / Console / CLI | `agent_moss/`（基线同时改 `ts/src/`） | 补一拦一放用例，重跑 parity 语料与双端测试 |
+| 某个 Agent 的定制规则（如 xiaoo / clawpartner） | `agent_moss/agents/<agent_id>/rules.json` | 在 `tests/cases/agent/` 补用例（含无 agent_id 对照），更新 `tests/test_agents_*` |
+| 通用场景规则（如 bank / cloud / endpoint） | `agent_moss/scenarios/<scenario_id>/rules.json` | 在 `tests/cases/scenario/<id>/` 补用例；需要时更新 `cases_exec/scenario_rules.py` |
+| 客户专属 bank 策略 | `overlays/customer-bank/agent_moss/scenarios/bank/rules.json` | 同步 `overlays/customer-bank/tests/`；**禁止改核心通用 bank 规则来凑客户口径** |
+| 某版本启用的 Agent / 场景或打包内容 | `profiles/<profile>.yaml` | 修改 `edition_scope` / `exclude` / `overlays` / `agent_gate.include`；跑 `build_profile.py` 验证输出 |
+| 新增版本（profile） | `profiles/<name>.yaml` | 更新 `profiles/README.md` 与 `RELEASE_PROFILES.md`；验证 `edition_scope.json` 与产物 |
+| 新增客户覆盖层 | `overlays/<name>/` | 在 profile 的 `overlays` 中引用；保持核心通用规则干净 |
+| 第三方 Agent 集成件 | `integrations/<name>/` | 保留许可证/NOTICE；按需在 profile 中控制是否排除 |
+| 性能套件 | `perf-kit/` | 更新说明；不影响核心判定 |
+| AgentGate | 基线 `AgentGate` 仓；openEuler 仓 `AgentGate/` 为投影（清单 `projection/openeuler-agentgate.yaml`，v1 打包覆盖在 `overlays/openeuler-agentgate/`） | 修改后同步投影并跑 AgentGate 测试 |
+| 版本号 / openEuler 制品 | 基线版本文件 → openEuler 源码仓版本文件 → 制品仓 spec/changelog | 沿用现有版本同步与制品提交流程 |
+
+## 常用验证命令
+
+```bash
+# 基线 Python 全量（禁 LLM）
+AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH="$PWD" python3 -m pytest tests -q
+
+# 基线 TS 全量
+cd ts && AGENT_MOSS_DISABLE_LLM=1 npx vitest run
+
+# 按 profile 生成交付树
+python3 scripts/build_profile.py --repo . \
+  --profile customer-bank-agent-server --overlay-root /path/to/overlays \
+  --output /tmp/agentmoss-staging
+
+# 在交付树里跑测试（先 cd 到 staging/AgentMoss）
+AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH="$PWD" python3 -m pytest tests -q
+```
+
+## 边界规则
+
+1. **核心与客户策略分离**：核心 `scenarios/bank/rules.json` 不带 `policy`；客户策略只放覆盖层。
+2. **公开仓不携带客户专属内容**：客户 bank 规则与客户专属用例不进 openEuler 公开仓。
+3. **测试跟功能走**：新增功能/规则必须补测试；场景专属测试放对应 `tests/cases/agent/`、`tests/cases/scenario/<id>/` 或覆盖层。
+4. **改规则先看原则**：判定逻辑改动先读 `docs/process/DECISION_PRINCIPLES.md`，并同步 Python + TS。

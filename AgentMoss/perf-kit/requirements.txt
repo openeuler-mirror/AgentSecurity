@@ -1,0 +1,3 @@
+httpx>=0.24
+# 其余依赖由 agent-moss 自身提供（pyyaml/pydantic/fastapi/uvicorn 等）。
+# 纯引擎压测（bench_inproc.py）只需要已安装的 agent-moss。

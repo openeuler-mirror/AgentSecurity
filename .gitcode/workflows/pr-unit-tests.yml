@@ -10,6 +10,9 @@ on:
       - master
     paths:
       - 'AgentMoss/**'
+      - 'AgentGate/**'
+      - 'profiles/**'
+      - 'scripts/**'
       - 'ci/run_tests.sh'
       - '.gitcode/workflows/pr-unit-tests.yml'
   pull_request_comment:
@@ -59,7 +62,7 @@ jobs:
           remove_labels: ci_failed,ci_successful
 
   unit-tests:
-    name: AgentMoss unit tests
+    name: AgentMoss and AgentGate unit tests
     runs-on: [ubuntu-latest, x64, small]
     timeout-minutes: 30
     permissions:
@@ -77,7 +80,7 @@ jobs:
           set -euo pipefail
           python3 --version
           python3 -m pip install --target "$PWD/.ci-deps" \
-            -r AgentMoss/requirements.txt pytest
+            -r AgentMoss/requirements.txt pytest psutil loguru pytest-asyncio
 
       - name: Run unit tests
         run: |
@@ -101,7 +104,7 @@ jobs:
             summary="未能提取失败摘要，请查看流水线运行日志。"
           fi
           {
-            echo "### AgentMoss CI 失败"
+            echo "### AgentMoss / AgentGate CI 失败"
             echo '```'
             echo "$summary"
             echo '```'

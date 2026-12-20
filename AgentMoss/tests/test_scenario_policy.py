@@ -165,7 +165,7 @@ def test_console_scenario_policy_exposes_formal_properties():
 
     policies = _scenario_policies(["bank"])
     # 基线核心的通用 bank 规则不含客户 formal policy（客户版在
-    # editions/boostkit，投影到场景仓后才生效）；基线只验证结构可读。
+    # overlays/customer-bank，投影到场景仓后才生效）；基线只验证结构可读。
     if "bank" not in policies or "disabled_formal_properties" not in policies["bank"]:
         pytest.skip("核心 bank 规则无客户 formal policy；场景仓投影后执行")
     assert "no-exfil-after-credential" in policies["bank"]["disabled_formal_properties"]

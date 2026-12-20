@@ -325,7 +325,7 @@ def test_task_constraint_reclassification_only_for_write_actions():
 
 def test_bank_policy_allows_policy_violation_and_keeps_ask():
     ext = get_scenario_extensions("bank")
-    # 客户版 bank 规则（editions/boostkit）才存在并禁用 policy_violation；
+    # 客户版 bank 规则（overlays/customer-bank）才存在并禁用 policy_violation；
     # 基线核心是通用规则、openEuler 裁剪了 bank 场景，均跳过，
     # 避免把客户 policy 断言写进核心。
     if ext is None:
