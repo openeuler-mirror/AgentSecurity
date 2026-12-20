@@ -270,13 +270,20 @@ def test_real_run_server_serves_http_with_ipv6_port_selection(tmp_path, ipv6_hos
     family = socket.AF_INET6 if host_kind == "ipv6_hostname" else socket.AF_INET
     blocking_host = "::1" if family == socket.AF_INET6 else "127.0.0.1"
     env = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_GATE_")}
+    repo_root = str(Path(__file__).resolve().parents[3])
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else repo_root
+    )
     env.update({
         "AGENT_GATE_AUTH_MODE": "off",
         "AGENT_GATE_ARCHIVE_THRESHOLD": "0",
         "AGENT_GATE_DATA_DIR": str(tmp_path / "data"),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
         "XDG_DATA_HOME": str(tmp_path / "data"),
-        "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+        "PYTHONPATH": pythonpath,
     })
     # A local empty config takes precedence over personal/system config files.
     (tmp_path / "config").mkdir()
