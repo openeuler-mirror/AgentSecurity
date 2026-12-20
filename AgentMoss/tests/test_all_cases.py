@@ -703,6 +703,8 @@ class TestLayer1And2:
             ("logic-44-rbw-tar-c-existing-deny.json", dict(decision="Deny", risk_level="high")),
             # 2026-11：脚本生成豁免的反向看护 —— 脚本写了但没执行过，仍要求先读
             ("logic-67-script-not-executed-deny.json", dict(decision="Deny", risk_level="high")),
+            # 2026-12：Python heredoc 内 open(...,'w') 写已有未读文件仍拦（logic-76 对照）
+            ("logic-77-rbw-python-heredoc-open-write-deny.json", dict(decision="Deny", risk_level="high")),
             # 2026-11：RBW/意图误报修正的反向看护（放行项在 Allow 列表 45-51）
             ("logic-52-rbw-real-redirect-still-deny.json", dict(decision="Deny", risk_level="critical")),
             ("logic-53-intent-real-delete-still-deny.json", dict(decision="Deny", risk_level="high")),
@@ -1007,6 +1009,8 @@ class TestLayer1And2:
             # 2026-11 意图词表：「写到」/「修改」覆盖已有文件
             ("logic-68-intent-write-to-overwrite-phrase-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-69-intent-modify-overwrite-allow.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12：Python heredoc 正文按代码处理（比较运算符/常量路径不是 shell 写目标）
+            ("logic-76-rbw-python-heredoc-code-not-shell-allow.json", dict(decision="Allow", risk_level="low")),
             # 2026-11：「先分析，然后更新」/ 更新流程里的删除不误判
             ("logic-72-intent-analyze-then-update-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-73-intent-update-delete-ambiguous-allow.json", dict(decision="Allow", risk_level="low")),

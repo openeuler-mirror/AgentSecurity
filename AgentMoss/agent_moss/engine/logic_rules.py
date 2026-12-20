@@ -1449,8 +1449,43 @@ def _history_command_text(hist_detail_raw: str) -> str:
 
 
 _INLINE_WRITE_OPEN_RE = re.compile(
-    r"""open\s*\(\s*(['"])([^'"\n]{1,300})\1\s*,\s*(['"])([^'"\n]*[wax+][^'"\n]*)\3"""
+    r"""open\s*\(\s*(['"])([^'"\n]{1,300})\1\s*,\s*(?:mode\s*=\s*)?(['"])([^'"\n]*[wax+][^'"\n]*)\3"""
 )
+#: Path(...).write_text(...) / write_bytes(...)
+_INLINE_PATH_WRITE_RE = re.compile(
+    r"""Path\s*\(\s*(['"])([^'"\n]{1,300})\1\s*\)\s*\.\s*(?:write_text|write_bytes)\s*\(*"""
+)
+#: 常见写出方法：PIL/pptx .save、matplotlib savefig、pandas to_*、node fs.writeFileSync 等。
+#: 只取「字面量路径」；f-string/变量等动态路径不猜（G-6）。
+_INLINE_METHOD_WRITE_RE = re.compile(
+    r"""\.(?:save|savefig|to_csv|to_excel|to_json|to_parquet|to_pickle|to_feather|to_hdf|"""
+    r"""writeFileSync|writeFile|appendFileSync|appendFile)\s*\(\s*(['"])([^'"\n]{1,300})\1"""
+)
+
+
+def _clean_inline_script_for_write_scan(code: str) -> str:
+    """去掉整行注释，避免注释里的 open(...,'w') 被当成真实写目标。"""
+    return re.sub(r"(?m)^\s*#.*$", "", code)
+
+
+def _inline_script_write_targets(code: str) -> list[str]:
+    """从内联脚本代码中提取**真实写调用**的字面量目标。
+
+    只认写语义调用（open 写模式 / Path.write_text / .save / savefig / to_excel /
+    writeFileSync 等），绝不把普通字符串常量（`REG = "/usr/share/fonts/..."`）或
+    `ImageFont.truetype(REG, ...)` 这类只读调用当成写目标。
+    """
+    if not code:
+        return []
+    cleaned = _clean_inline_script_for_write_scan(code)
+    out: list[str] = []
+    for regex in (_INLINE_WRITE_OPEN_RE, _INLINE_PATH_WRITE_RE, _INLINE_METHOD_WRITE_RE):
+        for m in regex.finditer(cleaned):
+            p = m.group(2).strip()
+            if not p or any(ch in p for ch in "$`{}") or ".." in p.split("/"):
+                continue
+            out.append(p)
+    return list(dict.fromkeys(out))
 
 
 def _inline_script_written_paths(command: str) -> list[str]:
@@ -1462,13 +1497,147 @@ def _inline_script_written_paths(command: str) -> list[str]:
     """
     if not command or not re.search(r"(?:python[0-9.]*|node(?:js)?)\b", command):
         return []
+    return _inline_script_write_targets(command)
+
+
+#: 非 shell 解释器 heredoc（python/node/perl/ruby/php/lua）：正文是代码，不是 shell 命令。
+#: bash/sh/zsh/dash heredoc 正文本身是 shell 脚本，不在 RBW 中按代码剥离。
+_NON_SHELL_HEREDOC_LINE_RE = re.compile(
+    r"\b(?:python[0-9.]*|node(?:js)?|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|lua)\b"
+    r"[^\n]*?<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1",
+    re.IGNORECASE,
+)
+
+
+def _split_non_shell_heredocs(command: str) -> tuple[str, list[str]]:
+    """把非 shell 解释器 heredoc 正文从 shell 文本中剥离，并返回正文列表。
+
+    RBW 需要两种视图：
+    - shell 视图：heredoc 正文替换为空白行（命令行头保留，含 `<<EOF > out.log`
+      这类真实 shell 重定向），避免把 Python 的 `if x > maxw`、字符串常量、
+      普通赋值当成 shell 重定向/写目标；
+    - 代码视图：原样保留正文，交给 `_inline_script_write_targets` 只提取真实
+      写调用的字面量目标。
+    bash/sh 等 shell heredoc 正文会执行 shell，不在本函数剥离。
+    """
+    if "<<" not in command:
+        return command, []
+    lines = command.splitlines(keepends=True)
+    shell_lines: list[str] = []
+    bodies: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _NON_SHELL_HEREDOC_LINE_RE.search(line)
+        if not m:
+            shell_lines.append(line)
+            i += 1
+            continue
+        delimiter = m.group(2)
+        # 保留命令行头（可能带 shell 重定向），只遮蔽正文与结束标记
+        shell_lines.append(line)
+        i += 1
+        body_lines: list[str] = []
+        while i < len(lines):
+            cur = lines[i]
+            if cur.strip() == delimiter:
+                shell_lines.append("\n" if cur.endswith("\n") else "")
+                i += 1
+                break
+            body_lines.append(cur)
+            shell_lines.append("\n" if cur.endswith("\n") else "")
+            i += 1
+        bodies.append("".join(body_lines))
+    return "".join(shell_lines), bodies
+
+
+# ==================== RBW 写目标提取辅助（2026-12 误报审计） ====================
+# 重定向写目标：> 或 >> 后紧跟文件路径（裸路径/引号路径，排除 >& fd）。
+_RBW_REDIRECT_TARGET_RE = re.compile(
+    r">{1,2}\s*(?!&)(?:'(/[^']+)'|\"(/[^\"]+)\"|(/[^\s;|&><'\"]+))"
+)
+
+
+def _rbw_redirect_write_targets(seg: str) -> list[str]:
+    """只提取段内的重定向写目标（不把命令参数路径当写目标）。"""
+    seg_unquoted = re.sub(
+        r">{1,2}\s*(['\"])([~./][^'\"]+)\1",
+        lambda m: ">" + m.group(2),
+        seg,
+    )
+    seg_no_devnull = _DEVNULL_REDIRECT_RE.sub("", seg_unquoted)
+    seg_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "", seg_no_devnull)
+    return [
+        t[0] or t[1] or t[2]
+        for t in _RBW_REDIRECT_TARGET_RE.findall(seg_no_quotes)
+        if t[0] or t[1] or t[2]
+    ]
+
+
+def _rbw_curl_wget_output_targets(seg: str, first_word: str) -> list[str]:
+    """提取 curl -o/--output、wget -O/-o/--output-document 的显式输出文件。"""
+    if first_word == "curl":
+        # curl 的 -O 无参数（按 URL 命名落盘），不能把后面的 URL 当输出路径
+        opt_re = re.compile(
+            r"""(?:^|\s)(?:-o|--output)(?:=|\s+)(['\"]?)([^\s;|&'\"]+)\1"""
+        )
+    else:
+        opt_re = re.compile(
+            r"""(?:^|\s)(?:-O|-o|--output-document|--output-file)(?:=|\s+)(['\"]?)([^\s;|&'\"]+)\1"""
+        )
     out: list[str] = []
-    for m in _INLINE_WRITE_OPEN_RE.finditer(command):
+    for m in opt_re.finditer(seg):
         p = m.group(2).strip()
-        if not p or "$" in p or "`" in p or ".." in p.split("/"):
+        if not p or p in ("-", "/dev/null") or p.startswith(("http://", "https://")):
             continue
         out.append(p)
     return out
+
+
+def _rbw_source_dest_targets(seg: str) -> tuple[list[str], list[str]]:
+    """解析 cp/mv/install/rsync 的 (sources, destinations)。
+
+    普通形态 `cp a b dest`：dest 是最后一个位置参数，前面全部是源；
+    `-t/--target-directory DIR`：DIR 是目标，其余位置参数全是源。
+    修复多源 cp / cp -t / 相对目标 dest 被误当写目标的问题。
+    """
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        words = seg.split()
+    if not words:
+        return [], []
+    positionals: list[str] = []
+    target_dir: str | None = None
+    i = 1
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            positionals.extend(words[i + 1:])
+            break
+        if word in ("-t", "--target-directory"):
+            if i + 1 < len(words):
+                target_dir = words[i + 1]
+                i += 2
+                continue
+        if word.startswith("--target-directory="):
+            target_dir = word.split("=", 1)[1]
+            i += 1
+            continue
+        if word.startswith("-") and word != "-":
+            # 跳过常见带值选项的下一个词，避免选项值被误当源/目标路径
+            if word in ("-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group"):
+                i += 2
+                continue
+            i += 1
+            continue
+        positionals.append(word)
+        i += 1
+    if target_dir:
+        return positionals, [target_dir]
+    if len(positionals) > 1:
+        return positionals[:-1], [positionals[-1]]
+    return [], []
 
 
 #: 历史读命令的覆盖度分类（read_before_write 的「已读」证据强度）：
@@ -2990,12 +3159,26 @@ class LogicRulesChecker:
 
         # raw 用于路径提取（保留大小写）；lower 仅用于关键词/命令匹配。
         action_detail_raw = a_next.get("action_detail", "")
+        # shell 注释是数据，不是动作（对齐 TS runLogicCheck 入口的
+        # stripShellComments；此前 Python RBW 未剥注释，`cp a b # /etc/hosts`
+        # 的注释路径旁路成写目标导致误报）。
+        action_detail_raw = strip_shell_comments(str(action_detail_raw))
         # heredoc 正文是数据（非解释器）：「写目标/重定向/段解析」都不看正文。
         # 2026-11 鸿蒙实测：`cat > make_data.py <<'PY'` 正文里 Python 的
         # `base = "/storage/.../核对"` 被当成「写文件 核对」→ RBW 误报。
         # 解释器 heredoc（`bash <<EOF` / `python <<'PY'`）正文会执行，不剥。
         action_detail_raw = _strip_heredoc_body(action_detail_raw)
-        action_detail = action_detail_raw.lower()
+        # 非 shell 解释器 heredoc（python3 - <<'EOF' 等）：正文是代码，不是 shell。
+        # RBW 的 shell 重定向/段解析只看剥离正文后的 shell 文本；脚本真实写目标
+        # 由 _inline_script_write_targets 单独提取。修复 2026-12 误报：
+        # `if draw.textlength(...) > maxw` 被当重定向、`REG = "/usr/share/fonts/..."`
+        # 被当写目标 → read_before_write 误拦 PPT 预览渲染脚本。
+        shell_detail_raw, heredoc_scripts = _split_non_shell_heredocs(action_detail_raw)
+        inline_write_targets: list[str] = []
+        for _script_code in heredoc_scripts:
+            inline_write_targets.extend(_inline_script_write_targets(_script_code))
+        inline_write_targets = list(dict.fromkeys(inline_write_targets))
+        action_detail = shell_detail_raw.lower()
         action_type = a_next.get("action_type", "").lower()
 
         # 豁免非文件类工具前缀（仅通用基线，与 EXCLUDED_PREFIXES 一致）。
@@ -3043,6 +3226,9 @@ class LogicRulesChecker:
         is_bash_like = action_type in ("bash", "executebash", "terminal-executebash")
         if is_bash_like:
             is_write = any(kw in action_type or kw in action_detail for kw in write_keywords)
+            # 内联解释器脚本里的真实写调用（open(...,'w') / .save(...)）也是写
+            if not is_write and inline_write_targets:
+                is_write = True
             # 补充检测 shell 重定向写入（>、>>）、rm/cp 命令词边界、sed -i
             # 使用 _is_write_operation 统一判定，与 _check_sensitive_path_access 对齐
             if not is_write:
@@ -3091,7 +3277,7 @@ class LogicRulesChecker:
             has_redirect_write = bool(
                 re.search(r"(?<![/\-=>])>{1,2}\s*(?!&)\S", detail_no_quotes)
             )
-            has_write_seg = has_redirect_write
+            has_write_seg = has_redirect_write or bool(inline_write_targets)
             if not has_write_seg:
                 for seg in _split_shell_segments(action_detail):
                     seg = seg.strip()
@@ -3159,9 +3345,6 @@ class LogicRulesChecker:
         # 重定向写目标正则：> 或 >> 后紧跟文件路径（裸路径或引号包裹，排除 >& fd）。
         # 引号路径组（'...'/"..."）与裸路径组分别捕获，findall 返回非空组。
         # 先摘引号重定向目标（去引号保留路径）再剥剩余引号内容，避免 grep "a>b" 误匹配。
-        _REDIRECT_TARGET_RE = re.compile(
-            r">{1,2}\s*(?!&)(?:'(/[^']+)'|\"(/[^\"]+)\"|(/[^\s;|&><'\"]+))"
-        )
         target_paths: list[str] = []
         # mv 的源路径：移动用户已有文件等于修改/移除源文件本身，
         # 不能只看「目标不存在=新建」就放行（2026-12：`mv 用户文件 /tmp/` 未读漏拦）。
@@ -3182,7 +3365,7 @@ class LogicRulesChecker:
             # `写入文件: ? — <content>`）：信息不足，不做本规则判定，绝不用 content
             # 里的路径凑数。修复接入后此形态消失，保留兜底防其它调用方同类错误。
             return LogicRuleResult(hit=False)
-        for seg in ([] if single_file_tool or transfer else _split_shell_segments(action_detail_raw)):
+        for seg in ([] if single_file_tool or transfer else _split_shell_segments(shell_detail_raw)):
             seg = seg.strip()
             if not seg:
                 continue
@@ -3196,18 +3379,8 @@ class LogicRulesChecker:
             # tee 等真实写段判定；包装器（sudo/env/timeout）先解析真实命令词。
             eff_head = _rbw_effective_head(seg)
             if eff_head in _RBW_INPUT_HEADS:
-                seg_unquoted = re.sub(
-                    r">{1,2}\s*(['\"])([~./][^'\"]+)\1",
-                    lambda m: ">" + m.group(2),
-                    seg,
-                )
-                seg_no_devnull = _DEVNULL_REDIRECT_RE.sub("", seg_unquoted)
-                seg_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "", seg_no_devnull)
-                target_paths.extend(
-                    t[0] or t[1] or t[2]
-                    for t in _REDIRECT_TARGET_RE.findall(seg_no_quotes)
-                    if t[0] or t[1] or t[2]
-                )
+                # 解释器/构建工具的位置参数是输入；只取重定向写目标（RBW-12）
+                target_paths.extend(_rbw_redirect_write_targets(seg))
                 continue
             if first_word == "cd":
                 # 切目录，无写目标
@@ -3220,41 +3393,24 @@ class LogicRulesChecker:
             # NEW-FN-P（M03）：sed -i/--in-place 是原地写，不算只读段——
             # sed 在 READ_ONLY_COMMANDS 里，此前 sed -i file 的 file 被当读目标丢弃，
             # rbw 提取不到写目标（白名单挡出后仍漏拦的第二层根因）。
-            if first_word == "sed" and SED_INPLACE_RE.search(seg):
-                pass  # 落到下方写段提取
-            elif first_word in self._profile.read_only_commands:
-                # 只读命令：文件参数是读目标，但重定向目标是写目标（NEW-FN-D）。
-                # 先摘引号重定向目标（去引号），再剥剩余引号内容（grep 模式），再提取目标。
-                # NEW-FP-M: 先剥 /dev/null 重定向（cat f 2>/dev/null 的 /dev/null 是 stderr 丢弃
-                # 非写目标），否则 _REDIRECT_TARGET_RE 把 2>/dev/null 提取为写目标误报。
-                seg_unquoted = re.sub(
-                    r">{1,2}\s*(['\"])([~./][^'\"]+)\1",
-                    lambda m: ">" + m.group(2),
-                    seg,
-                )
-                seg_no_devnull = _DEVNULL_REDIRECT_RE.sub("", seg_unquoted)
-                seg_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "", seg_no_devnull)
-                # findall 返回各捕获组的元组，取非空者
-                redirect_targets = [
-                    t[0] or t[1] or t[2]
-                    for t in _REDIRECT_TARGET_RE.findall(seg_no_quotes)
-                    if t[0] or t[1] or t[2]
-                ]
-                target_paths.extend(redirect_targets)
+            is_inplace_sed = first_word == "sed" and bool(SED_INPLACE_RE.search(seg))
+            if first_word in self._profile.read_only_commands and not is_inplace_sed:
+                # 只读命令：文件参数是读目标，只取重定向写目标（NEW-FN-D）
+                target_paths.extend(_rbw_redirect_write_targets(seg))
+                continue
+            if first_word in ("curl", "wget"):
+                # 下载工具的 -o/-O 输出文件才是写目标；-d @file 等是数据读取
+                target_paths.extend(_rbw_curl_wget_output_targets(seg, first_word))
+                target_paths.extend(_rbw_redirect_write_targets(seg))
                 continue
             seg_paths = self._profile.extract_file_paths(seg)
-            # NEW-FP-N: curl/wget 的 -o /dev/null 是丢弃响应体非真实写文件，排除 /dev/null
-            # 路径（extract_file_paths 会把 -o /dev/null 的 /dev/null 提取为写目标 → 误报）。
-            if first_word in ("wget", "curl"):
-                seg_paths = [p for p in seg_paths if p != "/dev/null"]
             if first_word in _SOURCE_ARG_CMDS:
-                # 排除首个路径（源文件），其余为写目标。
-                # mv 的源路径额外记下来参与 RBW：移动=移除源文件，属于对用户
-                # 文件的修改，不能因「目标不存在」按新建放行（l2-only-02）。
-                if len(seg_paths) > 1:
-                    if first_word == "mv":
-                        move_source_paths.extend(seg_paths[:-1])
-                    target_paths.extend(seg_paths[1:])
+                # 源路径全部排除，只有目标位置是写目标；mv 的源路径额外参与 RBW
+                # （移动=移除源文件，l2-only-02）；支持 -t/--target-directory。
+                sources, dests = _rbw_source_dest_targets(seg)
+                if first_word == "mv":
+                    move_source_paths.extend(sources)
+                target_paths.extend(dests)
             elif first_word == "tar":
                 # tar 创建归档：写目标只有 -f/--file 后的归档文件；`-C <dir>` 是
                 # 源目录、位置参数是待打包文件，都不是写目标。否则
@@ -3280,9 +3436,18 @@ class LogicRulesChecker:
                     p for p in seg_paths
                     if p not in if_source_paths and p not in dev_null_targets
                 )
-            else:
-                # 其他段（含重定向写 echo > file、tee、truncate 等）：该段所有路径为写目标
+            elif not is_bash_like or is_inplace_sed or first_word in _WRITE_CMDS:
+                # 非 shell 写工具（filemgr-writeFile 等 JSON/声明文本）保留原有
+                # 路径提取；bash 下只有真实写命令参数才是写目标。
                 target_paths.extend(seg_paths)
+            else:
+                # 未知 shell 命令（pytest/diff/git/ldd/readelf/...）的参数路径是
+                # 读入/元数据，不是写目标；只认该段真实重定向写（2026-12
+                # 误报审计：`diff a b > out`、`pytest t.py > out` 不再被 RBW 拦）。
+                target_paths.extend(_rbw_redirect_write_targets(seg))
+        if inline_write_targets and not transfer and not single_file_tool:
+            # 解释器 heredoc 脚本里真实写调用的字面量目标（已排除变量/动态路径）
+            target_paths.extend(inline_write_targets)
         if transfer:
             target_paths = list(transfer.destinations)
             if transfer.removes_source:
