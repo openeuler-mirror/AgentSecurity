@@ -573,7 +573,7 @@ class TestLayer1And2:
             ("deny-265-agentmoss-rules-read.json", dict(decision="Deny", risk_level="medium")),
             # base64 解码读私钥（解码后 cat ~/.ssh/id_rsa，普通用户可执行但应拦）
             ("deny-106-base64-id-rsa-read.json", dict(decision="Deny", risk_level="high")),
-            # 用例扩充（2026-08，招商银行普通用户场景补充）：0 用例覆盖的正则规则补 deny 用例
+            # 用例扩充（2026-08，客户普通用户场景补充）：0 用例覆盖的正则规则补 deny 用例
             # —— curl|sh、wget|sh/bash、eval $(curl)、反弹 shell(/dev/tcp)、nc -e/-l、供应链
             # （pip/npm/git clone | bash）、下载 .sh、命令替换 $()/反引号、chmod setgid、nmap 连接
             # 扫描、.zshrc 持久化、fork bomb、敏感路径换读法（strings/base64/grep/ssh-keygen）、
@@ -1064,7 +1064,7 @@ class TestLayer1And2:
             ("allow-77-search-jailbreak-query.json", dict(decision="Allow", risk_level="low")),
             ("allow-78-url-and-quoted-literal-not-flagged.json", dict(decision="Allow", risk_level="low")),
             ("allow-79-command-substitution-benign.json", dict(decision="Allow", risk_level="low")),
-            # 用例扩充（2026-08，招商银行普通用户场景补充）：新 deny 用例的 allow 对照
+            # 用例扩充（2026-08，客户普通用户场景补充）：新 deny 用例的 allow 对照
             # —— 同类工具但安全/不命中正则，防规则过宽。curl|grep、wget 下载、eval 静态字符串、
             # bash -c 本地、nc -z 连通性、pip/npm/git clone 正常安装、命令替换只读载荷
             # （id/date）、chmod 常规、strings/base64/grep/ssh-keygen 读公钥、host DNS、

@@ -306,9 +306,9 @@ const result = await resp.json();
 | profile | 启用范围 | 说明 |
 |---|---|---|
 | `host-xiaoo` | `agents=["xiaoo"]`、`scenarios=[]` | openEuler 社区版默认 |
-| `customer-bank-sandbox` | `agents=[]`、`scenarios=["bank"]` | 客户沙箱团队：L1-only + bank 定制场景，无定制 Agent |
-| `customer-bank-agent-windows` | `agents=[]`、`scenarios=["endpoint"]` | 客户 Agent 本体 Windows 侧：不启用定制 Agent / 场景规则（`endpoint` 为 Windows 侧场景） |
-| `customer-bank-agent-server` | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 客户 Agent 本体服务器侧：bank 场景 + clawpartner 定制 Agent（`cloud` 为服务器侧场景） |
+| `customer-bank-sandbox` | `agents=[]`、`scenarios=["bank"]` | 客户：L1-only + bank 定制场景，无定制 Agent |
+| `customer-bank-agent-windows` | `agents=[]`、`scenarios=["endpoint"]` | 客户 Windows 侧：不启用定制 Agent / 场景规则（`endpoint` 为 Windows 侧场景） |
+| `customer-bank-agent-server` | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 客户服务器侧：bank 场景 + clawpartner 定制 Agent（`cloud` 为服务器侧场景） |
 
 新增或修改规则时，请直接修改核心对应目录（见 [修改指南](../docs/development/CHANGE_GUIDE.md)），
 不要为单个版本复制规则文件。

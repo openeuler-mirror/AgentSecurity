@@ -1,5 +1,5 @@
 name: customer-bank-sandbox
-description: 客户沙箱团队 L1-only 交付：只启用 bank 场景，含客户 bank 策略覆盖层
+description: 客户 L1-only 交付：只启用 bank 场景，含客户 bank 策略覆盖层
 edition_scope:
   agents: []
   scenarios: ["bank"]

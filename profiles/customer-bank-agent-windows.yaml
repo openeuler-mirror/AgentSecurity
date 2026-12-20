@@ -1,5 +1,5 @@
 name: customer-bank-agent-windows
-description: 客户 Agent 本体团队 Windows 侧（QwenPaw 二开）：完整能力，不启用定制 Agent / 定制场景规则；endpoint 为 Windows 侧场景
+description: 客户 Windows 侧（QwenPaw 二开）：完整能力，不启用定制 Agent / 定制场景规则；endpoint 为 Windows 侧场景
 edition_scope:
   agents: []
   scenarios: ["endpoint"]

@@ -33,8 +33,8 @@
 > 运行时范围由 `agent_moss/edition_scope.json` 控制：文件不存在 = 全量允许；
 > 存在时只允许其中的 `agents` / `scenarios`。交付时由 profile 生成该文件。
 >
-> 场景 id 业务含义：`bank` = 客户沙箱/bank 定制场景；`cloud` = 客户 Agent 本体服务器侧场景；
-> `endpoint` = 客户 Agent 本体 Windows 侧场景。
+> 场景 id 业务含义：`bank` = 客户沙箱/bank 定制场景；`cloud` = 客户服务器侧场景；
+> `endpoint` = 客户 Windows 侧场景。
 
 ## 3. 版本与差异层
 

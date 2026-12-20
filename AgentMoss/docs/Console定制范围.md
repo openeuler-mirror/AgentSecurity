@@ -16,9 +16,9 @@ AgentMoss 可以按 Agent 或部署场景加载附加规则。控制台的「场
 | profile | agents | scenarios | 说明 |
 |---|---|---|---|
 | `host-xiaoo` | `["xiaoo"]` | `[]` | openEuler 社区版，只启用 xiaoo 主机侧 Agent 规则 |
-| `customer-bank-sandbox` | `[]` | `["bank"]` | 客户沙箱团队：L1-only + bank 定制场景，无定制 Agent |
-| `customer-bank-agent-windows` | `[]` | `["endpoint"]` | 客户 Agent 本体团队 Windows 侧：不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景 |
-| `customer-bank-agent-server` | `["clawpartner"]` | `["bank","cloud"]` | 客户 Agent 本体团队服务器侧：启用 bank 定制场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景 |
+| `customer-bank-sandbox` | `[]` | `["bank"]` | 客户：L1-only + bank 定制场景，无定制 Agent |
+| `customer-bank-agent-windows` | `[]` | `["endpoint"]` | 客户 Windows 侧：不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景 |
+| `customer-bank-agent-server` | `["clawpartner"]` | `["bank","cloud"]` | 客户服务器侧：启用 bank 定制场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景 |
 
 其中 `bank` 提供预置规则，`cloud` 和 `endpoint` 提供可编辑的场景（对应服务器侧与 Windows 侧）。按部署需要设置 `AGENT_MOSS_SCENARIO`，启用的名称须在该版本 `edition_scope.json` 的允许范围内。
 

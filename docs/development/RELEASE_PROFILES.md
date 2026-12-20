@@ -13,11 +13,11 @@
 | profile | edition_scope | AgentGate | overlay | 用途 |
 |---|---|---|---|---|
 | `host-xiaoo` | `agents=["xiaoo"]`、`scenarios=[]` | 否 | 无 | openEuler 社区版 |
-| `customer-bank-sandbox` | `agents=[]`、`scenarios=["bank"]` | 否 | `customer-bank` | 客户沙箱团队：L1-only + bank 定制场景，无定制 Agent |
-| `customer-bank-agent-windows` | `agents=[]`、`scenarios=["endpoint"]` | 是 | 无 | 客户 Agent 本体团队 Windows 侧：完整能力，不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景，接入件 `qwenpaw-plugin` |
-| `customer-bank-agent-server` | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 是 | `customer-bank` | 客户 Agent 本体团队服务器侧：启用 bank 场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景；含 AgentGate |
+| `customer-bank-sandbox` | `agents=[]`、`scenarios=["bank"]` | 否 | `customer-bank` | 客户：L1-only + bank 定制场景，无定制 Agent |
+| `customer-bank-agent-windows` | `agents=[]`、`scenarios=["endpoint"]` | 是 | 无 | 客户 Windows 侧：完整能力，不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景，接入件 `qwenpaw-plugin` |
+| `customer-bank-agent-server` | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 是 | `customer-bank` | 客户服务器侧：启用 bank 场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景；含 AgentGate |
 
-场景 id：`bank` 为客户 bank 定制场景；`cloud` 为客户 Agent 本体服务器侧场景；`endpoint` 为客户 Agent 本体 Windows 侧场景。
+场景 id：`bank` 为客户 bank 定制场景；`cloud` 为客户服务器侧场景；`endpoint` 为客户 Windows 侧场景。
 
 `customer-bank` 覆盖层包含客户 bank 策略规则和客户专属测试，存放在私有位置，构建需要 bank 场景的
 客户版本（`customer-bank-sandbox`、`customer-bank-agent-server`）时通过 `--overlay-root` 传入；

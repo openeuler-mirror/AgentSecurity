@@ -28,7 +28,7 @@ curl -sS http://127.0.0.1:9100/api/v1/analyze \
 
 ## 3. 接入方式
 
-Agent 本体只需要在**每次工具调用前**调用：
+客户只需要在**每次工具调用前**调用：
 
 ```
 POST /api/v1/analyze
