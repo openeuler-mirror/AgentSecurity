@@ -19,33 +19,14 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
-[project.optional-dependencies]
-deepagents-aio = [
-    "deepagents>=0.7.32,<0.8",
-    "langchain>=1.4.7,<2",
-    "langchain-core>=1.7.1,<2",
-    "langgraph>=1.2.18,<2",
-    "httpx>=0.28.1,<1",
-    "agent-sandbox>=0.0.30,<0.1",
-]
 
 [project.scripts]
 agent-moss = "agent_moss.cli:main"
 
 [tool.setuptools]
 include-package-data = true
-license-files = [
-    "LICENSE",
-    "integrations/deepagents-plugin/LICENSES/*.txt",
-    "integrations/deepagents-plugin/THIRD_PARTY_NOTICES.md",
-]
-
-[tool.setuptools.package-dir]
-agentmoss_deepagents = "integrations/deepagents-plugin/src/agentmoss_deepagents"
-
 [tool.setuptools.packages.find]
-where = [".", "integrations/deepagents-plugin/src"]
-include = ["agent_moss*", "agentmoss_deepagents*"]
+include = ["agent_moss*"]
 # 测试用例不进交付物（2026-10 事故：wheel 混入 36 个测试文件）。顶层 tests/
 # 不是包，但包内若出现 agent_moss/tests 会被 include 通配收进来，这里兜底排除。
 exclude = ["agent_moss.tests*"]

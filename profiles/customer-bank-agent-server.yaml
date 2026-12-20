@@ -1,5 +1,5 @@
 name: customer-bank-agent-server
-description: 客户 Agent 本体团队服务器侧（DeepAgents 二开）：启用 clawpartner 定制 Agent 与 bank/cloud 场景（cloud 为服务器侧场景），含 AgentGate 与服务器侧集成
+description: 客户 Agent 本体团队服务器侧（clawpartner）：启用 clawpartner 定制 Agent 与 bank/cloud 场景（cloud 为服务器侧场景），含 AgentGate
 edition_scope:
   agents: ["clawpartner"]
   scenarios: ["bank", "cloud"]

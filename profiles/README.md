@@ -15,7 +15,7 @@
 | `host-xiaoo.yaml` | openEuler 社区版 | `agents=["xiaoo"]`、`scenarios=[]` | 否 | 无 | 主机侧 xiaoO 使用 |
 | `customer-bank-sandbox.yaml` | 客户沙箱团队 L1-only 包 | `agents=[]`、`scenarios=["bank"]` | 否 | `customer-bank` | 只用 L1 + bank 定制场景，无定制 Agent |
 | `customer-bank-agent-windows.yaml` | 客户 Agent 本体团队 Windows 侧 | `agents=[]`、`scenarios=["endpoint"]` | 是 | 无 | QwenPaw 二开 agent；完整能力，不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景，接入件 `qwenpaw-plugin` |
-| `customer-bank-agent-server.yaml` | 客户 Agent 本体团队服务器侧 | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 是 | `customer-bank` | DeepAgents 二开 agent；启用 bank 场景 + clawpartner，`cloud` 为服务器侧场景；含 deepagents 等服务器侧集成 |
+| `customer-bank-agent-server.yaml` | 客户 Agent 本体团队服务器侧 | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 是 | `customer-bank` | 启用 bank 场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景；含 AgentGate |
 
 > 场景 id 含义：`bank` = 沙箱/客户 bank 定制场景；`cloud` = 客户 Agent 本体服务器侧；`endpoint` = 客户 Agent 本体 Windows 侧。
 
