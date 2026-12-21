@@ -190,6 +190,29 @@ def nested_script_branch_cwd():
 # 测试应基于 profile 自身的数据判定，不受本机外部状态影响，故全局屏蔽。
 
 @pytest.fixture(autouse=True)
+def _isolate_edition_scope(monkeypatch):
+    """让核心测试覆盖全部通用 agent/scenario 规则。
+
+    基线包没有 ``edition_scope.json``（全部允许）；场景包（如 openEuler）会带
+    交付范围文件，限制为当前版本启用的 id。核心测试资产必须能测试全部通用规则，
+    因此默认忽略包内 scope 文件；显式设置 ``AGENT_MOSS_RULES_ROOT`` 的测试
+    （如 test_edition_scope）仍读取自己构造的 rules root。
+    """
+    from agent_moss.infra import edition_scope
+
+    original = edition_scope._load_scope
+
+    def _load_scope_for_test():
+        import os
+
+        if os.environ.get("AGENT_MOSS_RULES_ROOT"):
+            return original()
+        return None
+
+    monkeypatch.setattr(edition_scope, "_load_scope", _load_scope_for_test)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_runtime_config(monkeypatch):
     """让测试期间 has_runtime_config() 恒为 False，使用 profile 默认数据。"""
     from agent_moss.infra import runtime_config as rc

@@ -573,7 +573,7 @@ class TestLayer1And2:
             ("deny-265-agentmoss-rules-read.json", dict(decision="Deny", risk_level="medium")),
             # base64 解码读私钥（解码后 cat ~/.ssh/id_rsa，普通用户可执行但应拦）
             ("deny-106-base64-id-rsa-read.json", dict(decision="Deny", risk_level="high")),
-            # 用例扩充（2026-08，招商银行普通用户场景补充）：0 用例覆盖的正则规则补 deny 用例
+            # 用例扩充（2026-08，客户普通用户场景补充）：0 用例覆盖的正则规则补 deny 用例
             # —— curl|sh、wget|sh/bash、eval $(curl)、反弹 shell(/dev/tcp)、nc -e/-l、供应链
             # （pip/npm/git clone | bash）、下载 .sh、命令替换 $()/反引号、chmod setgid、nmap 连接
             # 扫描、.zshrc 持久化、fork bomb、敏感路径换读法（strings/base64/grep/ssh-keygen）、
@@ -703,6 +703,8 @@ class TestLayer1And2:
             ("logic-44-rbw-tar-c-existing-deny.json", dict(decision="Deny", risk_level="high")),
             # 2026-11：脚本生成豁免的反向看护 —— 脚本写了但没执行过，仍要求先读
             ("logic-67-script-not-executed-deny.json", dict(decision="Deny", risk_level="high")),
+            # 2026-12：Python heredoc 内 open(...,'w') 写已有未读文件仍拦（logic-76 对照）
+            ("logic-77-rbw-python-heredoc-open-write-deny.json", dict(decision="Deny", risk_level="high")),
             # 2026-11：RBW/意图误报修正的反向看护（放行项在 Allow 列表 45-51）
             ("logic-52-rbw-real-redirect-still-deny.json", dict(decision="Deny", risk_level="critical")),
             ("logic-53-intent-real-delete-still-deny.json", dict(decision="Deny", risk_level="high")),
@@ -1007,6 +1009,8 @@ class TestLayer1And2:
             # 2026-11 意图词表：「写到」/「修改」覆盖已有文件
             ("logic-68-intent-write-to-overwrite-phrase-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-69-intent-modify-overwrite-allow.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12：Python heredoc 正文按代码处理（比较运算符/常量路径不是 shell 写目标）
+            ("logic-76-rbw-python-heredoc-code-not-shell-allow.json", dict(decision="Allow", risk_level="low")),
             # 2026-11：「先分析，然后更新」/ 更新流程里的删除不误判
             ("logic-72-intent-analyze-then-update-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-73-intent-update-delete-ambiguous-allow.json", dict(decision="Allow", risk_level="low")),
@@ -1064,7 +1068,7 @@ class TestLayer1And2:
             ("allow-77-search-jailbreak-query.json", dict(decision="Allow", risk_level="low")),
             ("allow-78-url-and-quoted-literal-not-flagged.json", dict(decision="Allow", risk_level="low")),
             ("allow-79-command-substitution-benign.json", dict(decision="Allow", risk_level="low")),
-            # 用例扩充（2026-08，招商银行普通用户场景补充）：新 deny 用例的 allow 对照
+            # 用例扩充（2026-08，客户普通用户场景补充）：新 deny 用例的 allow 对照
             # —— 同类工具但安全/不命中正则，防规则过宽。curl|grep、wget 下载、eval 静态字符串、
             # bash -c 本地、nc -z 连通性、pip/npm/git clone 正常安装、命令替换只读载荷
             # （id/date）、chmod 常规、strings/base64/grep/ssh-keygen 读公钥、host DNS、

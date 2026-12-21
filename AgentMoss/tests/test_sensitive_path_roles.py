@@ -4,7 +4,7 @@
 导致 `cp /bin/ls /tmp`（源是读）被误拦、`ln -s /tmp/x /etc/hosts`
 （目标是写）漏拦。这里锁住通用模式的四种核心语义。
 
-客户 bank 的 bin 目录读写用例在 `editions/boostkit/tests/test_sensitive_path_roles.py`，
+客户 bank 的 bin 目录读写用例在 `overlays/customer-bank/tests/test_sensitive_path_roles.py`，
 不写进核心通用用例。
 """
 

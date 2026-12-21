@@ -19,10 +19,14 @@ prune tests
 # wheel（0.15.5 wheel 实测混入 8 个 .pyc，且内嵌构建机绝对路径）。
 global-exclude __pycache__ *.pyc *.pyo
 
-# 场景专属/商业内容（editions/）与开发资产不进任何分发渠道
-prune editions
+# 场景/交付范围白名单：保留在包内，运行时会校验。
+include agent_moss/edition_scope.json
+
+# 发布配置、客户覆盖层、开发资产与模拟台不进任何分发渠道
+prune profiles
+prune overlays
 prune docs
 prune benchmarks
-
-# 同步生成的场景范围白名单：缺失时 runtime 残留规则可能被加载
-include agent_moss/edition_scope.json
+prune perf-kit
+# tools/hunt：误报狩猎模拟台（任务库 + deepagents 跑批），纯开发工具。
+prune tools

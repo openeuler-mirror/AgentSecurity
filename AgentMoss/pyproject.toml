@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-moss"
-version = "0.17.59"
+version = "0.17.61"
 description = "Multi-layer security analysis engine for AI agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,12 +19,12 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+
 [project.scripts]
 agent-moss = "agent_moss.cli:main"
 
 [tool.setuptools]
 include-package-data = true
-
 [tool.setuptools.packages.find]
 include = ["agent_moss*"]
 # 测试用例不进交付物（2026-10 事故：wheel 混入 36 个测试文件）。顶层 tests/

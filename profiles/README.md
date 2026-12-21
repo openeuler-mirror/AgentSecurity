@@ -1,0 +1,32 @@
+# 发布配置（Profiles）与覆盖层（Overlays）
+
+本目录描述**同一份共享核心如何产出不同交付版本**。
+
+- `profiles/*.yaml`：只放配置，不放代码。配置每个版本启用的 `agents` / `scenarios`、
+  是否包含 AgentGate、包含哪些覆盖层（overlay）以及需要排除的核心文件。
+- `overlays/<name>/`：需要叠加到某个发布配置上的差异内容。当前唯一覆盖层是
+  `overlays/customer-bank/`（客户 bank 规则与客户专属测试，不进入公开仓库；
+  公开的 openEuler 仓不包含 `overlays/`，构建客户版本时通过 `--overlay-root` 传入）。
+
+## 现有配置
+
+| profile | 对应版本 | edition_scope | AgentGate | overlay | 说明 |
+|---|---|---|---|---|---|
+| `host-xiaoo.yaml` | openEuler 社区版 | `agents=["xiaoo"]`、`scenarios=[]` | 否 | 无 | 主机侧 xiaoO 使用 |
+| `customer-bank-sandbox.yaml` | 客户 L1-only 包 | `agents=[]`、`scenarios=["bank"]` | 否 | `customer-bank` | 只用 L1 + bank 定制场景，无定制 Agent |
+| `customer-bank-agent-windows.yaml` | 客户 Windows 侧 | `agents=[]`、`scenarios=["endpoint"]` | 是 | 无 | QwenPaw 二开 agent；完整能力，不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景，接入件 `qwenpaw-plugin` |
+| `customer-bank-agent-server.yaml` | 客户服务器侧 | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 是 | `customer-bank` | 启用 bank 场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景；含 AgentGate |
+
+> 场景 id 含义：`bank` = 沙箱/客户 bank 定制场景；`cloud` = 客户服务器侧；`endpoint` = 客户 Windows 侧。
+
+## 使用
+
+```bash
+# 生成某个 profile 的交付树（默认输出到临时目录）
+python3 scripts/build_profile.py --repo . \
+  --profile customer-bank-agent-server --overlay-root /path/to/overlays \
+  --output /tmp/agentmoss-staging
+```
+
+`build_profile.py` 会复制对应组件、应用排除清单、叠加 overlay，并按 profile
+生成 `agent_moss/edition_scope.json`。详细说明见 `docs/development/RELEASE_PROFILES.md`。

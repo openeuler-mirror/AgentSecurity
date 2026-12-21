@@ -1,0 +1,12 @@
+name: host-xiaoo
+description: openEuler 社区版：主机侧 xiaoO 使用，只启用 xiaoo agent 定制规则，不启用场景规则
+edition_scope:
+  agents: ["xiaoo"]
+  scenarios: []
+agent_moss:
+  excludes: []
+  overlays: []
+agent_gate:
+  include: false
+packaging:
+  profile: community-source

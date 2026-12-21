@@ -379,7 +379,7 @@ def deepagents_adapter(tmp_path):
 
     repo_root = Path(__file__).parents[1]
     candidates = (
-        repo_root / "editions/boostkit/integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py",
+        repo_root / "integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py",
         repo_root / "integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py",
     )
     path = next((p for p in candidates if p.is_file()), candidates[0])

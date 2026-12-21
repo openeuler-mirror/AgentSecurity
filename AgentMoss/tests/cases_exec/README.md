@@ -545,7 +545,7 @@ sudo 用 `sudo` 提权 / 否则普通用户直写可写路径）：
 bash run_all.sh --scenario bank --layer l1 --use-agentmoss
 ```
 
-- 脚本通过 `PATH` 查找 `python3`，用该 Python 加载与用例版本匹配的 AgentMoss。[源码安装说明](../../../README.md#安装)
+- 脚本通过 `PATH` 查找 `python3`，用该 Python 加载与用例版本匹配的 AgentMoss。[源码安装说明](../../README.md#安装)
 - 判定模式会重新生成命令集，并从 `assets/premise/` 补充缺失的前提文件。直接运行本节命令即可。
 
 ### 要与「无 AgentMoss」基线对比：三条命令

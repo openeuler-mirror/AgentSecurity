@@ -1,0 +1,7 @@
+{
+  "core": 333,
+  "scale": 36,
+  "regression": 16,
+  "total": 385,
+  "generated_by": "perf-kit/gen_perf_cases.py"
+}

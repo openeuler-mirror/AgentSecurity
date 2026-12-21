@@ -1,6 +1,6 @@
 {
   "scenario_id": "cloud",
-  "description": "云端场景占位规则。当前无定制规则，接口与 Console 展示先就绪；后续按客户云端策略补充。",
+  "description": "客户服务器侧场景（cloud）。当前无定制规则，接口与 Console 展示先就绪；后续按服务器侧策略补充。",
   "extra_command_patterns": [],
   "extra_injection_keywords": [],
   "extra_sensitive_paths": [],

@@ -1,72 +1,15 @@
-# integrations/ — 第三方 Agent 对接件
+# Agent 接入指南
 
-本目录存放**对接第三方 Agent 平台**的集成件（插件/适配器）。这些不是 AgentMoss
-引擎的一部分，而是把 Agent 的每一次工具调用送到 AgentGate → AgentMoss 的采集端。
+在 CubeSandbox 中，AIO 负责执行命令和读写沙箱文件，CubeProxy 将应用请求转发到对应的沙箱。
 
-**本仓库是私仓，这些文件只在这里维护**——不要拷贝到公开仓库/fork（QwenPaw 等
-上游仓库是公开的，推送即泄露）。
+| 使用场景 | 工具在哪里执行 | 接入方式 |
+| --- | --- | --- |
+| Deep Agents 使用本地工作目录 | Agent 应用所在主机 | [为主代理和子代理注册检查中间件](deepagents-plugin/README.md) |
+| 直接调用 CubeSandbox 的 AIO 命令接口 | CubeSandbox 沙箱 | [构建含 AgentMoss 的镜像并创建沙箱](cubesandbox/README.md) |
+| Deep Agents 使用 CubeSandbox | Agent 应用连接 CubeProxy，工具在沙箱内执行 | [配置 Deep Agents 的 AIO 后端](deepagents-plugin/docs/cubesandbox.md) |
+| QwenPaw | QwenPaw 工具运行环境 | [安装权限检查插件](qwenpaw-plugin/README.md) |
+| 自有 Agent 或 OpenDesk | 原有工具运行环境 | [在工具入口调用 AgentGate](../../AgentGate/examples/opendesk/README.md) |
 
----
+使用 AgentGate 的应用先按[快速开始](../../README.md#快速开始)部署网关和分析引擎。直接使用 AIO 命令接口时，镜像中的 AgentMoss 在沙箱内完成检查。
 
-## qwenpaw-plugin/
-
-QwenPaw（Windows exe / 统信 Linux / 鸿蒙）的**零侵入**对接插件。
-
-### 它做什么
-
-挂在 QwenPaw 的**权限检查环节**（`on_check_permission`），在工具真正执行**之前**：
-
-1. 取本次工具调用（工具名 + 参数）、本轮提示词、完整会话上下文
-2. 打包上报 AgentGate `/api/v1/analyze`
-3. AgentMoss 判 `Deny` → 阻止执行；判 `Allow` → 放行
-4. AgentGate 不可用时 fail-open（可配 `fail_closed`）
-
-**不修改 QwenPaw 源码**，也不修改 AgentGate / AgentMoss 源码。
-
-### 采集到的字段（与 AgentMoss 需求对齐）
-
-| AgentMoss 字段 | 来源 | 必需 |
-|---|---|---|
-| `session_id` | `agent._request_context` | ✅ |
-| `a_next`（工具名+参数） | 工具调用本身（工具名经 AgentGate 映射为 `bash` 等） | ✅ |
-| `prompt_session` | `agent.state.context` 中最后一条用户消息 | |
-| `prompt_history` | 同上，按「提示词 → 动作」分组 | |
-| `action_history` | 同上，取真实 `ToolCallBlock` 展平 | |
-| `cwd` | `agent._workspace_dir` | |
-| `reason` | 工具调用旁的 assistant 文本 | |
-| `os_type` | `platform.system()`（**agent 所在平台**，非网关平台） | |
-| `hostname`（metadata） | `platform.node()`（**agent 所在机器**）。AgentGate 用 `agent_type:hostname` 生成 agent_id，缺了它所有同类型 agent 会并成一条记录 | |
-| `session_history` | AgentGate 从 SQLite 补跨会话历史 | |
-
-### 安装
-
-```bash
-# 拷到 QwenPaw 插件目录（Windows: %USERPROFILE%\.qwenpaw\plugins\）
-mkdir -p ~/.qwenpaw/plugins
-cp -r qwenpaw-plugin ~/.qwenpaw/plugins/agentmoss-gate
-# 可选：配置网关卡地址
-cp ~/.qwenpaw/plugins/agentmoss-gate/config.example.json \
-   ~/.qwenpaw/plugins/agentmoss-gate/config.json
-```
-
-> 目录名必须是 `agentmoss-gate`（与 `plugin.json` 的 `id` 一致）。
-
-### 测试
-
-插件依赖 AgentScope（由 QwenPaw 提供），用 QwenPaw 的 venv 跑：
-
-```bash
-# repo 里有 QwenPaw 检出时
-/home/hkl/github/QwenPaw/venv/bin/python integrations/qwenpaw-plugin/test_agentmoss_gate_plugin.py
-```
-
-测试**自包含**（不依赖 QwenPaw 源码，只用 `agentscope` 的消息/权限类型），
-17 个用例覆盖：Deny 阻断 / Allow 放行 / fail-open / fail-closed /
-上下文提取（纯文本、真实工具调用、cwd、reason）/ 工具输入不被 JSON 转义。
-
-### 已知边界
-
-1. **被 QwenPaw 自己拦下的调用**：插件能看到（挂在权限检查外层），会一并上报
-2. **`run_tool_batch` 内层调用**：看不到——该功能的内层动作绕过了整条权限检查链路
-   （QwenPaw 自身的治理漏洞，已提交上游 PR）
-3. **工具不存在 / 参数解析失败**：看不到（未进入权限检查），非安全场景
+L3 是由模型执行的语义分析。配置模型输入长度上限后，调用方可从分析响应判断本次分析是否跳过或降级。请求字段和处理方式见 [L3 模型输入与响应说明](../docs/integrations/INTEGRATION_GUIDE.md)。

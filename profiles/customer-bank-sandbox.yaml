@@ -1,0 +1,27 @@
+name: customer-bank-sandbox
+description: 客户 L1-only 交付：只启用 bank 场景，含客户 bank 策略覆盖层
+edition_scope:
+  agents: []
+  scenarios: ["bank"]
+agent_moss:
+  excludes:
+    - "agent_moss/agents/xiaoo/**"
+    - "agent_moss/agents/opendesk/**"
+    - "agent_moss/brain/**"
+    - "agent_moss/infra/actrail.py"
+    - "scripts/audit_deps.sh"
+    - "scripts/bench_analyze.py"
+    - "scripts/diagnose.sh"
+    - "scripts/soak_test.py"
+    - "tests/test_agents_xiaoo.py"
+    - "tests/test_agents_opendesk.py"
+    - "tests/cases/agent/agent-xiaoo-*.json"
+    - "tests/cases/agent/agent-opendesk-*.json"
+    - "tests/cases/scenario/bank/scenario-bank-28-deny-bare-root.json"
+    - "tests/test_customer_policy_isolation.py"
+    - "tests/test_profile_layout.py"
+  overlays: ["customer-bank"]
+agent_gate:
+  include: false
+packaging:
+  profile: l1-only

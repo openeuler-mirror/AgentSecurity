@@ -1,0 +1,14 @@
+[Unit]
+Description=AgentGate AI Agent Security Gateway
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agent-gate gateway --port 9110 --upstream https://api.openai.com
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
