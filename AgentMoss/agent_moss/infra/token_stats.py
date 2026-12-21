@@ -246,7 +246,12 @@ def _filter_records_by_date(
                 filtered.append(r)  # 时间解析失败，保留
         return filtered
     elif days > 0:
-        cutoff = datetime.now() - timedelta(days=days)
+        # days 表示含今天在内的自然日窗口：days=1 从当天 00:00 起算，
+        # days=7 从今天往前第 6 天的 00:00 起算，避免把昨天用量算进「今天」。
+        today_start = datetime.now().replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        cutoff = today_start - timedelta(days=days - 1)
         filtered = []
         for r in records:
             try:
