@@ -427,20 +427,21 @@ def load_platform_traits(os_name: str = "") -> dict[str, Any]:
 
     - ``macos`` / ``harmony`` 在 JSON 里写 ``{"inherits": "linux"}``，此处解析成 linux
       那一份 —— 与 ``OSProfile.accepted_os`` 的"类 Unix 继承 linux"语义一致；
-    - 未知平台、或 ``inherits`` 成环 → 回落 ``linux``（绝不返回半截数据）；
-    - **文件缺失/损坏 → 返回 ``{}``**：调用方得到"空特征"，其后果是白名单为空
-      （更多命令走完整 L2/L3、重定向按写处理）= **更严不是更松**，不会静默放宽判定；
-      同时记 error 日志，避免"包坏了但看起来一切正常"。
+    - 未知平台、或 ``inherits`` 成环（含自继承）→ 回落 ``linux``；若 ``linux``
+      自身也在环中（无可用兜底）→ 返回 ``{}``（绝不返回 ``None`` 或半截数据）；
+    - **文件缺失/损坏/顶层非对象 → 返回 ``{}``**：调用方得到"空特征"，部分依赖
+      平台特征的规则会失效（这是有 error 日志的降级，不会静默通过）；
+      日志用于避免"包坏了但看起来一切正常"。
 
     ⚠️ 与其它规则不同，平台特征**不参与 runtime 合并、也不读规则目录**（override/extra）：
     它们在内置规则模式下就是常量，进程内不变。改 JSON 需重新导入进程（与今天的硬编码
     常量行为一致）。
     """
     data = _load_json("platform_traits.json")
-    if not data:
+    if not isinstance(data, dict) or not data:
         logger.error(
-            "规则文件 platform_traits.json 缺失或损坏 —— 平台特征回落为空（白名单为空，"
-            "判定会变严）。请检查包完整性。"
+            "规则文件 platform_traits.json 缺失、损坏或顶层非对象 —— 平台特征回落为空"
+            "（部分依赖特征的规则会失效，请检查规则包完整性）。"
         )
         return {}
 
@@ -448,16 +449,30 @@ def load_platform_traits(os_name: str = "") -> dict[str, Any]:
     seen: set[str] = set()
     while True:
         if name in seen:  # inherits 成环：回落 linux，绝不死循环
+            if name == _TRAITS_OS_FALLBACK:
+                logger.error(
+                    "platform_traits.json 的 inherits 成环（%s），且 linux 自身也在环中"
+                    " —— 回退空特征。",
+                    name,
+                )
+                # linux 自身也在环里：没有可用的兜底特征，返回空 dict（绝不返回 None）
+                return {}
             logger.error("platform_traits.json 的 inherits 成环（%s）—— 回落 linux。", name)
             name = _TRAITS_OS_FALLBACK
-            break
+            continue
         seen.add(name)
         entry = data.get(name)
         if isinstance(entry, dict):
             nxt = entry.get("inherits")
-            if isinstance(nxt, str) and nxt.strip().lower() != name:
-                name = nxt.strip().lower()
-                continue
+            if isinstance(nxt, str):
+                target = nxt.strip().lower()
+                if target != name:
+                    name = target
+                    continue
+                if target:
+                    # 自继承（macos: {"inherits": "macos"}）同样构成环，
+                    # 交给下一轮成环分支统一回落，避免返回半截字段。
+                    continue
             return {f: entry[f] for f in TRAITS_FIELDS if f in entry}
         # 该平台没有独立条目（或平台名未收录）→ 回落 linux
         if name == _TRAITS_OS_FALLBACK:
