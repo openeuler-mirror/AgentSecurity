@@ -22,15 +22,18 @@ class EnvInfoCollector:
         ]
 
     def is_safe(self, key: str) -> bool:
-        """Check if an env var key is safe to collect."""
-        # Whitelist takes priority
-        for pattern in self._whitelist:
-            if pattern.match(key):
-                return True
-        # Then check blacklist
+        """Check if an env var key is safe to collect.
+
+        黑名单始终优先：即使变量名命中宽泛白名单前缀（如 PYTHONPATH 与
+        PYTHON_API_KEY），带敏感后缀的变量也必须拒绝，防止密钥经 HTTP 响应
+        与 SQLite 泄漏。
+        """
         for pattern in self._blacklist:
             if pattern.match(key):
                 return False
+        for pattern in self._whitelist:
+            if pattern.match(key):
+                return True
         # Not in either list → don't collect (conservative)
         return False
 

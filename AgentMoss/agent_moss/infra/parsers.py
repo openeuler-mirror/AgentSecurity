@@ -171,9 +171,11 @@ def parse_security_judgment(response: str) -> "SecurityJudgment":
     """
 
     json_block_pattern = r"```json\s*\n(.*?)```"
-    match = re.search(json_block_pattern, response, re.DOTALL)
-    if match:
-        return _parse_security_json(match.group(1).strip())
+    for match in re.finditer(json_block_pattern, response, re.DOTALL):
+        try:
+            return _parse_security_json(match.group(1).strip())
+        except ValueError:
+            continue
 
     code_block_pattern = r"```\s*\n(.*?)```"
     match = re.search(code_block_pattern, response, re.DOTALL)
@@ -184,12 +186,15 @@ def parse_security_judgment(response: str) -> "SecurityJudgment":
             pass
 
     json_object_pattern = r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
-    match = re.search(json_object_pattern, response, re.DOTALL)
-    if match:
+    last_obj = None
+    for match in re.finditer(json_object_pattern, response, re.DOTALL):
         try:
-            return _parse_security_json(match.group(0).strip())
+            parsed = _parse_security_json(match.group(0).strip())
+            last_obj = parsed
         except ValueError:
-            pass
+            continue
+    if last_obj is not None:
+        return last_obj
 
     return _parse_security_json(response.strip())
 

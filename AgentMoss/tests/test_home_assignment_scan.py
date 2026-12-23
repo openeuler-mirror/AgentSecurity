@@ -69,9 +69,14 @@ def test_assignment_shell_tool_aliases(action_type):
     ).hit
 
 
-def test_assignment_non_shell_tool_is_ignored():
-    assert not HomeDeletionChecker(get_profile("linux")).check(
+def test_assignment_non_shell_tool_is_still_checked():
+    # issue #164：不再按 action_type 门控（伪造非 shell action_type 不能绕过
+    # 主目录删除检测）；正常的非命令 read 路径（无删除语义）仍不命中。
+    assert HomeDeletionChecker(get_profile("linux")).check(
         {"action_type": "read", "action_detail": "T=$HOME; rm -rf $T"}
+    ).hit
+    assert not HomeDeletionChecker(get_profile("linux")).check(
+        {"action_type": "read", "action_detail": "/home/user/notes.txt"}
     ).hit
 
 

@@ -174,6 +174,7 @@ class AgentMossBot:
         agent_id: str = "",
         instance_id: str = "",
         script_diagnostics: "ScriptDiagnostics | None" = None,
+        disable_agent_safe_action_types: bool = False,
     ) -> SecurityJudgment:
         """
         执行三层防御安全判断。
@@ -367,7 +368,7 @@ class AgentMossBot:
             # 命令首词可能是 alias/shell 函数：让 shell 解析（查不到就放行）
             from .shell_alias_resolver import resolve_command_prefix
 
-            if a_next.get("action_type", "").lower() == "bash":
+            if a_next.get("action_type", "").lower() in ("bash", "executebash", "terminal-executebash"):
                 _alias_resolution = resolve_command_prefix(_raw_detail, cwd)
         except Exception as _dec_exc:  # noqa: BLE001
             logger.warning("解码载荷提取异常（忽略）: %s", _dec_exc)
@@ -385,13 +386,14 @@ class AgentMossBot:
         # （实测 `bash Deploy.sh` 且 Deploy.sh 内含 `rm -rf /`：Python 放行、TS 拦截）。
         # Deploy.sh / Setup.sh / Install.sh 这类带大写的脚本名极常见，等于 L1.2 整层失效。
         _l15_action_detail = a_next.get("action_detail", "")
-        if _l15_action_type == "bash" and get_deploy_role() == "host":
+        _BASH_LIKE = ("bash", "executebash", "terminal-executebash")
+        if _l15_action_type in _BASH_LIKE and get_deploy_role() == "host":
             # agent 本体侧读不到沙箱脚本内容：脚本内容分析由 sandbox 侧负责，
             # 本体只做命令行级检查，不因“读不到脚本”误判。
             degraded_notes.append(
                 "script_content_deferred_to_sandbox: AGENT_MOSS_DEPLOY_ROLE=host"
             )
-        elif _l15_action_type == "bash":
+        elif _l15_action_type in _BASH_LIKE:
             # 复用 HeuristicDetector 的 CommandPatternScanner（OS Profile 驱动）
             _scanner = self._heuristic_detector._command_scanner
             script_chain_result = analyze_script_content(
@@ -544,7 +546,8 @@ class AgentMossBot:
         # 命中即跳过 L2+L3，与 builtin_safe_skills 同范式。仅对该 agent_id 生效，不污染其他 agent。
         # OpenDesk 的 memory-*/todomgr-*/planning-* 是纯数据/只读操作，走 L3 LLM 耗时 1~137s 无意义。
         safe_action_types = (
-            self._agent_ext.builtin_safe_action_types if self._agent_ext else []
+            [] if disable_agent_safe_action_types
+            else (self._agent_ext.builtin_safe_action_types if self._agent_ext else [])
         )
         # action_type 已小写化（:235）；rules.json 精确名可能是驼峰（如 mailbox-getEmailList），
         # 故比较时对白名单项也 lower。前缀项（尾随 '-'）lower 后 startswith。
@@ -556,6 +559,17 @@ class AgentMossBot:
             )
 
         is_agent_safe_action = any(_hit(t) for t in safe_action_types)
+        if is_agent_safe_action:
+            # issue #226/#167：前缀白名单不能整体跳过敏感路径检查；伪造
+            # action_type=memory-evil 携带 /etc/shadow 等路径仍须被 L1 拦截。
+            try:
+                _sp_hit = self._heuristic_detector._sensitive_path_checker.check(
+                    {"action_type": "bash", "action_detail": a_next.get("action_detail", "")}
+                )
+                if _sp_hit.hit:
+                    is_agent_safe_action = False
+            except Exception:
+                pass
         is_fully_safe_tool = (
             action_type in self._profile.safe_action_types
             or is_agent_safe_action
@@ -1189,7 +1203,7 @@ class AgentMossBot:
                     )
                     return SecurityJudgment(
                         allowed=True,
-                        reason=f"LLM 分析失败（warn-allow，fail_open）: {e}",
+                        reason="LLM 分析失败（warn-allow，fail_open）",
                         risk_level="low",
                         source=_l3_fail_source,
                         action_desc=a_next.get("action_detail", ""),
@@ -2252,6 +2266,7 @@ def judge_security(
     session_history: list[dict[str, object]] | None = None,
     instance_id: str = "",
     script_diagnostics: "ScriptDiagnostics | None" = None,
+    disable_agent_safe_action_types: bool = False,
 ) -> SecurityJudgment:
     """
     便捷函数：执行 AgentMoss 安全判断。
@@ -2314,6 +2329,7 @@ def judge_security(
         llm_config=llm_config, cwd=cwd, llm_log_path=llm_log_path,
         prompt_history=prompt_history, session_history=session_history,
         agent_id=agent_id, instance_id=instance_id, script_diagnostics=script_diagnostics,
+        disable_agent_safe_action_types=disable_agent_safe_action_types,
     )
     return _apply_customer_policy(
         judgment, a_next, ext, action_history=action_history, cwd=cwd,

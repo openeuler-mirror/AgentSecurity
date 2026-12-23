@@ -32,6 +32,13 @@
     "terminal",
     "cmd"
   ],
+  "_compute_action_types_extra_comment": "补充非 bash 的 POSIX shell 解释器类型（issue #80）：与 _COMPUTE_RE 同步，避免 zsh/dash/ksh/ash 执行被 P7 漏判。",
+  "compute_action_types_extra": [
+    "zsh",
+    "dash",
+    "ksh",
+    "ash"
+  ],
   "_compute_action_types_comment": "命中的 action_type 一律视为命令执行形态（不论 detail）。",
   "pattern_miner": {
     "_comment": "组合链挖掘的危险阶段与敏感相邻对：命中即认为该链值得报出。",

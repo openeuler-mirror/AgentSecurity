@@ -54,10 +54,10 @@ DEFAULT_GATE_URL = os.environ.get(
 )
 DEFAULT_TIMEOUT = float(os.environ.get("AGENTMOSS_GATE_TIMEOUT", "5.0"))
 DEFAULT_AGENT_TYPE = "qwenpaw"
-DEFAULT_FAIL_CLOSED = os.environ.get("AGENTMOSS_FAIL_CLOSED", "").lower() in (
-    "1",
-    "true",
-    "yes",
+DEFAULT_FAIL_CLOSED = os.environ.get("AGENTMOSS_FAIL_CLOSED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
 )
 
 # Deny/ask behaviors from QwenPaw's own engine that we surface to AgentGate
@@ -83,6 +83,13 @@ def _load_config(plugin_dir: Path) -> dict[str, Any]:
     if not path.exists():
         return default
     try:
+        if path.is_symlink():
+            logger.warning("Refusing symlink plugin config: %s", path)
+            return default
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             default.update({k: v for k, v in data.items() if v not in (None, "")})
@@ -514,7 +521,17 @@ class AgentMossGateMiddleware(MiddlewareBase):
             return qp_decision
 
         # AgentGate responded with an AgentMoss verdict.
-        if verdict.get("decision") in ("Deny", "deny"):
+        decision_raw = verdict.get("decision") if isinstance(verdict, dict) else None
+        decision = str(decision_raw).strip().lower() if decision_raw is not None else ""
+        if decision not in ("allow", "deny"):
+            logger.warning("AgentGate returned unknown decision %r; applying fail policy", decision_raw)
+            if self._fail_closed:
+                return PermissionDecision(
+                    behavior=PermissionBehavior.DENY,
+                    message="AgentGate returned an invalid verdict (fail closed)",
+                )
+            return qp_decision
+        if decision == "deny":
             if verdict.get("ask_recommended"):
                 return PermissionDecision(
                     behavior=PermissionBehavior.ASK,
@@ -570,7 +587,11 @@ class AgentMossGateMiddleware(MiddlewareBase):
         try:
             resp = await self._client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            if not isinstance(data, dict) or str(data.get("decision", "")).strip().lower() not in ("allow", "deny"):
+                logger.warning("Invalid AgentGate response schema: %r", type(data).__name__)
+                return None
+            return data
         except Exception as exc:  # noqa: BLE001
             # Include the exception type: httpx timeout errors stringify to
             # an empty message, which makes "failed: " logs undiagnosable.

@@ -508,7 +508,8 @@ class TestToolNameMapping:
         assert all("is_error" not in h for h in mismatch["action_history"])
 
         other_agent = self._forwarded_payload(
-            client, agent_type="qwenpaw", tool_name="bash", command="ls",
+            client, agent_type="qwenpaw", session_id="sess-map-other-agent",
+            tool_name="bash", command="ls",
             action_history=[{"action_type": "read_file", "action_detail": "a"}],
             metadata={"history_statuses": [{"status": "denied"}]},
         )
@@ -572,11 +573,14 @@ class TestToolNameMapping:
         assert [h["action_type"] for h in payload["action_history"]] == ["bash", "write"]
         assert payload["action_history"][0]["action_detail"] == "cat /var/log/app.log"
 
-    def test_unknown_tool_name_passes_through(self, client):
+    def test_unknown_tool_name_is_conservatively_bashed(self, client):
+        """未知工具不能再原样透传跳过 L2 shell 规则；按保守 bash 处理并保留原名。"""
         payload = self._forwarded_payload(
             client, tool_name="some_future_tool", command="x",
         )
-        assert payload["a_next"]["action_type"] == "some_future_tool"
+        assert payload["a_next"]["action_type"] == "bash"
+        assert payload["a_next"]["tool_name"] == "some_future_tool"
+        assert payload["metadata"]["unmapped_tool"] == "some_future_tool"
 
 
 # ============================================================
@@ -1118,8 +1122,8 @@ class TestNormalizer:
         assert moss_request["a_next"]["action_detail"] == "cmd3"
 
     @pytest.mark.asyncio
-    async def test_normalize_agent_provided_history_overrides_db(self, repo):
-        """Agent-provided history should override DB history."""
+    async def test_normalize_db_history_overrides_agent_provided(self, repo):
+        """DB 历史可信优先：调用方不能覆盖/压制已有 DB 历史（#216）。"""
         from agent_gate.shared.server.models import AgentGateInput, ActionHistoryItem
 
         repo.get_or_create_agent("test-agent", "test-host")
@@ -1146,9 +1150,10 @@ class TestNormalizer:
 
         moss_request = await normalizer.normalize(input_data, SystemContext())
 
-        # Should use Agent-provided history, not DB history
+        # DB 有记录时以 DB 为准，调用方伪造条目不得覆盖
         assert len(moss_request["action_history"]) == 1
-        assert moss_request["action_history"][0]["action_type"] == "custom"
+        assert moss_request["action_history"][0]["action_type"] == "bash"
+        assert moss_request["action_history"][0]["action_detail"] == "db-cmd"
 
     @pytest.mark.asyncio
     async def test_normalize_forwards_action_history_called_at(self):

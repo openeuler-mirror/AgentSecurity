@@ -610,11 +610,36 @@ class ChainStateStore:
         is_error: bool = False,
         source_agent: str = "",
         instance_id: str = "",
+        *,
+        trusted_source: bool | None = None,
+        receipt: dict | None = None,
     ) -> AdvanceResult:
+        """把调用方上报的动作推进到链状态时间线（issue #184 来源一致性校验）。
+
+        - ``receipt`` 提供时与 action_detail/session_id/is_error 比对，不一致直接
+          抛 SourceConsistencyError，不修改状态。
+        - ``trusted_source`` 默认仅当提供可信执行回执时为 True；Gate call_id 只
+          证明请求协议去重，不能证明 action_detail/is_error 真实执行，故不单独
+          作为可信来源（issue #184）。不可信来源不允许调用方自报的 destroy/
+          is_error 重置链指针或清空前序（但动作仍入库供检测）。
+        """
+        if trusted_source is None:
+            trusted_source = receipt is not None
+        if receipt is not None:
+            trusted_source = True
+
+        # 路由/调用方若在 a_next 内自带 session_id，必须与显式 session_id 一致。
+        embedded_sid = a_next.get("session_id") if isinstance(a_next, dict) else None
+        if embedded_sid is not None and str(embedded_sid) != str(session_id):
+            from .stateful import SourceConsistencyError
+
+            raise SourceConsistencyError("action 内 session_id 与显式 session_id 不一致")
+
         def advance(tracker):
             return tracker.advance(
                 a_next=a_next, session_id=session_id, is_error=is_error,
                 agent_id=source_agent, instance_id=instance_id, archive_dir=self._archive_dir(),
+                trusted_source=trusted_source, receipt=receipt,
             )
 
         if self._multi_process:
@@ -643,19 +668,36 @@ class ChainStateStore:
         session_id: str = "current",
         is_error: bool = False,
     ) -> AdvanceResult:
-        """全量重打：seed 历史 + advance 当前动作（定期 review 时用）。
+        """全量重打：seed 历史 + advance 当前动作 + FormalEngine 全量 P1-P8 验证。
 
-        语义等价 FormalEngine 全量验证（先建立历史时间线，再推进当前动作）。
+        issue #60：旧实现只跑增量 P1/P2 却声称「等价 FormalEngine 全量验证」，且
+        无调用方。现在在累积时间线上额外跑一次 FormalEngine 全量性质（P1-P8），
+        违规写入 ``AdvanceResult.full_violations`` 并由 ``should_block`` 反映；
+        供低频 review/回溯路径消费（实时路径仍走增量 P1/P2）。
         """
         def seed_then_advance(tracker):
             archive_dir = self._archive_dir()
             tracker.seed(sessions, archive_dir=archive_dir)
-            return tracker.advance(
+            result = tracker.advance(
                 a_next=a_next,
                 session_id=session_id,
                 is_error=is_error,
                 archive_dir=archive_dir,
+                trusted_source=True,  # seed_and_apply 仅供受控/低频回顾路径
             )
+            try:
+                # 当前动作已作为末节点写入；用前序累积节点 + 当前动作作为 witness
+                # 跑全量 FormalEngine（P1-P8），补足增量路径缺失的 P3-P8。
+                if tracker.nodes:
+                    witness = tracker._verification_action(tracker.nodes[-1])
+                    result.full_violations = tracker.verify_full(
+                        a_next=witness, exclude_last=True,
+                    )
+                else:
+                    result.full_violations = tracker.verify_full(a_next=a_next)
+            except Exception as exc:  # noqa: BLE001 — 全量验证失败不影响增量结果
+                logger.warning("seed_and_apply 全量验证失败（保留增量结果）: %s", exc)
+            return result
 
         if self._multi_process:
             result, _ = self._change_multi_process(agent_id, seed_then_advance)

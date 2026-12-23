@@ -62,11 +62,23 @@ _WORKDIR_CMD_RE = re.compile(
 )
 
 
+#: 引号内以 / 或 ~/ 开头的路径（issue #46）：先还原为裸路径再做统一提取/过滤。
+_QUOTED_PATH_RE = re.compile(r"""(['"])((?:/|~/)[^'"]+)\1""")
+
+
+def _unquote_paths(text: str) -> str:
+    """把引号包裹的路径还原为裸路径（只处理 / 或 ~/ 开头），
+    使后续剥引号不会丢失真实路径；非路径引号内容仍按原逻辑剥离。"""
+    return _QUOTED_PATH_RE.sub(lambda m: " " + m.group(2) + " ", text)
+
+
 @functools.lru_cache(maxsize=8192)
 def _extract_resources_cached(action_detail: str) -> frozenset:
     """``extract_resources`` 的缓存内核（不可变返回值才能进 lru_cache）。"""
     resources: set = set()
-    text = re.sub(r"'[^']*'|\"[^\"]*\"", "", action_detail)  # 剥引号内容
+    # issue #46：先提取引号内绝对路径/~/ 路径，避免 `mv '/tmp/a' '/tmp/b'` 丢失资源。
+    text = _unquote_paths(action_detail)
+    text = re.sub(r"'[^']*'|\"[^\"]*\"", "", text)  # 剥引号内容
     # 工作目录不是数据载体：先剥 cd/pushd/mkdir 段，再做路径提取。
     text = _WORKDIR_CMD_RE.sub(" ", text)
     for m in _PATH_RE.finditer(text):

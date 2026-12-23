@@ -343,7 +343,9 @@ class TestAgentDataScope:
         monkeypatch.setenv("AGENT_GATE_AGENT_TOKENS", AGENT_TOKENS)
         sp.reset_counters()
         r = client.get("/api/v1/sessions/s-scope-qwen/traces", headers=_h("tok-opendesk"))
-        assert r.status_code == 403
+        # 无权访问与不存在统一 404（避免跨 agent 会话存在性侧信道）
+        assert r.status_code == 404
+        assert r.json()["detail"] == "Session not found"
 
     def test_agent_token_tool_calls_only_own(self, client, monkeypatch):
         self._seed()

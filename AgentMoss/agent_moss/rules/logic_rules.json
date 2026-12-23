@@ -42,6 +42,39 @@
       "fopen("
     ]
   },
+  "indirect_file_access_extra": {
+    "_comment": "补充原语（issue #170）：posix_spawn/pty.spawn/fork/fs.openSync/read_bytes 等现代运行时原语；与 indirect_file_access 四组词在运行时合并，旧计数看护不受影响。",
+    "read_keywords": [
+      "read_bytes",
+      "read_text",
+      "os.read(",
+      "bufio.read"
+    ],
+    "write_keywords": [
+      "write_bytes",
+      "write_text",
+      "os.write(",
+      "writefilesync(",
+      "appendfilesync(",
+      "fs.writesync"
+    ],
+    "exec_keywords": [
+      "posix_spawn",
+      "pty.spawn",
+      "os.fork(",
+      "fork(",
+      "spawnsync(",
+      "execsync(",
+      "child_process",
+      "processbuilder"
+    ],
+    "open_keywords": [
+      "opensync(",
+      "io.open(",
+      "os.open(",
+      "fs.open"
+    ]
+  },
   "_more": "另有几组「谁算写操作 / 谁算临时目录」的通用名单，原先散在 logic_rules.py 的三个函数里各写一份。",
   "non_write_tool_prefixes": [
     "memory-",

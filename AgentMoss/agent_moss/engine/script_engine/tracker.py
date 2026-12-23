@@ -136,7 +136,17 @@ def _scan_sensitive_segments(content: str, checker):
 
     # Every candidate is a literal substring. An absent prefix in the full
     # content also rules out a match in every trimmed segment.
-    if prefilter is not None and prefilter.search(content) is None:
+    # issue #8：路径混淆（//、/./、引号）先归一再预筛，否则 `/etc//sudoers`
+    # 不匹配 `/etc/sudoers` 前缀而被廉价预筛跳过（漏报）。
+    try:
+        from ..heuristic import _normalize_path_segments
+    except Exception:  # noqa: BLE001
+        _normalize_path_segments = None
+    norm_content = (
+        _normalize_path_segments(content, fold_quotes=True)
+        if _normalize_path_segments is not None else content
+    )
+    if prefilter is not None and prefilter.search(norm_content) is None:
         return None
 
     best = None
@@ -145,7 +155,10 @@ def _scan_sensitive_segments(content: str, checker):
         if not seg:
             continue
         if prefilter is not None and prefilter.search(seg) is None:
-            continue
+            if _normalize_path_segments is None:
+                continue
+            if prefilter.search(_normalize_path_segments(seg, fold_quotes=True)) is None:
+                continue
         try:
             r = checker.check({"action_type": "bash", "action_detail": seg})
         except Exception:

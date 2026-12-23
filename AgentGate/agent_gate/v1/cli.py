@@ -97,8 +97,12 @@ def _run_server(args) -> None:
     if security_url:
         os.environ["AGENT_MOSS_URL"] = security_url
 
-    from ..shared.server.app import run_server
+    # 鉴权配置坏了（例如显式指定 AUTH_TOKEN_FD 却读不到）在加载重型
+    # server/FastAPI 依赖和打开数据库之前就 fail-fast，避免"启动超时/已建库"的中间态。
+    from ..shared.server.security import fail_fast_on_auth_error
+    fail_fast_on_auth_error()
 
+    from ..shared.server.app import run_server
     run_server(
         host=host,
         port=port,

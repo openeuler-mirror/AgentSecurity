@@ -17,6 +17,20 @@ from pathlib import Path
 _cached = ""
 
 
+def scoped_instance_id(base: str, agent_type: str) -> str:
+    """按 agent 身份隔离展示层脱敏范围（与 TS ``scopedInstanceId`` 对称）。
+
+    AgentMoss 的 ``_chain_node_visible`` 目前只比较 instance_id；不同 agent
+    共用同一个安装级 ID 会让其他 agent 的命令原文在 violation_chain 里被当成
+    「同实例」而原样返回并入库。给每个 agent_type 追加作用域后：
+    - 同一 agent_type 的多个会话仍然互相可见（不影响同 agent 跨会话检测）；
+    - 其他 agent 的节点在 AgentMoss 脱敏阶段会被隐藏 action_detail/session_id。
+    """
+    base = (base or "").strip()
+    agent = (agent_type or "").strip().lower()
+    return f"{base}:agent:{agent}" if agent else base
+
+
 def get_instance_id() -> str:
     """返回本安装实例的持久化 ID（进程内缓存）。"""
     global _cached

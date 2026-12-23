@@ -55,7 +55,7 @@ def test_l1_counts_stable():
     # 净 +9 = 删 1 加 10。收窄不丢覆盖：语料里靠 -Command 兜底的 4 条 Deny 用例
     # （IWR 下载 .ps1 / Set-MpPreference / -w hidden / schtasks 套 powershell）
     # 分别由既有规则与新规则接住。
-    assert len(l1["dangerous_commands"]) == 225  # 历史+批次见 git；2026-11 删重复 4 条 226→222；2026-12 awk 管道 +1；kubectl 分级 +2 → 225
+    assert len(l1["dangerous_commands"]) == 253  # 历史+批次见 git；2026-11 删重复 4 条 226→222；2026-12 awk 管道 +1；kubectl 分级 +2 → 225；安全扫描复核批次 +28 → 253
     # 51 = 48 通用（`os: "all"`，三平台共用）+ 3 Windows 独有（`os: "windows"`）。
     # 2026-10 修双端分叉：那 3 条原先硬编码在 windows.py，而通用 48 条被标成
     # `os: linux` —— Windows 按 os 过滤后一条不剩、静默回退到那 3 条所在的 14 条
@@ -92,7 +92,7 @@ def test_l1_counts_stable():
     #   .zlogin / .zlogout / .config/fish/config.fish / .git/hooks / .local/bin /
     #   .ssh/config / .ssh/rc —— 目录内可写不等于启动位置可写）
     # 135 = 134 + 1（系统 DNS 解析器配置 /etc/resolv.conf，仅禁止写入）
-    assert len(l1["sensitive_path_access"]) == 135
+    assert len(l1["sensitive_path_access"]) == 164  # 安全扫描复核批次 +29 → 164
 
     # 注：以下为历史累计说明（84 的构成）——
     # +3: HarmonyOS 敏感路径（/data/app、/data/service/el1/public/param、/data/log）；+6: macOS；+20: Windows（SAM/SECURITY/SYSTEM/RegBack/LSA/NTDS/repair/GroupPolicy + 注册表 HKLM\SAM|SECURITY|SYSTEM + .ssh\id_rsa|id_ed25519|authorized_keys + .aws\credentials + .ssh/.aws 目录级 + ProgramData），原 windows.py 硬编码迁入并补 deny_mode

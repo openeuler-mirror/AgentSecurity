@@ -505,7 +505,7 @@ function escapeHtml(s) { return String(s||'').replace(/[&<>"']/g, c => ({'&':'&a
 function riskBadge(level) {
   const cls = ['low','medium','high','critical'].includes(level) ? 'ag-badge-' + level : 'ag-badge-low';
   const tip = RISK_TOOLTIPS[level] || RISK_TOOLTIPS.low;
-  return `<span class="ag-badge ${cls}" title="${tip}">${level || 'low'}</span>`;
+  return `<span class="ag-badge ${cls}" title="${escapeHtml(tip)}">${escapeHtml(level || 'low')}</span>`;
 }
 function riskTypeBadge(tt) {
   if (!tt) return '';
@@ -517,7 +517,7 @@ function builtinBadge(builtin) {
 function removedBadge(removed) { return removed ? '<span class="ag-badge ag-badge-removed" title="' + t('此规则已从当前默认规则集移除，仅作历史保留；如需可手动启用', 'This rule has been removed from the current default set and is kept for history; you can enable it manually') + '">' + t('已移除', 'Removed') + '</span>' : ''; }
 function denyModeBadge(mode) {
   const m = mode || 'deny_write';
-  return `<span class="ag-deny-mode ${denyModeClass(m)}" title="${t('拦截模式: ', 'Interception mode: ')}${denyModeLabel(m)}">${denyModeLabel(m)}</span>`;
+  return `<span class="ag-deny-mode ${escapeHtml(denyModeClass(m))}" title="${escapeHtml(t('拦截模式: ', 'Interception mode: ') + denyModeLabel(m))}">${escapeHtml(denyModeLabel(m))}</span>`;
 }
 function askBadge(on) {
   return on ? `<span class="ag-badge ag-badge-ask" title="${t('命中后建议询问用户：当前仍返回 Deny，只附带 ask 标签；未来实现 Ask 决策时复用该标记', 'Suggest asking the user on match: still returns Deny today with an ask label; the same flag will drive real Ask decisions later')}">Ask</span>` : '';

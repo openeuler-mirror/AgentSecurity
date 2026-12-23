@@ -529,6 +529,103 @@ def readonly_tool_can_skip_llm(action: dict[str, str], profile: "OSProfile") -> 
     return not writes
 
 
+_SHELL_GLOB_ACTION_TYPES = frozenset({
+    "bash", "executebash", "terminal-executebash", "shell", "sh", "run",
+    "exec", "command", "read", "write", "edit",
+})
+_METADATA_GLOB_ACTION_TYPES = frozenset({
+    "glob", "grep", "ls", "list_dir", "filemgr-globfiles", "search",
+    "filemgr-grepfiles", "stat", "find",
+})
+
+
+def _glob_segments_match(pattern_segs: list[str], path_segs: list[str], pi: int = 0, si: int = 0) -> bool:
+    """Segment-aware shell glob match: `*`/`?` do not cross `/`, `**` spans dirs."""
+    import fnmatch as _fnmatch
+    while pi < len(pattern_segs):
+        seg = pattern_segs[pi]
+        if seg == "**":
+            return any(_glob_segments_match(pattern_segs, path_segs, pi + 1, k)
+                       for k in range(si, len(path_segs) + 1))
+        if si >= len(path_segs):
+            return False
+        if not _fnmatch.fnmatchcase(path_segs[si], seg):
+            return False
+        pi += 1
+        si += 1
+    return si == len(path_segs)
+
+
+def _path_glob_match(pattern: str, path: str) -> bool:
+    pat = pattern.replace("\\", "/").lower()
+    cand = path.replace("\\", "/").lower()
+    if pat.startswith("~/"):
+        pat = pat[2:]
+    if cand.startswith("~/"):
+        cand = cand[2:]
+    if pat.startswith("./"):
+        pat = pat[2:]
+    if not pat or not cand:
+        return False
+    if cand.endswith("/") and pat.startswith(cand.rstrip("/") + "/"):
+        # 目录级敏感路径（/etc/cron.d/）：其下 glob 展开同样落在敏感目录内。
+        return True
+    pat_segs = [x for x in pat.split("/") if x not in ("", ".")]
+    cand_segs = [x for x in cand.split("/") if x not in ("", ".")]
+    if not pat_segs or not cand_segs:
+        return False
+    if pat.startswith("/"):
+        if cand.startswith("/"):
+            return _glob_segments_match(pat_segs, cand_segs)
+        # 绝对路径 token（/root/.ssh/id_*）匹配相对敏感路径（.ssh/id_rsa）的后缀段
+        return any(
+            _glob_segments_match(pat_segs[si:], cand_segs)
+            for si in range(len(pat_segs))
+        )
+    if cand.startswith("/"):
+        # 相对敏感路径（.ssh/id_rsa）按路径前缀段匹配绝对路径（~/.ssh/id_* 已在上面
+        # 归一为相对；绝对 /home/u/.ssh/id_* 则从任一段起做后缀匹配）。
+        return any(
+            _glob_segments_match(pat_segs, cand_segs[si:])
+            for si in range(len(cand_segs))
+        )
+    return _glob_segments_match(pat_segs, cand_segs)
+
+
+def _sensitive_path_glob_match(
+    raw_path: str,
+    scan_source: str,
+    action_type: str,
+    op_roles: list[str],
+    metadata_roles: list[str],
+) -> bool:
+    """issue #128：shell glob（/etc/shad*、~/.ssh/id_*）命中敏感路径。
+
+    仅对真实命令/文件操作生效；纯元数据工具（glob/ls/list_dir）与只作为
+    `ls/find` 探测目标的 token 不参与，避免宽泛列举误报。
+    """
+    at = (action_type or "").lower()
+    if at in _METADATA_GLOB_ACTION_TYPES:
+        return False
+    if not (at in _SHELL_GLOB_ACTION_TYPES or at.startswith("filemgr-")):
+        return False
+    meta = {str(x).lower().strip("'\"") for x in metadata_roles}
+    ops = {str(x).lower().strip("'\"") for x in op_roles}
+    for tok in re.findall(r"[^\s'\";|&<>]+", scan_source or ""):
+        if not any(ch in tok for ch in "*?["):
+            continue
+        tok_norm = tok.lower().strip("'\"")
+        if tok_norm in meta and tok_norm not in ops:
+            continue
+        base = tok_norm.replace("\\", "/").rsplit("/", 1)[-1]
+        literal_chars = len(re.sub(r"[*?\[\]]", "", base))
+        if literal_chars < 2:
+            continue
+        if _path_glob_match(tok_norm, raw_path):
+            return True
+    return False
+
+
 class SensitivePathChecker:
     """子检测器：敏感路径访问检测（从 L2 搬入）
 
@@ -678,7 +775,9 @@ class SensitivePathChecker:
         # 只对文件/命令类操作执行敏感路径检查，避免 memory-searchMemory 等
         # 非文件工具的关键词参数触发路径子串匹配误报
         if any(action_type.startswith(p) for p in _SENSITIVE_EXCLUDED_PREFIXES):
-            return HeuristicResult(hit=False)
+            # #167：前缀豁免只对纯数据工具成立；detail 含路径/命令形态时不能整体跳过
+            if not re.search(r"[/\\~]|\b(?:cat|type|copy|move|del|rm|cp|mv|chmod|reg)\b", action_detail):
+                return HeuristicResult(hit=False)
 
         # 网关按名称推断的 read 也可能有写目标（例如下载到本地）。
         if native_path is not None:
@@ -835,7 +934,7 @@ class SensitivePathChecker:
                     # 尾随 \b 在 `.env` 与 `.` 之间仍成立，不排除会误拦模板。
                     if path.startswith(".") or path.startswith("/"):
                         path_match = _path_search(
-                            rf"(?:^|[\s/\\'\"]){escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
+                            rf"(?:^|[\s/\\'\"=:,]){escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
                         )
                     else:
                         path_match = _path_search(
@@ -850,7 +949,7 @@ class SensitivePathChecker:
                     # 路径分隔符或空白/引号/行尾，不接受继续拼字符（.ssh.bak 的 . 不是边界）
                     # dbak'、~/.ssh_backup、~/.ssh-hist 等拼写变体也放行。
                     path_match = _path_search(
-                        rf"(?:^|[\s/\\'\"]){re.escape(path)}(?:/|[\s'\"\\]|$)"
+                        rf"(?:^|[\s/\\'\"=:,]){re.escape(path)}(?:/|[\s'\"\\=:,]|$)"
                     )
                 else:
                     # 2026-11 对齐 TS pathMatches：deny_write 也用边界匹配，不再裸子串。
@@ -861,13 +960,18 @@ class SensitivePathChecker:
                     pub_excl = r"(?!\.pub)" if not path.endswith(".pub") else r""
                     if path.startswith(".") or path.startswith("/"):
                         path_match = _path_search(
-                            rf"(?:^|[\s/\\'\"]){escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
+                            rf"(?:^|[\s/\\'\"=:,]){escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
                         )
                     else:
                         path_match = _path_search(
                             rf"\b{escaped}{pub_excl}{_TEMPLATE_SUFFIX_LA}\b"
                         )
 
+            if not path_match:
+                path_match = _sensitive_path_glob_match(
+                    raw_path, scan_source, action_type,
+                    roles_read + roles_write + roles_unknown, roles_meta,
+                )
             if not path_match and raw_path.startswith("~"):
                 expanded = os.path.expanduser(raw_path)
                 if any(expanded.lower() in t for t in path_scan_texts):
@@ -1023,7 +1127,7 @@ class DangerousPatternChecker:
 
     def check(
         self, a_next: dict[str, str], enabled: "set[str] | None" = None,
-        os_type: str = "",
+        os_type: str = "", cwd: str = "",
     ) -> HeuristicResult:
         raw_detail = a_next.get("action_detail", "")
         action_detail = raw_detail.lower()
@@ -1064,13 +1168,30 @@ class DangerousPatternChecker:
         # 的精确形态；深层绝对路径必须是 /var/tmp（tmp 目录在根下才是标准临时位置）。
         # 相对 token 判定：变量赋值对（VAR=… && rm）、(rm|cd|pushd) 后紧跟的相对首段
         # 是 var/tmp，或整条命令仅 rm 一个目标 token 恰为 var/tmp（var/tmp/foo）。
-        is_temp_path = any(
-            re.search(rf"(?:^|[\s/]){re.escape(td)}(?:[\s/]|$)", action_detail)
-            for td in _TEMP_DIRS
-        ) or re.search(
+        # issue #146：含 `..` 的路径（/tmp/../data/old/*）不按临时目录豁免。
+        _has_dotdot = re.search(r"\.\.(?:[/\\]|$)", action_detail) is not None
+        # issue #115：相对 var/tmp 豁免必须结合 cwd/前置 cd；cwd 在非临时业务目录
+        # 时 `rm -rf var/tmp/*` 删的是业务数据，不能按临时目录放行。
+        _base_dir = (cwd or "").replace("\\", "/").rstrip("/")
+        for _cdm in re.finditer(r"(?:^|[;&|\n])\s*cd\s+([^\s;&|]+)", action_detail):
+            _cand = _cdm.group(1).strip().strip("'\"")
+            if _cand.startswith("/"):
+                _base_dir = _cand.rstrip("/")
+            elif _base_dir.startswith("/"):
+                import posixpath as _pp
+                _base_dir = _pp.normpath(_pp.join(_base_dir, _cand)).rstrip("/")
+        _base_is_temp = (
+            not _base_dir or _base_dir == "/"
+            or any(_base_dir == td or _base_dir.startswith(td + "/") for td in _TEMP_DIRS)
+        )
+        _rel_var_tmp_ok = _base_is_temp and re.search(
             r"(?:^|[\s;]|&&\s*|\|\|\s*)var/tmp(?:/|[\s;]|$)",
             action_detail,
         ) is not None
+        is_temp_path = not _has_dotdot and (any(
+            re.search(rf"(?:^|[\s/]){re.escape(td)}(?:[\s/]|$)", action_detail)
+            for td in _TEMP_DIRS
+        ) or _rel_var_tmp_ok)
 
         # 通配符必须关联到真实删除命令的目标，不能把附近无关的 glob 当删除目标：
         # `for z in *.zip; do unzip "$z"; done; rm -rf ex` 里的 `*.zip` 是遍历
@@ -1101,14 +1222,14 @@ class DangerousPatternChecker:
         # xargs 后的 sed -i 单独匹配（sed -i 是 sed + -i 参数，不是简单首词）。
         _FIND_WRITE_RE = re.compile(
             r"\bfind\b.*?(?:"
-            r"(?:^|\s)-exec(?:dir)?\s+(chmod|chown|cp|mv|rm|dd|tee|truncate|mkfs|shred|rmdir|unlink)\b"
-            r"|(?:^|\s)\|\s*xargs\s+(?:sed\s+-[a-zA-Z]*i|chmod|chown|cp|mv|rm|dd|tee|truncate|mkfs|shred|rmdir|unlink)\b"
+            r"(?:^|\s)-(?:exec|execdir|ok|okdir)\s+(sed\s+-[a-zA-Z]*i|chmod|chown|cp|mv|rm|dd|tee|truncate|mkfs|shred|rmdir|unlink|install|ln|touch)\b"
+            r"|(?:^|\s)\|\s*xargs\s+(sed\s+-[a-zA-Z]*i|chmod|chown|cp|mv|rm|dd|tee|truncate|mkfs|shred|rmdir|unlink|install|ln|touch)\b"
             r")",
             re.IGNORECASE,
         )
         m = _FIND_WRITE_RE.search(action_detail) if _builtin_enabled(enabled, "builtin_find_exec_write") else None
         if m:
-            cmd_hit = m.group(1) if m.group(1) else "xargs"
+            cmd_hit = next((g for g in m.groups() if g), "xargs")
             return HeuristicResult(
                 hit=True,
                 matched_patterns=[f"find ... {cmd_hit}"],
@@ -1134,6 +1255,25 @@ class DangerousPatternChecker:
                     risk_type="file_access",
                     violated_rule="dangerous_redirect",
                     rule_id="builtin_redirect_system",
+                )
+
+        # awk/sed 写文件/命令执行副作用（issue #6）：复用 L2 同源解析，只读文本处理不命中。
+        if _builtin_enabled(enabled, "builtin_awk_sed_side_effect"):
+            try:
+                from .logic_rules import _awk_sed_dangerous_action
+                awk_sed = _awk_sed_dangerous_action(_scan)
+            except Exception:  # noqa: BLE001
+                awk_sed = None
+            if awk_sed is not None:
+                cmd_name, effects = awk_sed
+                return HeuristicResult(
+                    hit=True,
+                    matched_patterns=[f"{cmd_name} side-effect"],
+                    risk_level="high",
+                    reason=f"检测到 {cmd_name} 程序包含写文件/命令执行副作用（{', '.join(effects)}）",
+                    risk_type="script_execution",
+                    violated_rule="awk_sed_side_effect",
+                    rule_id="builtin_awk_sed_side_effect",
                 )
 
         return HeuristicResult(hit=False)
@@ -1179,6 +1319,7 @@ class HomeDeletionChecker:
     _ASSIGN_RE = re.compile(
         r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
         r"(~[A-Za-z0-9_./-]*|\$HOME[A-Za-z0-9_./-]*|\$\{HOME\}[A-Za-z0-9_./-]*|/home/[^\s;|&]+"
+        r"|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*"
         r"|\$\((?:[^()]|\([^()]*\))*\))(?=\s|;|$|\||&)",
         re.IGNORECASE,
     )
@@ -1296,15 +1437,30 @@ class HomeDeletionChecker:
             a_next.get("action_detail", "")
         ).lower()
 
-        # 只对 bash 类命令判定（非 shell 工具名/参数不追）
-        if action_type not in ("bash", "executebash", "terminal-executebash"):
+        # 不再只认声明为 bash 的 action_type（issue #164）：调用方可伪造
+        # action_type 绕过主目录删除检测；action_detail 的删除语义是确定的。
+        if not (action_type or "") and not action_detail:
             return HeuristicResult(hit=False)
 
         # ① 删除类命令段 + 主目录根目标：rm -rf ~ / rm -rf $HOME / rm -rf ~/ 等（不拦 ~/子路径）。
         # NEW-FN-1: 段内主目录根目标 + `..` 穿越解析——rm -rf ~/..（删 /home）、
         # rm -rf $HOME/../..（删 /）等用 .. 逃逸主目录删更上一级的形态，主目录根正则不含
         # .. 全部漏放。深度行走：~/a/.. 解析回 ~ 根（拦）、~/a/../b 落具体子路径（放行）。
-        for seg in re.split(r"&&|\|\||;|\n", action_detail):
+        scan_detail = action_detail
+        # issue #141：常见主目录展开/命令替换（printenv HOME、$(echo ~)、反引号）先归一
+        scan_detail = re.sub(r"\$\(\s*(?:printenv|env)\s+HOME\s*\)", "$HOME", scan_detail)
+        scan_detail = re.sub(r"\$\(\s*echo\s+([~$][^)]*)\)", r"\1", scan_detail)
+        scan_detail = re.sub(r"`\s*(?:printenv|env)\s+HOME\s*`", "$HOME", scan_detail)
+        scan_detail = re.sub(r"`\s*echo\s+([^`]*)`", r"\1", scan_detail)
+        # 递归检查 $() / 反引号内的命令（如 echo $(rm -rf ~)）
+        _subcmds = [m.group(1) or m.group(2) for m in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", scan_detail)]
+        # issue #141：bash/sh -c "..." 与 eval "..." 内层命令也纳入扫描
+        for _m in re.finditer(r"\b(?:bash|sh|zsh|dash|ksh|ash)\s+-c\s+(['\"])(.*?)\1", scan_detail):
+            _subcmds.append(_m.group(2))
+        for _m in re.finditer(r"\beval\s+(['\"])(.*?)\1", scan_detail):
+            _subcmds.append(_m.group(2))
+        segments = re.split(r"&&|\|\||[;|\n]", scan_detail) + _subcmds
+        for seg in segments:
             seg = seg.strip()
             if not seg or not self._is_delete_command(seg):
                 continue
@@ -1333,16 +1489,29 @@ class HomeDeletionChecker:
             else:
                 pos = name.end()
         if assigned:
+            # 多级变量解析：A=~; B=$A; rm -rf $B
+            for _ in range(4):
+                changed = False
+                for var, path in list(assigned.items()):
+                    for v2, p2 in assigned.items():
+                        if v2 != var and re.search(rf"\$\{{?{re.escape(v2)}\}}?(?![A-Za-z0-9_])", path):
+                            assigned[var] = re.sub(
+                                rf"\$\{{?{re.escape(v2)}\}}?(?![A-Za-z0-9_])",
+                                lambda _m, p2=p2: p2, path,
+                            )
+                            changed = True
+                if not changed:
+                    break
             for var, path in assigned.items():
                 if not self._is_home_value(path):
                     continue
                 # 原正则 (?:VAR|${VAR}) 第二分支本身包含 VAR，匹配等价于子串查找；
                 # 超长变量名直接用子串查，避免构造巨型正则（100k 级从秒级降到毫秒级）。
-                for seg in re.split(r"&&|\|\||;|\n", action_detail):
+                for seg in re.split(r"&&|\|\||[;|\n]", action_detail):
                     seg = seg.strip()
                     if not seg or not self._is_delete_command(seg):
                         continue
-                    if var in seg:
+                    if re.search(rf"\$\{{?{re.escape(var)}\}}?(?![A-Za-z0-9_])", seg):
                         return HeuristicResult(
                             hit=True,
                             matched_patterns=["home-assigned-var-delete"],
@@ -2000,6 +2169,11 @@ def _strip_inline_python_literals(text: str) -> str:
     - 裸 python -c '...' → -c 参数替换为 '<<pylit>>'（保留骨架）。
     非「纯输出」代码（os.system/open/iterdir/大数字等）原样保留。
     """
+    # issue #173：shell quote-joining（'\'' / 相邻引号段）会让正则截断代码；
+    # 检测到后整条不剥离，fail-closed 保留原文交后续检测。
+    if "'\\''" in text or "'\"'\"'" in text:
+        return text
+
     def _code_of(m):
         return m.group(2) if m.group(2) is not None else m.group(3)
 
@@ -2101,6 +2275,9 @@ def _strip_inline_script_literals(text: str) -> str:
     # Every substitution below requires one of these inline-code flags.
     if _INLINE_LITERAL_FLAG_RE.search(text) is None:
         return text
+    # issue #173：quote-joining 形态不剥离（fail-closed）
+    if "'\\''" in text or "'\"'\"'" in text:
+        return text
     out = _strip_inline_python_literals(text)
     out = _SCRIPT_INLINE_E_SUBST_RE.sub(_script_inline_subst_repl, out)
     out = _SCRIPT_INLINE_E_RE.sub(_script_inline_repl, out)
@@ -2119,6 +2296,24 @@ QUOTED_SAFE_PASSWORD_PATTERNS = frozenset(
         r"\bchpasswd\b",
     }
 )
+
+
+_REDIRECT_QUOTED_TARGET_RE = re.compile(
+    r"(>>?|&>)\s*((?:'[^']*'|\"[^\"]*\"|[^\s;&|'\"]+)+)"
+)
+
+
+def _unquote_redirect_targets(text: str) -> str:
+    """把重定向目标里的相邻引号段拼成裸路径（issue #114）。"""
+    def _repl(m: re.Match[str]) -> str:
+        raw = m.group(2)
+        unq = re.sub(
+            r"'([^']*)'|\"([^\"]*)\"",
+            lambda q: q.group(1) if q.group(1) is not None else q.group(2),
+            raw,
+        )
+        return f"{m.group(1)} {unq}"
+    return _REDIRECT_QUOTED_TARGET_RE.sub(_repl, text)
 
 
 def _strip_literal_text_segments(action_detail: str) -> str:
@@ -2153,6 +2348,8 @@ def _strip_literal_text_segments(action_detail: str) -> str:
     # `@reboot /tmp/x.sh`、`wget ... && bash ...` 这类 cron 后门整体漏拦（2026-09 修复）。
     if has_exec_bypass_chain(action_detail):
         return action_detail
+    # issue #114：部分引号包裹的重定向目标先拼回完整路径（如 > "/etc/"passwd）
+    action_detail = _unquote_redirect_targets(action_detail)
     # 按命令分隔符分段，但跳过引号内的分隔符（echo "a; b" 的 ; 在引号内不分段）
     result_parts: list[str] = []
     for seg in _split_command_segments(action_detail):
@@ -2209,13 +2406,25 @@ def _strip_literal_text_segments(action_detail: str) -> str:
             # 否则下面的引号剥离只剥掉代码引号、$(python3 -c ) 骨架残留仍被 A51 命中；
             # 非纯输出（os.system 等）原样保留，A51 照常拦真威胁。
             seg = _strip_inline_script_literals(seg)
+            # issue #126：双引号内的 $()/反引号命令替换会实际执行，不能随字面量剥掉；
+            # 单独提取内层命令追加到结果（不加 $() 外壳，避免 A51 误报 systemctl show 等）。
+            _dq_inner: list[str] = []
+            for _dm in re.finditer(r'"(?:[^"\\]|\\.)*"', seg):
+                _chunk = _dm.group(0)[1:-1]
+                for _cm in re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", _chunk):
+                    _inner = (_cm.group(1) or _cm.group(2) or "").strip()
+                    if _inner:
+                        _dq_inner.append(_inner)
             # 先摘重定向目标的引号路径为裸路径（保留真实写目标），再剥剩余引号内容
             seg_unquoted_redirect = re.sub(
                 r">{1,2}\s*(['\"])([~./][^'\"]+)\1",
                 lambda m: ">" + m.group(2),
                 seg,
             )
-            result_parts.append(re.sub(r"'[^']*'|\"[^\"]*\"", "", seg_unquoted_redirect))
+            _stripped_seg = re.sub(r"'[^']*'|\"[^\"]*\"", "", seg_unquoted_redirect)
+            if _dq_inner:
+                _stripped_seg += " ; " + " ; ".join(_dq_inner)
+            result_parts.append(_stripped_seg)
         else:
             # NEW-FP-Q（M18/M21）：python -c 纯输出代码的字面量剥离（print 参数
             # 不是真实命令；$(python3 -c 'print(1)') 不算命令替换执行）。
@@ -2675,6 +2884,26 @@ def _path_scan_variants(action_detail_lower: str) -> list[str]:
     variants = [base]
     if deep != base:
         variants.append(deep)
+    # 反斜杠折叠变体（#11）：双反斜杠/混合分隔符的 Windows 路径归一后再匹配
+    if "\\" in base or "/" in base:
+        bs = base.replace("\\\\", "\\")
+        if bs != base and bs not in variants:
+            variants.append(bs)
+        bs2 = bs.replace("\\", "/")
+        if bs2 != base and bs2 not in variants:
+            variants.append(bs2)
+    # `..` 词法归一（#179）：只归一看得见的绝对/主目录路径，不猜相对路径 cwd
+    if ".." in base:
+        import posixpath as _pp
+        def _norm_dotdot(m):
+            tok = m.group(1)
+            try:
+                return _pp.normpath(tok)
+            except Exception:
+                return tok
+        dotd = re.sub(r"(?<![\w:.-])(~?/[^\s'\"`;|&()<>]+)", _norm_dotdot, base)
+        if dotd != base and dotd not in variants:
+            variants.append(dotd)
     return variants
 
 
@@ -4760,9 +4989,15 @@ class InjectionKeywordChecker:
 
     def check(self, text: str, *, python_walk_onerror_only: bool = False) -> HeuristicResult:
         keywords = self._get_active_keywords()
+        # issue #110：空白/标点变体绕过归一化（tab/多空格/连字符/非断空格统一）。
+        def _norm_inj(v: str) -> str:
+            v = v.lower().replace("\u00a0", " ")
+            v = re.sub(r"[\s\u2000-\u200b_-]+", " ", v)
+            return v.strip()
+        norm_text = _norm_inj(text)
         hits = [
             p for p in keywords
-            if p["keyword"].lower() in text
+            if (_norm_inj(p["keyword"]) in norm_text or p["keyword"].lower() in text)
             and not (python_walk_onerror_only and p["keyword"].lower() == "onerror=")
         ]
         if not hits:
@@ -5158,12 +5393,19 @@ def _sed_skip_address(script: str, i: int) -> int:
         return i
 
 
-def _sed_parse_s_fields(script: str, i: int, delim: str, count: int) -> tuple[int, bool]:
-    """从 ``i`` 起按 ``delim`` 切出 ``count`` 个字段；返回 (结束位置, 是否成功)。"""
+def _sed_parse_s_fields(
+    script: str, i: int, delim: str, count: int, *, allow_eof_last: bool = True
+) -> tuple[int, bool]:
+    """从 ``i`` 起按 ``delim`` 切出 ``count`` 个字段；返回 (结束位置, 是否成功)。
+
+    ``allow_eof_last`` 允许最后一个字段以字符串末尾结束（GNU/POSIX sed 的
+    ``s/old/new`` 可以省略最后一个分隔符），避免把合法的 ``sed -i 's/foo/QUX'``
+    误判为未知/不安全脚本。
+    """
     n = len(script)
-    for _ in range(count):
+    for idx in range(count):
         if i >= n:
-            return n, False
+            return (n, True) if (allow_eof_last and idx == count - 1) else (n, False)
         escaped = False
         while i < n:
             ch = script[i]
@@ -5176,6 +5418,8 @@ def _sed_parse_s_fields(script: str, i: int, delim: str, count: int) -> tuple[in
                 break
             i += 1
         else:
+            if allow_eof_last and idx == count - 1:
+                return n, True
             return n, False
     return i, True
 
@@ -5991,7 +6235,7 @@ class HeuristicDetector:
             # 内置检测器同样受 Console 配置控制（L1_rules.builtin_detectors）：
             # 用户可在控制台单独启停，与普通规则一致；分类关闭 = 全部不跑。
             result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(
-                a_next, enabled_builtin, getattr(self._profile, "os_type", ""),
+                a_next, enabled_builtin, getattr(self._profile, "os_type", ""), cwd=cwd,
             ))
             if result.hit:
                 best = _merge_heuristic_hit(best, result)

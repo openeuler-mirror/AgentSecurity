@@ -68,8 +68,9 @@ async def websocket_events(ws: WebSocket):
     if not _ws_origin_allowed(ws):
         await ws.close(code=1008)
         return
-    # 2) 鉴权
-    if sp.auth_enabled() and not sp.check_token(_ws_token(ws)):
+    # 2) 鉴权：WS 推送的是所有 agent 的命令原文（全局聚合视图），只允许全局
+    #    token；逐 agent token 即使有效也不得订阅（否则跨 agent 原文泄露）。
+    if sp.auth_enabled() and not sp.is_global_token(_ws_token(ws)):
         await ws.close(code=1008)
         return
     # 3) 在线连接数上限。uvicorn 的 limit_concurrency 只在 HTTP 协议实现里

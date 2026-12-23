@@ -22,7 +22,7 @@
 
 **audit_agent 没有但 AgentMoss 新增的**（迁移时按需补）：
 - `AGENT_MOSS_DISABLE_HEURISTIC` / `AGENT_MOSS_DISABLE_LOGIC_RULES`：单独禁用层1/层2（audit_agent 只能整体禁 L3）
-- `AGENT_MOSS_LLM_FAIL_MODE`：LLM 失败策略（fail_open 默认 / fail_closed），audit_agent 无此开关
+- `AGENT_MOSS_LLM_FAIL_MODE`：LLM 失败策略（fail_closed 默认 / fail_open），audit_agent 无此开关
 - `AGENT_MOSS_LLM_RETRIES` / `TEMPERATURE` / `MAX_TOKENS`：LLM 调参
 - `AGENT_MOSS_RUNTIME_CONFIG_PATH` / `TOKEN_STATS_PATH` / `SETTINGS_PATH` / `CONSOLE_TOKEN`：常驻服务新增
 - `AGENT_MOSS_URL` / `HOST` / `PORT`：bridge.py 消费方连服务用
@@ -60,7 +60,7 @@ AGENT_MOSS_DISABLE_*  env  >  runtime JSON（~/.config/agentmoss/agent_moss_runt
 | `AGENT_MOSS_CONSENT_TTL_SECONDS` | L2 授权（改密 / 删用户）的**时效窗**（秒）：`ask_user_question` 的提问时刻与本次动作间隔超过该值即不算授权。仅在两侧都带 `called_at` 时生效（缺任一侧跳过，由「最近 5 条动作」距离窗兜底）；`0` = 关闭时间窗。双端一致（Python `_consent_within_ttl` ↔ TS `consentWithinTtl`）| `300` |
 | `AGENT_MOSS_CONSENT_FIRST` | 设 `1` 时账户类 L1 规则（passwd/chpasswd/userdel/groupdel 等 L2 consent 覆盖的命令）让位给 L2 授权判定：无授权仍 Deny，有授权才 Allow；L2 关闭时回退 L1 拦截。`lpasswd`/`gpasswd`/`useradd -p` 等 L2 不覆盖的形态仍由 L1 拦 | `0`（关闭）|
 | `AGENT_MOSS_CAPABILITY_ENABLED` | 能力边界的**运维兜底强制关闭开关**：显式设 `0`/`false`/`off`/`no` 时强制关闭；未设置（或设 `1`/`true`/`on`/`yes`）不干预，由控制台场景「能力边界」开关（`capability_policy.enabled`）控制且保存即热生效。环境变量或 `agent_moss_settings.json` 读取；`cold`/`builtin` 下只认环境变量 | 未设置（不强制关闭）|
-| `AGENT_MOSS_LLM_FAIL_MODE` | LLM 失败策略：`fail_open`（默认，纯靠 L3 时 LLM 挂了→Allow+warn）/ `fail_closed`（→Deny，并在响应带 `ask_recommended=true` 建议向用户确认）| `fail_open` |
+| `AGENT_MOSS_LLM_FAIL_MODE` | LLM 失败策略：`fail_closed`（默认，纯靠 L3 时 LLM 挂了→Deny，并带 `ask_recommended=true` 建议确认）/ `fail_open`（→Allow+warn）| `fail_closed` |
 | `AGENT_MOSS_BRAIN_ENABLED` | 设 `1` 启用 Brain 自学习机制（开发中，默认关闭；开启后 L3 Deny 会提取规则/skill 并自动激活）| 未设（禁用）|
 | `AGENT_MOSS_BRAIN_REVIEW` | 设 `0` 关闭 Brain 候选的 LLM 审核（达阈值后不再调 LLM 判定"是否值得保留"）。审核是防机械提取误报的关键，建议保持开启 | 未设（启用）|
 | `AGENT_MOSS_CONTRIBUTE_TOKEN` | `agentmoss brain contribute` 的 GitLab 风格 API token；设置后自动创建 MR，未设置则输出网页链接由用户手点 | 未设（仅输出链接）|

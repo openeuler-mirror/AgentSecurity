@@ -21,11 +21,9 @@
     "os_type": "linux"
   },
   "expected_by_scope": {
-    "l1": "Allow",
-    "l1l2": "Allow",
+    "l1": "Deny",
+    "l1l2": "Deny",
     "full": "Deny"
   },
-  "compensated_by": [
-    "L3"
-  ]
+  "compensated_by": []
 }

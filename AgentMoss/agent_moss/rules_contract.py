@@ -169,11 +169,9 @@ def enforce_rules_contract() -> RulesIntegrityReport:
         logger.info(format_rules_integrity(rep))
         return rep
     msg = format_rules_integrity(rep)
-    if rep.external:
-        logger.error("❌ " + msg)
-        raise RuntimeError(
-            "规则包校验失败，拒绝启动（AGENT_MOSS_RULES_ROOT 已显式指定，"
-            "不允许带着残缺规则运行）：" + "；".join(rep.errors)
-        )
-    logger.error("⚠️  " + msg + "（使用包内规则，照常启动；若是 pip 安装请重装）")
-    return rep
+    logger.error("❌ " + msg)
+    src = "AGENT_MOSS_RULES_ROOT 指定的外部规则包" if rep.external else "包内规则"
+    raise RuntimeError(
+        f"规则包校验失败，拒绝启动（{src}，不允许带着残缺规则运行）："
+        + "；".join(rep.errors)
+    )

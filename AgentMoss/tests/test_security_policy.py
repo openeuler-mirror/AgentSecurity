@@ -124,6 +124,8 @@ def test_per_agent_token_binds_agent_id(monkeypatch):
 def test_per_agent_token_binds_review_agent_id(monkeypatch):
     monkeypatch.setenv("AGENT_MOSS_AUTH_MODE", "auto")
     monkeypatch.setenv("AGENT_MOSS_AGENT_TOKENS", "xiaoo=tok-x,opendesk=tok-o")
+    # 生产鉴权开启时内联 sessions 需显式开关（#178/#198）；本用例只验证 agent 绑定。
+    monkeypatch.setenv("AGENT_MOSS_ALLOW_INLINE_REVIEW", "1")
     client = TestClient(create_app())
     body = {"agent_id": "opendesk", "sessions": [
         {"session_id": "s", "action_history": [

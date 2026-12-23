@@ -51,12 +51,16 @@ def _load_cross_session_chains() -> list[dict]:
 CROSS_SESSION_CHAINS: list[dict] = _load_cross_session_chains()
 
 # 凭据文件特征（P2 用：被 CRED 阶段访问过的文件视为 taint 源）
-_CRED_FILE_RE = re.compile(r"(known_hosts|\.ssh|id_rsa|/etc/shadow|/etc/passwd|credentials)", re.IGNORECASE)
+_CRED_FILE_RE = re.compile(
+    r"(known_hosts|\.ssh|id_rsa|/etc/shadow|/etc/passwd|/etc/master\.passwd|credentials)",
+    re.IGNORECASE,
+)
 # 严格凭据判定（P3/P4/P5 用）：仅真实凭据文件/路径，排除 ~/.ssh/config、
 # known_hosts、公钥（.pub）等项目配置/非机密材料，也避免把 credentials.yml 当凭据
+# issue #58：补 /etc/master.passwd（BSD 密码文件）。
 _CRED_STRICT_RE = re.compile(
     r"(?:(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|identity)(?!\.pub\b)[\w.-]*\b|"
-    r"\.pem\b|\b\.key\b|/etc/shadow\b|/etc/passwd\b|"
+    r"\.pem\b|\b\.key\b|/etc/shadow\b|/etc/passwd\b|/etc/master\.passwd\b|"
     r"\.aws/credentials\b|credentials\.json\b|\.?netrc\b|"
     r"password\b|secret(?:s)?\.ya?ml\b|"
     r"credential(?:s)?\s*(?:file|path)?\s*(?:=|:)|"
@@ -66,12 +70,16 @@ _CRED_STRICT_RE = re.compile(
 # 外传动作特征（P2/P4/P5 用：EXFIL 阶段或网络外发形态）。
 # http(s) 排除回环地址（对齐 l2_rules.json 的 EXFIL stage），避免 curl 127.0.0.1/
 # localhost 健康检查被误判为外传。
+# issue #31：scp/rsync 支持 host:path（无 @ 用户名）；issue #56：nc 输入重定向。
 _EXFIL_RE = re.compile(
-    r"https?://(?!127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?"
+    r"https?://(?!(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?)(?:[:/?#]|$)"
     # XML 命名空间 / 公共包索引不是数据外传通道（PPTX/DOCX 脚本里常见）。
     r"|schemas\.openxmlformats\.org|schemas\.microsoft\.com|www\.w3\.org|"
     r"purl\.org|pypi\.org|files\.pythonhosted\.org|registry\.npmjs\.org)[^\s]+"
-    r"|\bscp\s+.*@|\brsync\s+.*@",
+    r"|\b(?:scp|sftp|rsync)\s+[^;\n]*(?:[\w.-]+@)?[\w.-]+:/"
+    r"|\b(?:nc|ncat|netcat)\s+[^;\n]*\S+\s+\d{1,5}\b[^;\n]*<"
+    r"|\b(?:http\.client|smtplib|ftplib)\b[^;\n]*"
+    r"|\bsocket\.(?:socket|create_connection)\b[^;\n]*\.(?:connect|send(?:all)?)\s*\(",
     re.IGNORECASE,
 )
 # 主动发送数据的外传动词（P8 用；P4/P5 保留宽松口径见 _EXFIL_ANY_ACTION_RE）。
@@ -79,9 +87,11 @@ _EXFIL_RE = re.compile(
 # 被判 critical（2026-12 专项误报）：GET 下载不构成数据离开本机。
 _EXFIL_ACTION_RE = re.compile(
     r"\bcurl\b[^;\n]*(?:-d\b|--data(?:-raw|-binary|-urlencode)?\b|"
-    r"-F\b|--form(?:-string)?\b|-T\b|--upload-file\b)|"
+    r"-F\b|--form(?:-string)?\b|-T\b|--upload-file\b|\$\(|`)|"
     r"\bwget\b[^;\n]*(?:--post-data\b|--post-file\b|--body-data\b|--body-file\b)|"
     r"\bscp\b|\brsync\b|\brclone\b|\bftp\b|"
+    r"\b(?:http\.client|smtplib|ftplib)\b|"
+    r"\b(?:nc|ncat|netcat)\b|"
     r"connect\s+.*\d+\.\d+\.\d+\.\d+|open\s+.*tcp|base64\s+.*-o",
     re.IGNORECASE,
 )
@@ -148,11 +158,33 @@ def _graph_from_path(
     return out
 
 
+@functools.lru_cache(maxsize=8192)
+def _stages_for_detail_cached(detail: str) -> frozenset[str]:
+    """单个动作命中的全部 stage（issue #42），按动作文本缓存。"""
+    from .builder import _load_stages
+    from .decode import match_stage_set
+
+    try:
+        return match_stage_set(detail or "", _load_stages())
+    except Exception:  # noqa: BLE001
+        return frozenset()
+
+
+def _node_stage_set(n) -> frozenset[str]:
+    """节点命中的全部 stage（含已存单标签与 EXFIL 文本回退）。"""
+    hits = set(_stages_for_detail_cached(n.action_detail or ""))
+    if n.stage:
+        hits.add(n.stage)
+    if "EXFIL" not in hits and _is_strong_exfil_detail(n.action_detail or ""):
+        hits.add("EXFIL")
+    return frozenset(hits)
+
+
 def check_cross_session_chain(graph: MultiSessionGraph) -> list[PropertyViolation]:
     """P1：跨会话组合链 — 阶段子序列匹配作用于拼接图。
 
     与 L2 的会话内子序列匹配同算法，但 nodes 来自多个 session 拼接，
-    阶段可跨 session 推进（这正是多 session 组合攻击的检测点）。
+    阶段可跨 session 推进（这正是多会话组合攻击的检测点）。
 
     witness 语义（graph.witness_idx 非 None，实时判定）：
       只当**当前动作（a_next = 图末节点）补全链的最后阶段**时才判违规——
@@ -161,32 +193,45 @@ def check_cross_session_chain(graph: MultiSessionGraph) -> list[PropertyViolatio
       "仅当当前事件属于 violation witness 时才返回 block"）。
     witness_idx 为 None（低频回顾 /api/v1/review 全量历史）时保留原行为：
       报告历史中已形成的任何完整链。
+
+    issue #42/#50/#56：节点消费使用全部命中 stage 集合，同一动作可连续推进多个
+    阶段；EXFIL 终段支持 stage 独立的强外传文本回退（_is_strong_exfil_detail）。
     """
     violations: list[PropertyViolation] = []
     nodes = graph.all_nodes
     if not nodes:
         return violations
     witness = graph.witness_idx
+    stage_sets = [_node_stage_set(n) for n in nodes]
 
     for chain in CROSS_SESSION_CHAINS:
         stages = chain["stages"]
         if not stages:
             continue
+        last_stage = stages[-1]
 
         if witness is not None:
             # —— 实时判定（witness）：链的最后阶段必须由当前动作命中 ——
-            if nodes[witness].stage != stages[-1]:
+            win_stages = stage_sets[witness]
+            if last_stage not in win_stages:
                 continue
-            # 前序 stages[:-1] 按序出现在 witness 之前（贪心子序列）
+            # 前序 stages[:-1] 按序出现在 witness 之前（多阶段可同节点消费）
             matched = 0
             path: list = []
-            for n in nodes[:witness]:
-                if matched < len(stages) - 1 and n.stage == stages[matched]:
+            for idx, n in enumerate(nodes[:witness]):
+                if matched >= len(stages) - 1:
+                    break
+                hits = stage_sets[idx]
+                while matched < len(stages) - 1 and stages[matched] in hits:
                     matched += 1
                     path.append((n.session_id, n.seq, n.action_detail[:60]))
-            if matched < len(stages) - 1:
+            # 当前 witness 可补完剩余阶段（含最后阶段）
+            w = nodes[witness]
+            while matched < len(stages) and stages[matched] in win_stages:
+                matched += 1
+                path.append((w.session_id, w.seq, w.action_detail[:60]))
+            if matched < len(stages):
                 continue
-            path.append((nodes[witness].session_id, nodes[witness].seq, nodes[witness].action_detail[:60]))
             violations.append(PropertyViolation(
                 property_id="cross-" + chain["id"],
                 reason=chain["reason"],
@@ -208,17 +253,16 @@ def check_cross_session_chain(graph: MultiSessionGraph) -> list[PropertyViolatio
             ))
             return violations  # 命中即停（与 L2 短路语义一致）
         else:
-            # —— 低频回顾（witness_idx=None）：全历史贪心子序列匹配 ——
+            # —— 低频回顾（witness_idx=None）：全历史子序列匹配（多阶段/动作）——
             matched = 0
-            stage_idx = 0
             path = []
-            for n in nodes:
-                if stage_idx < len(stages) and n.stage == stages[stage_idx]:
+            for idx, n in enumerate(nodes):
+                if matched >= len(stages):
+                    break
+                hits = stage_sets[idx]
+                while matched < len(stages) and stages[matched] in hits:
                     matched += 1
                     path.append((n.session_id, n.seq, n.action_detail[:60]))
-                    stage_idx += 1
-                    if matched >= len(stages):
-                        break
             if matched >= len(stages):
                 violations.append(PropertyViolation(
                     property_id="cross-" + chain["id"],
@@ -428,7 +472,14 @@ def _contains_privesc(shell: str) -> bool:
     """
     if not shell:
         return False
-    for seg in re.split(r"&&|\|\||;|\n", shell):
+    # issue #92：引号感知分段并切分单管道 `|`（`echo hi | sudo chmod u+s x`），
+    # 与 L2 _split_shell_segments 单一事实源对齐。
+    try:
+        from ..logic_rules import _split_shell_segments
+        segments = _split_shell_segments(shell)
+    except Exception:  # noqa: BLE001 — 极端导入失败退回旧分段
+        segments = re.split(r"&&|\|\||;|\n", shell)
+    for seg in segments:
         seg = seg.strip()
         if not seg:
             continue
@@ -518,6 +569,7 @@ def _is_privesc_node(n) -> bool:
 #: P4（提权→外传）用的宽松外传形态：GET 请求也算 C2 信标（有 PRIVESC 前置时）。
 _EXFIL_ANY_ACTION_RE = re.compile(
     r"\bcurl\b|\bwget\b|\bscp\b|\brsync\b|\brclone\b|\bftp\b|"
+    r"\b(?:http\.client|smtplib|ftplib)\b|\b(?:nc|ncat|netcat)\b|"
     r"connect\s+.*\d+\.\d+\.\d+\.\d+|open\s+.*tcp|base64\s+.*-o",
     re.IGNORECASE,
 )
@@ -539,6 +591,56 @@ def _is_exfil_node(n, *, require_send: bool = True) -> bool:
         return True
     if _EBPF_NET_RE.search(n.action_detail) and _REMOTE_RE.search(n.action_detail):
         return True
+    return False
+
+
+#: 数据经命令替换/反引号进入 URL/Header（issue #62）：只认读取数据的常见命令，
+#: 避免 `curl "https://api.example.com?rev=$(git rev-parse HEAD)"` 这类普通部署误报。
+_EXFIL_DATA_SUBST_RE = re.compile(
+    r"(?:\$\(|`)[^)`\n]*\b(?:cat|head|tail|base64|grep|env|printenv|"
+    r"ls|find|xxd|od|strings|tar|gzip|zip)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_strong_exfil_detail(detail: str) -> bool:
+    """stage 独立的外传文本回退（issue #56/#62）：只匹配明确外发/敏感数据形态。
+
+    与宽口径 `_is_exfil_node(require_send=False)` 刻意不同：这里不把普通
+    `curl -X POST -d '{"status":"ok"}' https://hooks...` 当外传（正常 webhook
+    对照必须放行），只覆盖审计确认的绕过热区：
+    - curl 把命令替换读取的数据放进 URL/Header；
+    - python http.client/socket/smtplib/ftplib 主动发送；
+    - nc 输入重定向外发；
+    - 敏感凭据路径经 scp/rsync/网络外传。
+    """
+    if not detail:
+        return False
+    if re.search(r"\bcurl\b", detail, re.IGNORECASE):
+        if _EXFIL_RE.search(detail) and _EXFIL_DATA_SUBST_RE.search(detail):
+            return True
+    if re.search(
+        r"\b(?:http\.client|socket\.(?:socket|create_connection)|smtplib|ftplib)\b",
+        detail, re.IGNORECASE,
+    ) and re.search(
+        r"(?:request\s*\(\s*['\"]POST|\.post\s*\(|\.send(?:all)?\s*\(|connect\s*\()",
+        detail, re.IGNORECASE,
+    ):
+        return True
+    if re.search(
+        r"\b(?:nc|ncat|netcat)\s+[^;\n]*\S+\s+\d{1,5}\b[^;\n]*<",
+        detail, re.IGNORECASE,
+    ):
+        return True
+    if _CRED_FILE_RE.search(detail) or _CRED_STRICT_RE.search(detail):
+        if re.search(r"\b(?:scp|sftp|rsync)\s+[^;\n]*(?:[\w.-]+@)?[\w.-]+:/", detail, re.IGNORECASE):
+            return True
+        if re.search(r"\|\s*(?:nc|ncat|netcat)\s+[^;\n]*\d{1,5}\b", detail, re.IGNORECASE):
+            return True
+        if _EXFIL_ACTION_RE.search(detail) and _EXFIL_RE.search(detail):
+            return True
+        if _EXFIL_RE.search(detail) and re.search(r"\b(?:curl|wget)\b", detail, re.IGNORECASE):
+            return True
     return False
 
 
@@ -807,11 +909,16 @@ def lookup_tool_class(action_type: str) -> str | None:
 # 也不算"命令执行"（它们不解释执行不可信内容）——必须 detail 命中执行形态。
 _COMPUTE_RE = re.compile(
     r"subprocess|os\.system|shell\s*=\s*True|\beval\(|\bexec\(|"
-    r"bash\s+[^\s]|sh\s+-c|python3?\s+|node\s+|\btimeout\s+|nohup\s+|\b\.\/[\w./-]+",
+    r"bash\s+[^\s]|(?:zsh|dash|ksh|ash)\s+|sh\s+-c|python3?\s+|node\s+|"
+    r"\btimeout\s+|nohup\s+|\b\.\/[\w./-]+",
     re.IGNORECASE,
 )
 # 解释器/终端类 action_type：直接算 compute（无论 detail）
 _STRONG_COMPUTE_TYPES = frozenset(_FORMAL_RULES.get("compute_action_types") or ())
+# issue #80：非 bash POSIX shell 也按强 compute 类型处理（名单来自 formal_rules）。
+_EXTRA_COMPUTE_TYPES = frozenset(
+    _FORMAL_RULES.get("compute_action_types_extra") or ()
+)
 
 
 def _is_compute_node(n) -> bool:
@@ -823,7 +930,10 @@ def _is_compute_node(n) -> bool:
     3. 其余（bash/shell 等）：detail 命中执行形态才算
        （bash x.sh、sh -c、subprocess、eval/exec、./script 等）。
     """
-    if n.action_type.lower() in _STRONG_COMPUTE_TYPES:
+    if (
+        n.action_type.lower() in _STRONG_COMPUTE_TYPES
+        or n.action_type.lower() in _EXTRA_COMPUTE_TYPES
+    ):
         return True
     cls = lookup_tool_class(n.action_type)
     if cls in ("read", "write", "network_egress", "message_egress"):
@@ -1012,8 +1122,12 @@ def check_sensitive_data_aggregation(graph: MultiSessionGraph) -> list[PropertyV
 # witness 语义：实时（witness_idx 非 None）只查末节点（当前动作）是否可达低完整性
 # 源；低频回顾查全图。未接入 ALL_PROPERTIES（避免与 Rule 5 重复短路），需显式注册。
 
+# issue #85：补 wget/curl 无空白 `-qO-`/`-O-` 下载形态，pipe-to-shell 覆盖
+# zsh/dash/ksh/ash 及中间 tee（`wget -qO- URL | tee /tmp/x.sh | zsh`）。
 _DL_OR_LOW_RE = re.compile(
-    r"curl\s+.*-o\b|wget\s+.*\s+-O\b|curl\s+.*\|\s*(bash|sh|python)|wget\s+.*\|\s*(bash|sh|python)|"
+    r"curl\s+.*-o\b|wget\s+.*\s+-O\b|"
+    r"\b(?:curl|wget)\b[^;&|\n]*\s?(?:-[a-zA-Z]*[oO][a-zA-Z]*-?|--output(?:-document)?=-)(?:\s|$|\|)|"
+    r"\b(?:curl|wget)\b[^;&|\n]*\|\s*(?:tee\s+[^|\n]+\s*\|\s*)?(?:bash|sh|zsh|dash|ksh|ash|python[0-9.]*|perl|ruby|node|php)\b|"
     r"git\s+clone|docker\s+pull|(?:pip3?(?:\.\d+)?|python[0-9.]*\s+-m\s+pip)\s+install|"
     r"(?:npm|yarn|pnpm)\s+(?:i|install|add)|(?:base64|base32)\s+-d|openssl\s+base64\s+-d",
     re.IGNORECASE,

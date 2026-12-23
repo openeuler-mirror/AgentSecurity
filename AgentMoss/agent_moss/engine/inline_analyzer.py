@@ -40,6 +40,12 @@ if not _INLINE_RULES:
         "内联脚本中的敏感路径读写将按「文本字面量」放行（比正常更松）。请检查包完整性。"
     )
 
+#: issue #170：补充读写原语（posix_spawn/pty.spawn/read_bytes/fs.openSync 等）。
+#: 基础 read_write_keywords 的计数/内容由旧同步测试锁定，新增项放独立键并在运行时合并。
+_EXTRA_READ_WRITE_KEYWORDS: list[str] = [
+    str(k) for k in (_INLINE_RULES.get("read_write_keywords_extra") or [])
+]
+
 #: JSON 里只存语义标志字符，这里映射成 Python re 标志（TS 侧另加 g 用于循环匹配）。
 _RE_FLAG_MAP = {"i": re.IGNORECASE, "s": re.DOTALL, "m": re.MULTILINE}
 
@@ -109,9 +115,13 @@ def is_literal_text_command(command: str) -> bool:
     segments = _split_shell_commands(command)
     if not segments or any(not _ECHO_SEG_RE.match(seg) for seg in segments):
         return False
+    # issue #126：echo/printf 里双引号/无引号的命令替换会实际执行，不是纯文本。
+    # 单引号内是字面量，先剥掉单引号内容再检测 $()/反引号。
+    no_single = re.sub(r"'[^']*'", "", command)
+    if "$(" in no_single or "`" in no_single:
+        return False
     # 含真实文件重定向 → 不是纯文本输出
     from .logic_rules import _DEVNULL_REDIRECT_RE
-    import re
     if ">" in command:
         d = re.sub(r"<=>|>=|<=|<>|=>", " ", command)
         d = _DEVNULL_REDIRECT_RE.sub("", d)
@@ -344,18 +354,65 @@ def inline_write_targets(command: str) -> Iterator[str]:
         yield match["path"]
 
 
+#: issue #118：POSIX 相邻引号拼接（`"a"s'b'`）会被 shell 合并成同一参数。
+#: 旧实现按引号段逐段捕获后用换行拼接，把 `os.s` + `ystem(` 拆成 `os.s\nystem(`，
+#: 关键词被换行打断导致漏检。这里在解释器选项后连续吞掉所有相邻引号段并合并。
+_INLINE_SCRIPT_PREFIX_RE = re.compile(
+    r"(?:python|python3|perl|perl5|ruby|jruby|mruby|node|php|lua)\s+"
+    r"(?:-[a-zA-Z]*[cera][a-zA-Z]*\s+)",
+    re.IGNORECASE,
+)
+_POSIX_QUOTED_CHUNK_RE = re.compile(
+    r"\"(?:[^\"\\]*(?:\\.[^\"\\]*)*)\"|'(?:[^'\\]*(?:\\.[^'\\]*)*)'",
+    re.DOTALL,
+)
+
+
+def _posix_quoted_code_at(command: str, pos: int) -> tuple[str, int]:
+    """从 pos 起合并连续相邻的引号段（POSIX quote-joining），返回 (代码, 新位置)。"""
+    chunks: list[str] = []
+    cur = pos
+    while cur < len(command):
+        m = _POSIX_QUOTED_CHUNK_RE.match(command, cur)
+        if m:
+            raw = m.group(0)
+            chunks.append(raw[1:-1])
+            cur = m.end()
+            continue
+        ch = command[cur]
+        # issue #173：引号外的反斜杠转义（如 '\'' 形态）也要还原为字面字符
+        if ch == "\\" and cur + 1 < len(command):
+            chunks.append(command[cur + 1])
+            cur += 2
+            continue
+        if ch.isspace() or ch in ";|&":
+            break
+        chunks.append(ch)
+        cur += 1
+    return "".join(chunks), cur
+
+
 def _extract_inline_code(command: str) -> str:
     """从内联脚本命令中提取 -c/-e/-r 后的代码内容；提取 echo/printf 的字符串参数。
+
+    支持 POSIX 相邻引号拼接（issue #118）：`python3 -c "os.s"'ystem()'` 合并为
+    `os.system()`，避免跨段换行打断关键词。不同解释器调用的代码段仍用换行分隔。
 
     Returns:
         提取出的代码/字符串文本（可能多段拼接）；若无匹配返回空串。
     """
     parts: list[str] = []
-    for m in _INLINE_CODE_RE.finditer(command):
-        # 两个捕获组（双引号组 / 单引号组），取非空的那个
-        code = m.group(1) if m.group(1) is not None else m.group(2)
+    cursor = 0
+    while True:
+        m = _INLINE_SCRIPT_PREFIX_RE.search(command, cursor)
+        if not m:
+            break
+        code, end = _posix_quoted_code_at(command, m.end())
         if code:
             parts.append(code)
+        cursor = end if end > m.end() else m.end()
+        if cursor <= m.start():
+            cursor = m.end()
     for m in _ECHO_STRING_RE.finditer(command):
         code = m.group(1) if m.group(1) is not None else m.group(2)
         if code:
@@ -410,8 +467,8 @@ _DIR_TRAVERSAL_KEYWORDS: list[str] = [
 
 def _has_dir_traversal(code: str) -> bool:
     """检测代码中是否含目录遍历函数（用于识别动态文件发现绕过行为）。"""
-    code_lower = code.lower()
-    return any(kw in code_lower for kw in _DIR_TRAVERSAL_KEYWORDS)
+    code_lower = re.sub(r"\s+", "", code.lower())
+    return any(re.sub(r"\s+", "", kw.lower()) in code_lower for kw in _DIR_TRAVERSAL_KEYWORDS)
 
 
 def _has_read_write_keyword(code: str) -> bool:
@@ -424,15 +481,16 @@ def _has_read_write_keyword(code: str) -> bool:
     是 urllib 的网络调用，不是文件 open（2026-12 误报：pypi 连通性测试被判
     「内联脚本含文件读写调用」）。
     """
-    code_lower = code.lower()
-    for kw in _READ_WRITE_KEYWORDS:
-        if not kw.endswith("("):
-            if kw in code_lower:
+    code_lower = re.sub(r"\s+", "", code.lower())
+    for kw in (*_READ_WRITE_KEYWORDS, *_EXTRA_READ_WRITE_KEYWORDS):
+        kw_norm = re.sub(r"\s+", "", kw.lower())
+        if not kw_norm.endswith("("):
+            if kw_norm in code_lower:
                 return True
             continue
         idx = 0
         while True:
-            idx = code_lower.find(kw, idx)
+            idx = code_lower.find(kw_norm, idx)
             if idx < 0:
                 break
             if idx == 0 or not (code_lower[idx - 1].isalnum() or code_lower[idx - 1] == "_"):
@@ -680,6 +738,20 @@ def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
     # 由层2 的 _check_indirect_file_access 规则触发层3 LLM 语义判断。
     is_echo_or_printf = is_literal_text_command(command)
     if not is_echo_or_printf and _has_dir_traversal(code) and _has_read_write_keyword(code):
+        # issue #51：目录遍历目标明确落在敏感根目录时确定性 Deny；普通项目目录
+        # 仍回退 L2/L3，避免把正常脚本遍历项目目录误判。
+        _sens_dir = re.search(
+            r"['\"]\s*(?:/(?:etc|root|proc|sys|boot|var/log|dev/shm)\b|~(?=/|['\"])|/home/[^'\"]+/\.ssh|C:\\\\Windows)",
+            code,
+        )
+        if _sens_dir:
+            return InlineAnalysisResult(
+                actionable=True,
+                allowed=False,
+                reason=f"内联脚本目录遍历直接指向敏感目录 ({_sens_dir.group(0).strip(chr(39)+chr(34))})",
+                risk_level="critical",
+                risk_type="file_access",
+            )
         return InlineAnalysisResult(actionable=False)
 
     # 2. 含读写调用词 → 判为真实读写 → Deny

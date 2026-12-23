@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-gate-sec"
-version = "0.9.34"
+version = "0.9.35"
 description = "AgentGate V1 - AI Agent 数据采集与安全分析中间层服务"
 readme = "README.md"
 license = { text = "MIT" }

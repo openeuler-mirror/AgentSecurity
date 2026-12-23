@@ -100,14 +100,14 @@ def test_external_broken_package_refuses_to_start(root):
         enforce_rules_contract()
 
 
-def test_package_internal_broken_only_warns(monkeypatch):
-    """包内规则坏了只报错不抛（把已装好的引擎直接弄挂更糟，日志里能看见）。"""
+def test_package_internal_broken_fails_closed(monkeypatch):
+    """包内规则坏了同样拒绝启动（fail-closed，不允许带着残缺规则静默放行）。"""
     from agent_moss import rules_contract as rc
     monkeypatch.setattr(rc, "check_rules_assets", lambda: rc.RulesIntegrityReport(
         ok=False, schema_version=1, fingerprint="x",
         errors=["伪造的坏包"], external=False))
-    rep = rc.enforce_rules_contract()  # 不抛
-    assert rep.ok is False
+    with pytest.raises(RuntimeError, match="拒绝启动"):
+        rc.enforce_rules_contract()
 
 
 def test_format_line_contains_source_version_fingerprint():

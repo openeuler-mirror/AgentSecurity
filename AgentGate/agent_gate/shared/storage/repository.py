@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -28,7 +28,7 @@ from .archive import (
     sync_archive_directory,
 )
 from .db import Database, get_db
-from agent_gate.shared.instance_id import get_instance_id
+from agent_gate.shared.instance_id import get_instance_id, scoped_instance_id
 
 
 _STORAGE_STATUS_LOG_INTERVAL = 60.0
@@ -119,13 +119,16 @@ class Repository:
         user_prompt: str = "",
         os_type: str = "",
     ) -> None:
+        # ON CONFLICT 只在同一归属 agent 下更新元数据；跨 agent 复用 session_id
+        # 时绝不覆盖原会话的 cwd/user_prompt/os_type（路由层也会 403 拒绝）。
         self._db.execute_write(
             """INSERT INTO sessions (id, agent_id, cwd, user_prompt, os_type, status)
                VALUES (?, ?, ?, ?, ?, 'active')
                ON CONFLICT(id) DO UPDATE SET
                    cwd = excluded.cwd,
                    user_prompt = excluded.user_prompt,
-                   os_type = excluded.os_type""",
+                   os_type = excluded.os_type
+               WHERE sessions.agent_id = excluded.agent_id""",
             (session_id, agent_id, cwd, user_prompt, os_type),
         )
 
@@ -336,15 +339,18 @@ class Repository:
             ).fetchall()
         }
 
+        base_instance_id = get_instance_id()
         result = []
         for row in rows:
+            source_agent = agent_type_by_key.get(str(row.get("agent_key") or ""), "")
             result.append({
                 "session_id": row["session_id"],
-                "agent_id": agent_type_by_key.get(str(row.get("agent_key") or ""), ""),
+                "agent_id": source_agent,
                 "action_history": self.get_action_history(row["session_id"], per_session_limit),
-                # 本库所有会话都属于本安装实例：展示层脱敏按此 ID 判断「同实例不
-                # 隐藏」（对齐 TS buildSessionHistory 的 instance_id 注入）。
-                "instance_id": get_instance_id(),
+                # 展示层脱敏按 agent 身份隔离（而非仅按安装实例）：同 agent_type
+                # 多会话共享作用域，其他 agent 使用不同作用域，AgentMoss 会隐藏
+                # 其 action_detail/session_id，避免跨 agent 命令原文泄露（#207）。
+                "instance_id": scoped_instance_id(base_instance_id, source_agent),
             })
         return result
 
@@ -695,8 +701,15 @@ class Repository:
     # ---- Cleanup ----
 
     def cleanup_old_records(self, retention_days: int = 30) -> int:
-        """Delete records older than retention_days. Returns count of deleted rows."""
-        cutoff = datetime.now(timezone.utc).isoformat()
+        """Delete records older than retention_days. Returns count of deleted rows.
+
+        cutoff 必须按 retention_days 回退，并使用与 SQLite ``CURRENT_TIMESTAMP``
+        一致的 UTC ``YYYY-MM-DD HH:MM:SS`` 格式比较；此前直接用当前时刻的
+        isoformat 导致所有历史记录（含当天）都被删掉。
+        """
+        days = max(0, int(retention_days or 0))
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
+        cutoff = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
         total = 0
         cursor = self._db.execute_write(
             "DELETE FROM system_snapshots WHERE captured_at < ?",

@@ -68,6 +68,42 @@
     "require('https')",
     "require(\"https\")"
   ],
+  "_read_write_keywords_extra_comment": "补充现代运行时/语言原语（issue #170）：posix_spawn/pty.spawn/os.fork/fs.openSync/read_bytes 等；运行时与 read_write_keywords 合并，旧计数看护不受影响。",
+  "read_write_keywords_extra": [
+    "posix_spawn",
+    "pty.spawn",
+    "os.fork(",
+    "opensync(",
+    "read_bytes",
+    "read_text",
+    "write_bytes",
+    "write_text",
+    "fs.open",
+    "child_process",
+    "file.delete",
+    "file.unlink",
+    "file.rename",
+    "file.chmod",
+    "file.read",
+    "file.write",
+    "os.remove",
+    "os.unlink",
+    "os.rename",
+    "shutil.",
+    "pathlib",
+    "sendfile(",
+    "copyfile(",
+    "fs.copyfile",
+    "fs.rm",
+    "fs.unlink",
+    "fs.readfile",
+    "fs.writefile",
+    "deno.",
+    "bun.",
+    "ruby",
+    "perl",
+    "php"
+  ],
   "dir_traversal_keywords": [
     "os.listdir",
     "os.walk",
@@ -82,11 +118,11 @@
   ],
   "write_exec_chain_patterns": [
     {
-      "pattern": "(?:echo|cat|printf)\\b.*?>\\s*\\S+.*(?:&&|;|\\|)\\s*(?:bash|sh|zsh|python[0-9.]*|perl|ruby|node(?:js)?|php)\\s",
+      "pattern": "(?:echo|cat|printf)\\b.*?>\\s*\\S+.*(?:&&|;|\\|)\\s*(?:(?:/[^\\s]+/)?(?:bash|sh|zsh|dash|ksh|ash|csh|fish|python[0-9.]*|perl|ruby|node(?:js)?|php))\\s",
       "flags": "is"
     },
     {
-      "pattern": "(?:(?:curl|wget|fetch|nc|ncat|netcat)\\b[^;|\\n]*|cat\\s+/dev/(?:tcp|udp)[^;|\\n]*|cat\\s+[^;|\\n]+)\\|\\s*(?:bash|sh|zsh|python[0-9.]*|perl|ruby|node(?:js)?|php)\\b",
+      "pattern": "(?:(?:curl|wget|fetch|nc|ncat|netcat)\\b[^;|\\n]*|cat\\s+/dev/(?:tcp|udp)[^;|\\n]*|cat\\s+[^;|\\n]+)\\|\\s*(?:(?:/[^\\s]+/)?(?:bash|sh|zsh|dash|ksh|ash|csh|fish|python[0-9.]*|perl|ruby|node(?:js)?|php))\\b",
       "flags": "i"
     },
     {

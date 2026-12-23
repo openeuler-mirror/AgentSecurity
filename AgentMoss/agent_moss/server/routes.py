@@ -208,6 +208,7 @@ class _AgentState:
         is_error: bool = False,
         source_agent: str = "",
         instance_id: str = "",
+        trusted_source: bool = True,
     ) -> dict:
         r = self.store.apply_action(
             self.agent_id,
@@ -216,6 +217,7 @@ class _AgentState:
             is_error=is_error,
             source_agent=source_agent,
             instance_id=instance_id,
+            trusted_source=trusted_source,
         )
         # 容量使用率用于预警，本次是否因容量跳过由增量结果报告。
         _at_capacity = False
@@ -694,12 +696,37 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             # 必须由部署方显式指定）、其余→linux。旧实现把 macOS 也归成 linux，
             # 导致 macOS/鸿蒙特有规则在调用方未传 os_type 时静默不生效。
             os_type = get_profile().os_type
+        else:
+            # issue #74/#158：显式 os_type 未知时 fail-closed，不能静默回退 linux
+            # 让 Windows/macOS 专属规则失效。
+            _ot = str(os_type).strip().lower()
+            if _ot in ("darwin", "mac", "macosx", "osx"):
+                _ot = "macos"
+            elif _ot in ("hmos", "openharmony", "hongmeng"):
+                _ot = "harmony"
+            if _ot not in ("linux", "windows", "macos", "harmony"):
+                raise HTTPException(status_code=422, detail=f"未知的 os_type: {os_type}")
+            os_type = _ot
 
         # 来源实例：仅用于展示层脱敏（同实例不隐藏），不参与判定。
-        instance_id = str(
+        _provided_instance_id = str(
             (getattr(req, "instance_id", "") or "")
             or ((req.metadata or {}).get("instance_id") or "")
         )
+        if sp.auth_enabled():
+            _principal = sp.principal_of(request.headers, request.url.path)
+            if _principal.startswith("agent:"):
+                # 逐 agent token 直连：instance_id 绑定到认证主体，不能伪造其他实例
+                instance_id = sp.principal_hash(_principal)
+                _trusted_chain_source = False
+            else:
+                # 网关/全局/console 凭据是受信调用方（默认部署 AgentGate 用全局 token），
+                # 允许其透传网关侧生成的实例作用域。
+                instance_id = _provided_instance_id
+                _trusted_chain_source = True
+        else:
+            instance_id = _provided_instance_id
+            _trusted_chain_source = True
 
         # Step 3: 获取 OS Profile 并调用分析引擎
         profile = get_profile(os_type)
@@ -784,6 +811,12 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             logger.info("已忽略请求携带的 metadata.llm_config（AGENT_MOSS_ALLOW_PER_REQUEST_LLM=0）")
             llm_config = None
         llm_log_path = metadata.get("llm_log_path")
+        if llm_log_path:
+            _lp = str(llm_log_path)
+            # issue #223：只接受日志文件后缀，避免覆盖 ~/.bashrc / authorized_keys 等任意文件。
+            if not _lp.lower().endswith(".log") or "\n" in _lp or "\r" in _lp or "\0" in _lp:
+                logger.warning("忽略 metadata.llm_log_path（必须为 .log 文件）: %r", _lp[:120])
+                llm_log_path = None
         diagnostics = None
         if (
             getattr(request.app.state, "script_diagnostics_enabled", False)
@@ -867,6 +900,9 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                 _req_id=_req_id,   # 仅在 executor 线程里恢复 contextvars 用
                 script_diagnostics=diagnostics,
                 include_l3_diagnostics=True,
+                disable_agent_safe_action_types=bool(
+                    isinstance(metadata, dict) and metadata.get("disable_agent_safe_action_types")
+                ),
             ),
         )
         # 后续归并可能替换 reason/source。此处只记录确实来自 L3 熔断的原因。
@@ -903,6 +939,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                         # 来源：真实 agent（不是桶 key），仅用于链路径取证/展示
                         source_agent=agent_id,
                         instance_id=instance_id,
+                        trusted_source=_trusted_chain_source,
                     )
 
                 incremental_submitted = time.monotonic()
@@ -1137,6 +1174,16 @@ async def review(request: Request, req: ReviewRequest):
     # 必须与 token 对应。review 会往该 agent 的链状态桶 seed 历史，不能
     # 让 token A 的调用方声明 agent_id=B 后读写 B 的状态。
     principal = sp.principal_of(request.headers, request.url.path)
+    # issue #178/#198：生产鉴权开启时，禁止调用方用内联 sessions 直接污染
+    # 共享链状态桶；需要显式部署开关才允许（AgentGate 正常走 db_path 不受影响）。
+    if (
+        not req.db_path and req.sessions and sp.auth_enabled()
+        and os.getenv("AGENT_MOSS_ALLOW_INLINE_REVIEW", "").strip() not in ("1", "true", "yes")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="鉴权开启时禁止使用内联 sessions 写入链状态（请提供 db_path 或配置 AGENT_MOSS_ALLOW_INLINE_REVIEW=1）",
+        )
     bound_ok, bound_agent_id = sp.bind_agent(principal, req.agent_id)
     if not bound_ok:
         raise HTTPException(
@@ -1334,9 +1381,11 @@ def _run_review(req: ReviewRequest) -> ReviewResponse:
         except Exception:  # noqa: BLE001
             pass
 
-        # 只有未指定来源的回顾可从已有链状态重建验证历史。
+        # issue #60：非 db_path 来源的回顾用 ChainStateStore 累积时间线做全量验证
+        # （包含历史累积状态，不再只看本次请求片段），让 P3-P8 也能消费累积状态。
+        # db_path 来源保持既有语义（用本次读取的 sessions；无历史时按空 sessions 验证）。
         verify_sessions = sessions
-        if not req.db_path and not sessions and tracker.nodes:
+        if not req.db_path and tracker.nodes:
             # 旧状态与本次 seed 用同一动作上限，避免验证整条时间线。
             nodes = tracker.nodes[-_seed_limit:] if _seed_limit > 0 else tracker.nodes
             verify_sessions = [{

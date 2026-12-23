@@ -450,7 +450,15 @@ def _parse_if_stmt(block: str) -> Optional[IfStmt]:
     if fi_line == -1:
         return None
     body = "\n".join(block_lines[1:fi_line])
-    else_m = re.search(r"\belse\b", body)
+    # issue #120：在遮蔽引号/注释后的语法文本上定位 else，字符串字面量里的
+    # `else` 不会截断 then 分支；无法安全遮蔽时按 fail-closed 保留全文。
+    try:
+        syntax_body = "\n".join(case_syntax_lines(body))
+    except Exception:
+        return None
+    if "\0" in syntax_body:
+        return None
+    else_m = re.search(r"\belse\b", syntax_body)
     if else_m:
         then_body = body[: else_m.start()]
         else_body = body[else_m.end():]
