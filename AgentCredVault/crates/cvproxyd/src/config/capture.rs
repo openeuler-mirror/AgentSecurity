@@ -230,6 +230,20 @@ impl CaptureRule {
                         context("gateway", raw)
                     );
                 }
+                if network.prefix <= 30 {
+                    if gateway == network.network() {
+                        bail!(
+                            "{}: gateway {gateway} is the subnet network address; use a usable host address",
+                            context("gateway", raw)
+                        );
+                    }
+                    if gateway == network.broadcast() {
+                        bail!(
+                            "{}: gateway {gateway} is the subnet broadcast address; use a usable host address",
+                            context("gateway", raw)
+                        );
+                    }
+                }
                 (CaptureMode::Dnat, Some(gateway))
             }
         };
@@ -376,6 +390,15 @@ impl Ipv4Cidr {
     fn contains(self, ip: Ipv4Addr) -> bool {
         let mask = prefix_mask(self.prefix);
         u32::from(self.addr) & mask == u32::from(ip) & mask
+    }
+
+    fn network(self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr) & prefix_mask(self.prefix))
+    }
+
+    fn broadcast(self) -> Ipv4Addr {
+        let mask = prefix_mask(self.prefix);
+        Ipv4Addr::from((u32::from(self.addr) & mask) | !mask)
     }
 }
 
@@ -556,5 +579,46 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("host bits set"));
+    }
+
+    fn dnat_gateway(subnet: &str, gateway: &str) -> Result<CaptureConfig> {
+        CaptureConfig::from_file(
+            rules(&format!(
+                r#"{{"rules":[{{"name":"g","interface":"sandbox0","subnet":"{subnet}","mode":"dnat","gateway":"{gateway}","ports":[443]}}]}}"#
+            )),
+            listen(),
+        )
+    }
+
+    #[test]
+    fn dnat_gateway_rejects_network_and_broadcast_addresses() {
+        for (subnet, gateway, expected) in [
+            ("10.88.0.0/22", "10.88.0.0", "subnet network address"),
+            ("10.88.0.0/22", "10.88.3.255", "subnet broadcast address"),
+            ("10.0.0.0/8", "10.0.0.0", "subnet network address"),
+            ("10.0.0.0/8", "10.255.255.255", "subnet broadcast address"),
+            ("10.88.0.0/30", "10.88.0.0", "subnet network address"),
+            ("10.88.0.0/30", "10.88.0.3", "subnet broadcast address"),
+        ] {
+            let err = dnat_gateway(subnet, gateway).expect_err("reserved gateway must fail");
+            assert!(err.to_string().contains(expected), "{err:#}");
+        }
+
+        // A host address in the same subnet is still accepted.
+        for gateway in ["10.88.0.1", "10.88.1.1", "10.88.3.254"] {
+            dnat_gateway("10.88.0.0/22", gateway).expect("usable gateway");
+        }
+        for gateway in ["10.88.0.1", "10.88.0.2"] {
+            dnat_gateway("10.88.0.0/30", gateway).expect("usable gateway");
+        }
+
+        // Values outside the subnet still take the existing outside-subnet path.
+        let err = dnat_gateway("10.88.0.0/22", "10.88.255.255").unwrap_err();
+        assert!(err.to_string().contains("outside subnet"), "{err:#}");
+
+        // RFC 3021 /31 endpoints remain usable host addresses.
+        for gateway in ["10.88.0.0", "10.88.0.1"] {
+            dnat_gateway("10.88.0.0/31", gateway).expect("/31 endpoint");
+        }
     }
 }

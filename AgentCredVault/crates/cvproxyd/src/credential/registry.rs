@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use super::model::CredentialSet;
+use super::model::{CredentialSet, CredentialType};
 use super::policy::{self, HostPattern};
 
 #[derive(Debug)]
@@ -18,6 +18,8 @@ pub struct Entry {
     pub name: String,
     pub user_id: String,
     pub user_name: String,
+    /// Credential scheme; the data plane must match it to the request protocol.
+    pub kind: CredentialType,
     /// Parsed `allowed_hosts`.
     pub hosts: Vec<HostPattern>,
 }
@@ -37,6 +39,7 @@ impl Registry {
                 name: credential.name.clone(),
                 user_id: credential.user_id.clone(),
                 user_name: credential.user_name.clone(),
+                kind: credential.kind,
                 hosts: policy::parse_hosts(&credential.allowed_hosts)?,
             });
             by_fake_cred.insert(entry.fake_cred.clone(), entry);

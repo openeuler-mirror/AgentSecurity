@@ -178,17 +178,9 @@ impl StoreClient {
         DEFAULT_RETRY_TOTAL
     }
 
-    async fn connect_locked(
-        &self,
-        conn: &mut Option<Conn>,
-        reconnecting: bool,
-    ) -> Result<(), StoreError> {
-        *conn = None;
+    async fn connect_conn(&self, reconnecting: bool) -> Result<Conn, StoreError> {
         match UnixStream::connect(&self.path).await {
-            Ok(stream) => {
-                *conn = Some(Conn::new(stream));
-                Ok(())
-            }
+            Ok(stream) => Ok(Conn::new(stream)),
             Err(e) => Err(StoreError::Connection(format!(
                 "{} {} failed: {e}",
                 if reconnecting {
@@ -214,44 +206,52 @@ impl StoreClient {
         frame.extend_from_slice(&payload);
 
         let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            self.connect_locked(&mut guard, false).await?;
-        }
+        // Take the connection out of the shared slot for this request. If the
+        // request future is cancelled while awaiting (for example by the
+        // management connection timeout), the local connection is dropped and
+        // closes its socket, leaving `self.conn` as `None`. The next request
+        // reconnects instead of reading a stale response left on the old
+        // stream.
+        let mut conn = match guard.take() {
+            Some(conn) => conn,
+            None => self.connect_conn(false).await?,
+        };
         // A request may be resent only when zero bytes of it reached the old
         // connection, and at most once per call. A partial write or a read
         // failure leaves the outcome uncertain, so the caller gets an error
         // and the next request uses a fresh connection.
         let mut resend_allowed = true;
         loop {
-            let write_result = {
-                let stream = &mut guard.as_mut().expect("store connection present").stream;
-                write_frame(stream, &frame).await
-            };
+            let write_result = write_frame(&mut conn.stream, &frame).await;
             match write_result {
                 Ok(()) => {
-                    let read_result = {
-                        let stream = &mut guard.as_mut().expect("store connection present").stream;
-                        read_response(stream, opcode, request_id).await
-                    };
+                    let read_result = read_response(&mut conn.stream, opcode, request_id).await;
                     match read_result {
-                        Ok(reply) => return Ok(reply),
+                        Ok(reply) => {
+                            *guard = Some(conn);
+                            return Ok(reply);
+                        }
                         Err(err) => {
-                            *guard = None;
-                            let _ = self.connect_locked(&mut guard, true).await;
+                            drop(conn);
+                            if let Ok(new_conn) = self.connect_conn(true).await {
+                                *guard = Some(new_conn);
+                            }
                             return Err(err);
                         }
                     }
                 }
                 Err(WriteFailure::Closed { written, detail }) => {
-                    *guard = None;
                     let can_resend = written == 0 && resend_allowed;
                     resend_allowed = false;
                     eprintln!("cvproxyd: store socket closed ({detail}); reconnecting");
-                    match self.connect_locked(&mut guard, true).await {
-                        Ok(()) => {
+                    drop(conn);
+                    match self.connect_conn(true).await {
+                        Ok(new_conn) => {
                             if can_resend {
+                                conn = new_conn;
                                 continue;
                             }
+                            *guard = Some(new_conn);
                         }
                         Err(err) => {
                             if can_resend {
@@ -270,12 +270,15 @@ impl StoreClient {
                     if written == 0 {
                         // The connection is still usable and the frame was not
                         // sent; leave it open for the next periodic request.
+                        *guard = Some(conn);
                         return Err(StoreError::Connection(format!(
                             "write temporarily failed: {detail}"
                         )));
                     }
-                    *guard = None;
-                    let _ = self.connect_locked(&mut guard, true).await;
+                    drop(conn);
+                    if let Ok(new_conn) = self.connect_conn(true).await {
+                        *guard = Some(new_conn);
+                    }
                     return Err(StoreError::Connection(format!(
                         "write temporarily failed after {written} bytes: {detail}"
                     )));
@@ -831,6 +834,90 @@ mod tests {
             .expect("probe failed");
         second_rx.await.unwrap();
         release_tx.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_closes_connection_and_next_request_reconnects() {
+        let sock = TempSocket::new("cancel-reconnect");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut first).await.unwrap();
+            assert_eq!(opcode, OP_DATA_LIST);
+            assert!(request_id > 0);
+            seen_tx.send(()).unwrap();
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut second).await.unwrap();
+            assert_eq!(opcode, OP_DATA_LIST);
+
+            // Dropping the cancelled request must close its socket so the
+            // server sees EOF on the abandoned connection.
+            let mut buf = [0u8; 1];
+            let n = first.read(&mut buf).await.unwrap();
+            assert_eq!(n, 0, "cancelled request left its connection open");
+
+            send_list_ok(&mut second, opcode, request_id).await;
+        });
+
+        let client = StoreClient::connect(&sock.path).await.unwrap();
+        let mut pending = Box::pin(client.data_list());
+        tokio::select! {
+            result = &mut pending => panic!("request completed before cancellation: {result:?}"),
+            seen = seen_rx => seen.unwrap(),
+        }
+        let elapsed = timeout(Duration::from_millis(50), &mut pending).await;
+        assert!(elapsed.is_err(), "request should not complete");
+        drop(pending);
+
+        // The next request must reconnect cleanly, without first seeing a
+        // stale response from the abandoned stream.
+        let result = timeout(Duration::from_secs(2), client.data_list())
+            .await
+            .expect("next request timed out")
+            .expect("next request failed");
+        assert!(result.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_does_not_break_waiting_request() {
+        let sock = TempSocket::new("cancel-waiter");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (opcode, _) = read_request(&mut first).await.unwrap();
+            assert_eq!(opcode, OP_DATA_LIST);
+            seen_tx.send(()).unwrap();
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (opcode, request_id) = read_request(&mut second).await.unwrap();
+            assert_eq!(opcode, OP_DATA_LIST);
+            send_list_ok(&mut second, opcode, request_id).await;
+        });
+
+        let client = std::sync::Arc::new(StoreClient::connect(&sock.path).await.unwrap());
+        let mut pending = Box::pin(client.data_list());
+        let waiter_client = client.clone();
+        let waiter = tokio::spawn(async move {
+            timeout(Duration::from_secs(2), waiter_client.data_list())
+                .await
+                .expect("waiter timed out")
+                .expect("waiter failed")
+        });
+        tokio::select! {
+            result = &mut pending => panic!("request completed before cancellation: {result:?}"),
+            seen = seen_rx => seen.unwrap(),
+        }
+        let elapsed = timeout(Duration::from_millis(50), &mut pending).await;
+        assert!(elapsed.is_err(), "request should not complete");
+        drop(pending);
+
+        let result = waiter.await.unwrap();
+        assert!(result.is_empty());
         server.await.unwrap();
     }
 }

@@ -588,22 +588,48 @@ async fn read_line(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     total: &mut usize,
 ) -> Result<String, HttpError> {
+    let remaining = MAX_HEAD.saturating_sub(*total);
     let mut buf = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(|e| HttpError::invalid(format!("read request: {e}")))?;
-    if n == 0 {
-        return Err(HttpError::invalid("connection closed before headers"));
+
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| HttpError::invalid(format!("read request: {e}")))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(HttpError::invalid("connection closed before headers"));
+            }
+            break;
+        }
+
+        if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > remaining {
+                return Err(HttpError::new(
+                    431,
+                    "too_large",
+                    "request headers too large",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+
+        let take = available.len();
+        if buf.len() + take > remaining {
+            return Err(HttpError::new(
+                431,
+                "too_large",
+                "request headers too large",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
     }
-    *total += n;
-    if *total > MAX_HEAD {
-        return Err(HttpError::new(
-            431,
-            "too_large",
-            "request headers too large",
-        ));
-    }
+
+    *total += buf.len();
     if buf.last() == Some(&b'\n') {
         buf.pop();
     }
@@ -711,5 +737,84 @@ mod tests {
         let config = &result["config"];
         assert_eq!(config["listen_transparent"], "0.0.0.0:4100");
         assert!(config["ca"].is_null());
+    }
+
+    async fn line_pair() -> (
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::UnixStream,
+    ) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (read_half, _write_half) = server.into_split();
+        (BufReader::new(read_half), client)
+    }
+
+    #[tokio::test]
+    async fn read_line_reads_lf_and_crlf_lines_in_order() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut reader, mut client) = line_pair().await;
+        let input = b"GET /v1/health HTTP/1.1\r\nHost: localhost\n\r\n";
+        client.write_all(input).await.unwrap();
+        let mut total = 0;
+        assert_eq!(
+            read_line(&mut reader, &mut total).await.unwrap(),
+            "GET /v1/health HTTP/1.1"
+        );
+        assert_eq!(
+            read_line(&mut reader, &mut total).await.unwrap(),
+            "Host: localhost"
+        );
+        assert_eq!(read_line(&mut reader, &mut total).await.unwrap(), "");
+        assert_eq!(total, input.len());
+    }
+
+    #[tokio::test]
+    async fn read_line_rejects_oversized_line_without_waiting_for_newline_or_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut reader, mut client) = line_pair().await;
+        let peer = tokio::spawn(async move {
+            client.write_all(&vec![b'a'; MAX_HEAD + 1]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let mut total = 0;
+        let err = timeout(Duration::from_secs(1), read_line(&mut reader, &mut total))
+            .await
+            .expect("read_line must stop at the limit")
+            .unwrap_err();
+        assert_eq!(err.status, 431);
+        assert_eq!(err.code, "too_large");
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn read_line_enforces_total_across_lines() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut reader, mut client) = line_pair().await;
+        client.write_all(b"ab\n").await.unwrap();
+        let mut total = MAX_HEAD - 1;
+        let err = read_line(&mut reader, &mut total).await.unwrap_err();
+        assert_eq!(err.status, 431);
+        assert_eq!(err.code, "too_large");
+    }
+
+    #[tokio::test]
+    async fn read_line_accepts_exact_limit_and_reports_empty_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut reader, mut client) = line_pair().await;
+        let mut line = vec![b'a'; MAX_HEAD - 2];
+        line.extend_from_slice(b"\r\n");
+        client.write_all(&line).await.unwrap();
+        let mut total = 0;
+        let parsed = read_line(&mut reader, &mut total).await.unwrap();
+        assert_eq!(parsed.len(), MAX_HEAD - 2);
+        assert_eq!(total, MAX_HEAD);
+
+        drop(client);
+        let err = read_line(&mut reader, &mut total).await.unwrap_err();
+        assert_eq!(err.status, 400);
     }
 }

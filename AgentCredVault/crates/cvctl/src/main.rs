@@ -96,8 +96,8 @@ enum CredentialCmd {
 struct CredentialAddArgs {
     #[arg(long)]
     name: String,
-    /// Only `https` is accepted in V1.
-    #[arg(long = "type", default_value = "https", value_parser = ["https"])]
+    /// Credential scheme: `https` (TLS only) or `http` (plaintext HTTP only).
+    #[arg(long = "type", default_value = "https", value_parser = ["https", "http"])]
     kind: String,
     #[arg(long)]
     user_id: String,

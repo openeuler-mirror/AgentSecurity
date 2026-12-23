@@ -17,6 +17,10 @@ use serde_json::Value;
 
 pub const SEED_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum accepted seed file size. Credentials are small objects; this bounds
+/// memory use while allowing a large number of entries.
+pub const MAX_SEED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedFile {
@@ -65,7 +69,7 @@ pub fn parse(bytes: &[u8]) -> Result<SeedFile> {
 /// warning (startup import) or an error (explicit CLI import). A symlink,
 /// non-regular file, wrong owner or group/other permission bits are errors.
 pub fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut file = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
@@ -98,9 +102,26 @@ pub fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
             euid
         );
     }
+    if meta.len() > MAX_SEED_FILE_BYTES {
+        bail!(
+            "seed file {} is {} bytes; maximum is {} bytes",
+            path.display(),
+            meta.len(),
+            MAX_SEED_FILE_BYTES
+        );
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    // The file can grow after the metadata check; cap the read as well.
+    file.take(MAX_SEED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_SEED_FILE_BYTES {
+        bail!(
+            "seed file {} exceeds {} bytes",
+            path.display(),
+            MAX_SEED_FILE_BYTES
+        );
+    }
     Ok(Some(bytes))
 }
 
@@ -261,5 +282,17 @@ mod tests {
         assert!(read_file(&link).is_err());
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn read_file_rejects_oversized_seed() {
+        let path = unique("oversized");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(MAX_SEED_FILE_BYTES + 1).expect("set_len");
+        drop(file);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let err = read_file(&path).unwrap_err();
+        assert!(err.to_string().contains("maximum is"), "{err:#}");
+        let _ = std::fs::remove_file(&path);
     }
 }

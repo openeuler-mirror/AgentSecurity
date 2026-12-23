@@ -348,9 +348,10 @@ async fn credential_add(ctx: &Ctx, args: &Value) -> CtlResult {
     }
     let kind = match arg_str(args, "type")?.as_str() {
         "https" => CredentialType::Https,
+        "http" => CredentialType::Http,
         other => {
             return Err(CtlError::invalid(format!(
-                "unsupported credential type {other:?}; only \"https\" is accepted"
+                "unsupported credential type {other:?}; only \"https\" and \"http\" are accepted"
             )))
         }
     };

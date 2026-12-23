@@ -48,7 +48,7 @@ impl HostPattern {
             bail!("allowed_hosts entry {entry:?} is not a valid IP literal");
         }
 
-        let host = raw.trim_end_matches('.').to_ascii_lowercase();
+        let host = strip_one_trailing_dot(raw).to_ascii_lowercase();
         validate_domain(&host).with_context(|| format!("allowed_hosts entry {entry:?}"))?;
         Ok(HostPattern { host, ip: None })
     }
@@ -71,7 +71,13 @@ fn normalize_host(host: &str) -> String {
     } else {
         host
     };
-    host.trim_end_matches('.').to_ascii_lowercase()
+    strip_one_trailing_dot(host).to_ascii_lowercase()
+}
+
+/// Strips at most one trailing root dot. Additional trailing dots are invalid
+/// and must be rejected by domain validation rather than silently ignored.
+pub(crate) fn strip_one_trailing_dot(raw: &str) -> &str {
+    raw.strip_suffix('.').unwrap_or(raw)
 }
 
 fn validate_domain(host: &str) -> Result<()> {
@@ -110,4 +116,38 @@ pub fn parse_hosts(entries: &[String]) -> Result<Vec<HostPattern>> {
 
 pub fn matches_any(patterns: &[HostPattern], host: &str) -> bool {
     patterns.iter().any(|p| p.matches(host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_one_trailing_dot() {
+        for entry in ["example.com", "example.com.", "Example.COM."] {
+            let pattern = HostPattern::parse(entry).expect("valid host");
+            assert_eq!(pattern.host, "example.com");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_leading_and_multiple_trailing_dots() {
+        for entry in [
+            ".example.com",
+            "example.com..",
+            "example.com...",
+            "foo..bar.com",
+        ] {
+            assert!(HostPattern::parse(entry).is_err(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn matches_ignores_at_most_one_trailing_dot() {
+        let pattern = HostPattern::parse("example.com").unwrap();
+        assert!(pattern.matches("example.com"));
+        assert!(pattern.matches("Example.COM."));
+        assert!(!pattern.matches("example.com.."));
+        assert!(!pattern.matches(".example.com"));
+    }
 }

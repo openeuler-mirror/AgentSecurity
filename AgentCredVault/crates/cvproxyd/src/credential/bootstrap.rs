@@ -103,8 +103,11 @@ fn build_plan(existing: &CredentialSet, seed: SeedFile) -> Result<Plan> {
 
         let kind = match entry.kind.as_str() {
             "https" => CredentialType::Https,
+            "http" => CredentialType::Http,
             other => {
-                bail!("{label}: unsupported credential type {other:?}; only \"https\" is accepted")
+                bail!(
+                    "{label}: unsupported credential type {other:?}; only \"https\" and \"http\" are accepted"
+                )
             }
         };
         let credential = Credential {
@@ -288,7 +291,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_https_type() {
+    fn rejects_unknown_type() {
+        let seed = parse(
+            r#"{
+                "schema_version": 1,
+                "credentials": [
+                    {"name": "a", "type": "ftp", "real_cred": "x",
+                     "allowed_hosts": ["a.com"]}
+                ]
+            }"#,
+        );
+        assert!(build_plan(&CredentialSet::new(), seed).is_err());
+    }
+
+    #[test]
+    fn accepts_http_type() {
         let seed = parse(
             r#"{
                 "schema_version": 1,
@@ -298,6 +315,8 @@ mod tests {
                 ]
             }"#,
         );
-        assert!(build_plan(&CredentialSet::new(), seed).is_err());
+        let plan = build_plan(&CredentialSet::new(), seed).expect("plan");
+        assert_eq!(plan.new.len(), 1);
+        assert_eq!(plan.new[0].kind, CredentialType::Http);
     }
 }

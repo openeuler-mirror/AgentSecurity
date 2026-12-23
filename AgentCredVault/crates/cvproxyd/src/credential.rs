@@ -40,5 +40,5 @@ pub use store_client::{
 // ---- internal interface (daemon only) ----
 
 pub(crate) use placeholder::{contains_anchor, DISCOVERY_ANCHORS};
-pub(crate) use policy::matches_any;
+pub(crate) use policy::{matches_any, strip_one_trailing_dot};
 pub(crate) use runtime::{BoxError, ResBody};

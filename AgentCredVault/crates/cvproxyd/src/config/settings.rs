@@ -129,6 +129,7 @@ impl Settings {
             if !path.is_absolute() {
                 anyhow::bail!("{field} must be an absolute path: {}", path.display());
             }
+            reject_dot_components(field, path)?;
         }
         if store_socket == mgmt_socket {
             anyhow::bail!("store_socket and mgmt_socket must differ");
@@ -149,6 +150,28 @@ impl Settings {
             bootstrap_credentials_file: file.bootstrap_credentials_file,
         })
     }
+}
+
+/// Rejects `.` and `..` path components before any path equality comparison.
+///
+/// `Path` equality already ignores redundant separators and `.` components,
+/// but keeps `..`; rejecting both lexical special components keeps the socket
+/// paths unambiguous without resolving symlinks or requiring the socket files
+/// to exist yet.
+fn reject_dot_components(field: &str, path: &Path) -> Result<()> {
+    let Some(raw) = path.to_str() else {
+        anyhow::bail!("{field} must be valid UTF-8: {}", path.display());
+    };
+    if raw
+        .split('/')
+        .any(|component| component == "." || component == "..")
+    {
+        anyhow::bail!(
+            "{field} must not contain '.' or '..' path components: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Parses an `ip:port` listener address. Used for the bootstrap listen address
@@ -240,5 +263,72 @@ mod tests {
         assert_eq!(capture.rules().len(), 2);
         assert_eq!(capture.rules()[0].name(), "bwrap");
         assert_eq!(capture.rules()[1].name(), "gvisor");
+    }
+
+    #[test]
+    fn socket_paths_with_dot_components_are_rejected() {
+        for (store, mgmt) in [
+            (
+                "/run/credsvault/store.sock",
+                "/run/./credsvault/mgmt.sock",
+            ),
+            (
+                "/run/credsvault/store.sock",
+                "/run/../run/credsvault/store.sock",
+            ),
+            (
+                "/run/credsvault/../credsvault/store.sock",
+                "/run/credsvault/mgmt.sock",
+            ),
+        ] {
+            let file: FileConfig = serde_json::from_value(serde_json::json!({
+                "store_socket": store,
+                "mgmt_socket": mgmt,
+            }))
+            .expect("parse");
+            let err = Settings::resolve(file).expect_err("dot component must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("must not contain '.' or '..' path components"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_socket_paths_are_rejected_after_path_normalization() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{
+                "store_socket": "/run/credsvault/store.sock",
+                "mgmt_socket": "/run//credsvault/store.sock"
+            }"#,
+        )
+        .expect("parse");
+        let err = Settings::resolve(file).expect_err("equal paths must be rejected");
+        assert!(
+            err.to_string()
+                .contains("store_socket and mgmt_socket must differ"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn distinct_clean_socket_paths_are_accepted() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{
+                "store_socket": "/run/credsvault/store.sock",
+                "mgmt_socket": "/run/credsvault/mgmt.sock"
+            }"#,
+        )
+        .expect("parse");
+        let settings = Settings::resolve(file).expect("resolve");
+        assert_eq!(
+            settings.store_socket,
+            std::path::PathBuf::from("/run/credsvault/store.sock")
+        );
+        assert_eq!(
+            settings.mgmt_socket,
+            std::path::PathBuf::from("/run/credsvault/mgmt.sock")
+        );
     }
 }
