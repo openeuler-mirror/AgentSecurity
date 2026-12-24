@@ -273,6 +273,11 @@ def build_etcd_config(raw: object, data_dir: str) -> Config:
         raise ValueError(
             "etcd.identity_ca_file or etcd.trusted_cert_sha256 is required"
         )
+    if identity_ca and trusted:
+        raise ValueError(
+            "etcd.identity_ca_file and etcd.trusted_cert_sha256 are "
+            "alternatives; set exactly one"
+        )
 
     fetch_timeout = _cfg_float(section, "fetch_timeout", 30.0)
     if fetch_timeout <= 0:
@@ -295,26 +300,26 @@ def build_etcd_config(raw: object, data_dir: str) -> Config:
             raise ValueError(
                 "etcd.tls requires ca_file, cert_file and key_file together"
             )
-        from security_gateway.vault.etcd import EtcdTLSConfig
+        from security_gateway.vault.certificates import TransportTLS
 
-        tls = EtcdTLSConfig(
-            ca_file=ca_file,
-            cert_file=cert_file,
-            key_file=key_file,
+        tls = TransportTLS(
+            server_ca_file=ca_file,
+            client_cert_file=cert_file,
+            client_key_file=key_file,
         )
 
-    from security_gateway.vault.etcd import EtcdConfig
+    from security_gateway.vault.certificates import NodeCredentials, PeerTrust
+    from security_gateway.vault.cluster import EtcdConfig
 
     etcd = EtcdConfig(
         endpoints=tuple(endpoints),
+        client="etcd3gw",
         namespace=_cfg_str(section, "namespace"),
         tls=tls,
         dial_timeout=dial_timeout,
         node_id=node_id,
-        identity_cert_file=identity_cert,
-        identity_key_file=identity_key,
-        identity_ca_file=identity_ca,
-        trusted_cert_sha256=tuple(trusted),
+        node=NodeCredentials(cert_file=identity_cert, key_file=identity_key),
+        trust=PeerTrust(ca_file=identity_ca, fingerprints=tuple(trusted)),
         fetch_timeout=fetch_timeout,
     )
     return Config(data_dir=data_dir, rotation_period=0.0, etcd=etcd, multi_process=True)

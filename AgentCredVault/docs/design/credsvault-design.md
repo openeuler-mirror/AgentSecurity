@@ -248,7 +248,7 @@ sequenceDiagram
 | 上游异常 | 透传错误 |
 | 存储进程未启动/未就绪 | daemon 重试超时后退出（fail closed） |
 | 启动加载失败 | daemon 退出；不启动缺 cred 或只加载部分 cred 的实例 |
-| 运行期 `cvstore` 断开或崩溃 | 数据面继续用已加载的 `real_cred`；下一次管理面存储操作遇到致命错误时 daemon 退出 |
+| 运行期 `cvstore` 断开或崩溃 | 数据面继续用已加载的 `real_cred`；`StoreClient` 识别发送暂时失败时短退避重试，识别 socket 关闭后立即重连；`cvproxyd` 每 2 秒通过 CSIP `HEALTH`（无副作用）心跳探测 store，并在刷新/健康检查/心跳中周期重试；管理面存储操作返回错误（503），daemon 不退出 |
 | daemon 崩溃 | `cvstore` 关闭该连接继续服务；新 daemon 重连后重新加载全部 `real_cred` |
 | 第二个 daemon | 启动时获取独占锁失败即退出 |
 | 管理面 bind 失败 | 进程退出，不允许无管理入口的常驻进程 |
@@ -276,10 +276,10 @@ socket 属主与属组为 `root:root`，socket 权限为 `0600`（仅属主可�
 
 | 方法 | 路径 | 功能 | 入参 | 出参 |
 |---|---|---|---|---|
-| GET | `/v1/health` | 探活；`data_list` 探测 store 可达性，不改状态 | — | `status`（`ok`/`degraded`）<br>`version`<br>`listen_transparent`<br>`credentials`<br>`store`（`ok`/`unavailable`）<br>`uptime_ms` |
+| GET | `/v1/health` | 触发一次凭据刷新（重读 store 并更新运行时快照），等待刷新完成后返回最新凭据数与 store 可达性；与定时刷新通过 `RefreshGate` 单飞合并，刷新进行中时不再重复触发而是等待其结果；刷新失败保留旧快照并返回 degraded | — | `status`（`ok`/`degraded`）<br>`version`<br>`listen_transparent`<br>`credentials`<br>`store`（`ok`/`unavailable`）<br>`uptime_ms` |
 | GET | `/v1/credentials/list` | 列出全部 credential（含 fakecred，不含 `real_cred`） | — | `credentials[]`（每项为 credential 投影） |
 | GET | `/v1/credential/get` | 按 `fake_cred` 读取；不存在 404 | `fake_cred`（query） | credential 投影 |
-| POST | `/v1/credential/add` | 创建一条 credential（目标 + 认证方式 + real_cred 一起写入）；`name` 同名拒绝；`fake_cred` 可由调用方指定（须格式合法且未被占用），省略时由 daemon 生成 | `name`（body）<br>`type`（body，只允许 `https`）<br>`user_id`（body）<br>`user_name`（body）<br>`real_cred`（body）<br>`allowed_hosts`（body，非空）<br>`rules`（body，可选，v1 只接受空）<br>`fake_cred`（body，可选） | credential 投影（含 `fake_cred`） |
+| POST | `/v1/credential/add` | 创建一条 credential（目标 + 认证方式 + real_cred 一起写入）；`name` 同名拒绝；`fake_cred` 可由调用方指定（须格式合法且未被占用），省略时由 daemon 生成 | `name`（body）<br>`type`（body，允许 `https`/`http`）<br>`user_id`（body）<br>`user_name`（body）<br>`real_cred`（body）<br>`allowed_hosts`（body，非空）<br>`rules`（body，可选，v1 只接受空）<br>`fake_cred`（body，可选） | credential 投影（含 `fake_cred`） |
 | POST | `/v1/credential/update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `fake_cred`（query）<br>`name`（body，可选，同名拒绝）<br>`user_id`（body，可选）<br>`user_name`（body，可选）<br>`allowed_hosts`（body，可选）<br>`rules`（body，可选，v1 只接受空） | credential 投影 |
 | POST | `/v1/credential/remove` | 按 `fake_cred` 删除该 credential 及其 `real_cred` | `fake_cred`（query） | `fake_cred` |
 | GET | `/v1/validate` | 重读全部 `data/<fake_cred>`，列出不变量违规 | — | `violations[]` |
@@ -306,6 +306,7 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 | `data_get` | 读整个对象；不存在 → `NOT_FOUND` | `fake_cred` | `status`<br>`content`（`OK` 时） |
 | `data_delete` | 删除对象；不存在 → `NOT_FOUND` | `fake_cred` | `status` |
 | `data_list` | 枚举对象名，不返回 content | — | `status`<br>`fake_creds[]`（`OK` 时） |
+| `health` | 无副作用探活；不访问存储后端 | — | `status` |
 
 `data_list` 的 fakecred 名单超限返回 `TOO_LARGE`，不截断。错误按类别返回，
 错误体不含 content；调用方收到未知错误码按失败处理。`cvproxyd` 是唯一客户端；接口没有 credential
@@ -328,7 +329,7 @@ credential 投影固定为 `name`、`type`、`user_id`、`user_name`、`fake_cre
 | 命令 | 功能 | 入参 | 出参 | 管理面接口 |
 |---|---|---|---|---|
 | `health` | 查询 daemon 健康状态 | — | `/v1/health` 结果 | `GET /v1/health` |
-| `credential add` | 创建一条 credential：目标 + 认证方式 + `real_cred`；`name` 同名拒绝；`fake_cred` 可显式指定，省略时由 daemon 生成 | `--name`<br>`--type`（只允许 `https`）<br>`--user-id`<br>`--user-name`<br>`--allow-host`（可重复，非空）<br>`--fake-cred`（可选）<br>`--value-file` 或 `--value-stdin`（`real_cred`，不经 argv）<br>`--rule`（可重复，JSON，v1 只接受空） | credential 投影（含 `fake_cred`） | `POST /v1/credential/add` |
+| `credential add` | 创建一条 credential：目标 + 认证方式 + `real_cred`；`name` 同名拒绝；`fake_cred` 可显式指定，省略时由 daemon 生成 | `--name`<br>`--type`（允许 `https`/`http`）<br>`--user-id`<br>`--user-name`<br>`--allow-host`（可重复，非空）<br>`--fake-cred`（可选）<br>`--value-file` 或 `--value-stdin`（`real_cred`，不经 argv）<br>`--rule`（可重复，JSON，v1 只接受空） | credential 投影（含 `fake_cred`） | `POST /v1/credential/add` |
 | `credential import` | 从 seed 文件批量导入（add-missing；每条调用一次 add） | `--file`（seed 文件，0600/root）<br>`--ignore-fake-cred`（可选，忽略 seed 中的 fake_cred） | `imported[]`、`skipped[]`、`failed[]`；有失败退出码 1 | `GET /v1/credentials/list` + `POST /v1/credential/add`（每条一次） |
 | `credential update` | 改元数据；不碰 `real_cred`；无字段变更返回 400 | `--fake-cred`<br>`--name`（可选，同名拒绝）<br>`--user-id`（可选）<br>`--user-name`（可选）<br>`--allow-host`（可选，可重复）<br>`--rule`（可选，可重复，v1 只接受空） | credential 投影 | `POST /v1/credential/update?fake_cred=` |
 | `credential remove` | 按 `fake_cred` 删除 credential 及其 `real_cred`（轮换的前半程） | `--fake-cred` | `fake_cred` | `POST /v1/credential/remove?fake_cred=` |
@@ -433,7 +434,7 @@ cvproxyd 只创建自己的 `CREDSVAULT_*` 链和 `PREROUTING` 跳转；`uninsta
 - `capture.rules[].ports` 必须包含 80/443（或其他需要探测的端口），流量才会进入代理。
 - 明文 HTTP 不建立 MITM、不加载 CA；目标由每个请求的 Host 推导。
 - IP Host 必须等于原始目的 IP；域名 Host 必须解析到原始目的 IP，否则只透传、不替换凭据。
-- 明文 HTTP 的 `real_cred` 会在网络链路上以明文传输，只应在可信网络或测试场景使用。
+- 明文 HTTP 的 `real_cred` 会在网络链路上以明文传输，只应在可信网络或测试场景使用；且只有 `type: http` 的凭据可在明文 HTTP 上替换。
 - 当前只支持 HTTP/1.0 和 HTTP/1.1；HTTP/2、HTTP/3 不在本版本范围内。
 
 #### 4.2.3 凭据处理过程
@@ -456,6 +457,7 @@ cvproxyd 只创建自己的 `CREDSVAULT_*` 链和 `PREROUTING` 跳转；`uninsta
 3. 内层 Host 与已判定目标一致：域名按大小写不敏感比较，IP 按字面量比较；端口为空或等于原始
    目的端口。Host 不一致时拒绝，不做替换。
 4. 该 fakecred 的 `allowed_hosts` 包含已判定目标；不包含时原样透传，不替换。
+5. 凭据的 `type` 与连接协议一致：`https` 只匹配 TLS，`http` 只匹配明文 HTTP；不一致时拒绝请求（403），不替换也不外发。
 
 #### 4.2.4 凭据格式
 
@@ -474,7 +476,7 @@ agent 侧看到的值。
 |---|---|
 | `schema_version` | 必须为 1；其他值整体拒绝 |
 | `name` | 凭证名称，1–64 字符，`[A-Za-z0-9._-]`，首字符为字母或数字；必填、全局唯一、可改 |
-| `type` | 类型字段；当前只允许 `https`，接口与加载都校验 |
+| `type` | 类型字段；允许 `https` 或 `http`，接口与加载都校验；数据面按请求协议严格匹配，不匹配时拒绝 |
 | `user_id` | 归属用户 id，1–128 字符，`[a-z0-9_-]` |
 | `user_name` | 归属用户名，1–128 字符，`[a-z0-9_-]`；必填 |
 | `fake_cred` | fakecred 本体（格式见上文）：`fcred-` 加 32 个小写 hex 字符，全局唯一，作为存储键与 API 标识；创建时可显式指定，之后不可修改 |

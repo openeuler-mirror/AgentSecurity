@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -70,14 +70,25 @@ pub async fn call(
     stream.write_all(&payload).await?;
     stream.flush().await?;
 
+    let raw = read_bounded(&mut stream, MAX_RESPONSE).await?;
+    decode(&raw)
+}
+
+/// Reads a management response with a hard byte limit applied while reading.
+///
+/// `take(max + 1)` stops the read as soon as the peer exceeds the limit, so an
+/// oversized or malicious response cannot grow the buffer without bound before
+/// the post-read size check runs.
+async fn read_bounded<R: AsyncRead + Unpin>(reader: &mut R, max: usize) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    timeout(RESPONSE_TIMEOUT, stream.read_to_end(&mut raw))
+    let mut limited = reader.take((max as u64).saturating_add(1));
+    timeout(RESPONSE_TIMEOUT, limited.read_to_end(&mut raw))
         .await
         .context("management response timed out")??;
-    if raw.len() > MAX_RESPONSE {
-        bail!("management response exceeds {MAX_RESPONSE} bytes");
+    if raw.len() > max {
+        bail!("management response exceeds {max} bytes");
     }
-    decode(&raw)
+    Ok(raw)
 }
 
 fn decode(raw: &[u8]) -> Result<Value> {
@@ -115,4 +126,38 @@ fn decode(raw: &[u8]) -> Result<Value> {
         return Ok(Value::Null);
     }
     serde_json::from_str(body).context("decode management response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_read_rejects_oversized_response_without_waiting_for_eof() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let peer = tokio::spawn(async move {
+            writer.write_all(&[b'x'; 65]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let err = timeout(Duration::from_secs(1), read_bounded(&mut reader, 64))
+            .await
+            .expect("oversized read should stop at the limit")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds 64 bytes"),
+            "{err:#}"
+        );
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_read_accepts_exact_limit() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        writer.write_all(&[b'x'; 64]).await.unwrap();
+        drop(writer);
+
+        let raw = read_bounded(&mut reader, 64).await.unwrap();
+        assert_eq!(raw.len(), 64);
+    }
 }

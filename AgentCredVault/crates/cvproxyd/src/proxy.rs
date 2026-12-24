@@ -28,8 +28,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::credential::{
-    contains_anchor, matches_any, BoxError, Entry, HostPattern, ResBody, Runtime, Shared,
-    DISCOVERY_ANCHORS,
+    contains_anchor, matches_any, strip_one_trailing_dot, BoxError, CredentialType, Entry,
+    HostPattern, ResBody, Runtime, Shared, DISCOVERY_ANCHORS,
 };
 use crate::log::{self, Audit};
 use crate::trust::Mitm;
@@ -40,6 +40,9 @@ const TLS_HANDSHAKE: u8 = 0x16;
 const DNS_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const PROTOCOL_DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const ORIGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ORIGIN_TLS_TIMEOUT: Duration = Duration::from_secs(10);
+const ORIGIN_RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub enum ProxyError {
     Reject(StatusCode, &'static str),
@@ -72,6 +75,15 @@ impl Protocol {
     }
 }
 
+/// The credential scheme a connection protocol requires. A credential is
+/// substituted only on the scheme it was registered for.
+fn protocol_credential_type(protocol: Protocol) -> CredentialType {
+    match protocol {
+        Protocol::Tls => CredentialType::Https,
+        Protocol::Http => CredentialType::Http,
+    }
+}
+
 #[derive(Clone)]
 enum TargetSource {
     /// TLS: the target is fixed by SNI for the whole connection.
@@ -95,14 +107,16 @@ impl Target {
     fn from_handshake(orig: SocketAddr, sni: Option<&str>) -> Result<Target, &'static str> {
         match sni.filter(|s| !s.is_empty()) {
             Some(sni) => {
-                let sni = sni.trim_end_matches('.').to_ascii_lowercase();
-                if let Ok(ip) = sni.parse::<IpAddr>() {
+                let trimmed = strip_one_trailing_dot(sni);
+                if let Ok(ip) = trimmed.parse::<IpAddr>() {
                     if ip != orig.ip() {
                         return Err("IP SNI does not match the original destination");
                     }
                     Ok(Target::Ip(ip))
                 } else {
-                    Ok(Target::Dns(sni))
+                    let pattern =
+                        HostPattern::parse(sni).map_err(|_| "invalid SNI hostname")?;
+                    Ok(Target::Dns(pattern.host))
                 }
             }
             None => Ok(Target::Ip(orig.ip())),
@@ -125,8 +139,8 @@ impl Target {
         if host.is_empty() {
             return Err("empty Host header");
         }
-        HostPattern::parse(host).map_err(|_| "invalid Host header")?;
-        Ok(Target::Dns(host.trim_end_matches('.').to_ascii_lowercase()))
+        let pattern = HostPattern::parse(host).map_err(|_| "invalid Host header")?;
+        Ok(Target::Dns(pattern.host))
     }
 
     fn host(&self) -> String {
@@ -491,6 +505,7 @@ async fn transparent_dispatch(
 
     // Only registered fakecreds bound to this target are substituted.
     // Everything else is forwarded unchanged.
+    let expected_kind = protocol_credential_type(protocol);
     let mut candidates: Vec<Arc<Entry>> = Vec::new();
     for (name, value) in req.headers() {
         if contains_anchor(name.as_str()) {
@@ -534,6 +549,33 @@ async fn transparent_dispatch(
                         target.host()
                     );
                     continue;
+                }
+                if entry.kind != expected_kind {
+                    let host_label = format!("{}:{}", target.host(), orig.port());
+                    eprintln!(
+                        "{ingress}: reject credential {} type {} over {} to {}",
+                        entry.name,
+                        entry.kind.as_str(),
+                        protocol.as_str(),
+                        host_label
+                    );
+                    log::audit(&Audit {
+                        ingress,
+                        protocol: protocol.as_str(),
+                        user_id: &entry.user_id,
+                        user_name: &entry.user_name,
+                        name: &entry.name,
+                        fake_cred: &entry.fake_cred,
+                        host: &host_label,
+                        method: method.as_str(),
+                        path: &path,
+                        status: StatusCode::FORBIDDEN.as_u16(),
+                        decision: "reject",
+                    });
+                    return Err(ProxyError::Reject(
+                        StatusCode::FORBIDDEN,
+                        "credential type does not match the request protocol",
+                    ));
                 }
                 if candidates.iter().any(|e| e.fake_cred == entry.fake_cred) {
                     continue;
@@ -873,22 +915,35 @@ async fn send_origin(
         .body(body)
         .map_err(|e| anyhow!("build outbound request: {e}"))?;
 
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(orig))
+    let tcp = tokio::time::timeout(ORIGIN_CONNECT_TIMEOUT, TcpStream::connect(orig))
         .await
         .map_err(|_| anyhow!("origin connect timed out ({orig})"))?
         .map_err(|e| anyhow!("origin connect failed ({orig}): {e}"))?;
 
     match protocol {
         Protocol::Tls => {
-            let server_name = target.server_name()?;
-            let tls = tokio_rustls::TlsConnector::from(rt.upstream_tls.clone())
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| anyhow!("origin TLS failed ({}): {e}", target.host()))?;
+            let tls = connect_origin_tls(rt, target, tcp, ORIGIN_TLS_TIMEOUT).await?;
             send_h1(TokioIo::new(tls), outbound, ingress).await
         }
         Protocol::Http => send_h1(TokioIo::new(tcp), outbound, ingress).await,
     }
+}
+
+async fn connect_origin_tls(
+    rt: &Runtime,
+    target: &Target,
+    tcp: TcpStream,
+    tls_timeout: Duration,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let server_name = target.server_name()?;
+    let tls = tokio::time::timeout(
+        tls_timeout,
+        tokio_rustls::TlsConnector::from(rt.upstream_tls.clone()).connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| anyhow!("origin TLS handshake timed out ({})", target.host()))?
+    .map_err(|e| anyhow!("origin TLS failed ({}): {e}", target.host()))?;
+    Ok(tls)
 }
 
 async fn send_h1<S>(
@@ -899,18 +954,37 @@ async fn send_h1<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    send_h1_with_timeout(io, outbound, ingress, ORIGIN_RESPONSE_HEAD_TIMEOUT).await
+}
+
+async fn send_h1_with_timeout<S>(
+    io: TokioIo<S>,
+    outbound: Request<ResBody>,
+    ingress: &'static str,
+    response_header_timeout: Duration,
+) -> anyhow::Result<Response<Incoming>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| anyhow!("origin h1 handshake failed: {e}"))?;
-    tokio::spawn(async move {
+    let conn_task = tokio::spawn(async move {
         if let Err(e) = conn.await {
             eprintln!("{ingress}: origin connection error: {e}");
         }
     });
-    sender
-        .send_request(outbound)
-        .await
-        .map_err(|e| anyhow!("origin request failed: {e}"))
+    match tokio::time::timeout(response_header_timeout, sender.send_request(outbound)).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(e)) => {
+            conn_task.abort();
+            Err(anyhow!("origin request failed: {e}"))
+        }
+        Err(_) => {
+            conn_task.abort();
+            Err(anyhow!("origin response header timed out"))
+        }
+    }
 }
 
 fn parse_host_header(value: &str) -> Option<(&str, Option<u16>)> {
@@ -940,7 +1014,7 @@ fn host_header_matches(value: &str, target: &Target, orig_port: u16) -> bool {
         return false;
     }
     match target {
-        Target::Dns(name) => host.trim_end_matches('.').eq_ignore_ascii_case(name),
+        Target::Dns(name) => strip_one_trailing_dot(host).eq_ignore_ascii_case(name),
         Target::Ip(ip) => host
             .parse::<IpAddr>()
             .is_ok_and(|candidate| candidate == *ip),
@@ -1044,6 +1118,33 @@ mod tests {
         assert!(Target::from_host(orig("10.0.0.1", 80), "bad host").is_err());
         assert!(Target::from_host(orig("10.0.0.1", 80), "*.example.com").is_err());
         assert!(Target::from_host(orig("10.0.0.1", 80), "example.com:bad").is_err());
+        assert!(Target::from_host(orig("10.0.0.1", 80), ".example.com").is_err());
+        assert!(Target::from_host(orig("10.0.0.1", 80), "example.com..").is_err());
+        assert!(Target::from_host(orig("10.0.0.1", 80), "example.com...").is_err());
+    }
+
+    #[test]
+    fn sni_target_allows_one_trailing_dot_only() {
+        let orig = orig("10.0.0.1", 443);
+        assert_eq!(
+            Target::from_handshake(orig, Some("Example.COM.")).unwrap(),
+            Target::Dns("example.com".to_string())
+        );
+        assert!(Target::from_handshake(orig, Some("example.com..")).is_err());
+        assert!(Target::from_handshake(orig, Some(".example.com")).is_err());
+        assert_eq!(
+            Target::from_handshake(orig, Some("example.com")).unwrap(),
+            Target::Dns("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn host_header_match_allows_one_trailing_dot_only() {
+        let target = Target::Dns("example.com".to_string());
+        assert!(host_header_matches("example.com", &target, 443));
+        assert!(host_header_matches("Example.COM.", &target, 443));
+        assert!(!host_header_matches("example.com..", &target, 443));
+        assert!(!host_header_matches(".example.com", &target, 443));
     }
 
     #[test]
@@ -1172,5 +1273,199 @@ mod tests {
 
         proxy.await.unwrap();
         upstream.await.unwrap();
+    }
+
+    fn credential_set(
+        kind: CredentialType,
+        fake: &str,
+        real: &str,
+        hosts: &[&str],
+    ) -> crate::credential::CredentialSet {
+        let mut set = crate::credential::CredentialSet::new();
+        set.insert(crate::credential::Credential {
+            schema_version: crate::credential::SCHEMA_VERSION,
+            name: "test-cred".to_string(),
+            kind,
+            user_id: "alice".to_string(),
+            user_name: "alice".to_string(),
+            fake_cred: fake.to_string(),
+            real_cred: real.to_string(),
+            allowed_hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            rules: None,
+        });
+        set
+    }
+
+    #[tokio::test]
+    async fn http_credential_substitutes_over_plaintext_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let fake = "fcred-0123456789abcdef0123456789abcdef";
+        let real = "real-http-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+            request
+        });
+
+        let runtime = crate::credential::Runtime::build(
+            credential_set(CredentialType::Http, fake, real, &["127.0.0.1"]),
+            None,
+        )
+        .unwrap();
+        let shared = crate::credential::shared(runtime);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let proxy = tokio::spawn(serve_http(
+            server,
+            addr,
+            Transparent {
+                shared,
+                mitm: None,
+                ingress: "test",
+            },
+        ));
+
+        client
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {fake}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("proxy response timed out")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains("200 OK"), "{response}");
+
+        let on_wire = upstream.await.unwrap();
+        assert!(on_wire.contains(real), "{on_wire}");
+        assert!(!on_wire.contains(fake), "{on_wire}");
+        proxy.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_credential_is_rejected_over_plaintext_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fake = "fcred-0123456789abcdef0123456789abcdef";
+        let runtime = crate::credential::Runtime::build(
+            credential_set(CredentialType::Https, fake, "real-https-secret", &["127.0.0.1"]),
+            None,
+        )
+        .unwrap();
+        let shared = crate::credential::shared(runtime);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let proxy = tokio::spawn(serve_http(
+            server,
+            orig("127.0.0.1", 80),
+            Transparent {
+                shared,
+                mitm: None,
+                ingress: "test",
+            },
+        ));
+
+        client
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\nAuthorization: Bearer {fake}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("proxy response timed out")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains("403"), "{response}");
+        assert!(
+            response.contains("credential type does not match the request protocol"),
+            "{response}"
+        );
+        proxy.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn origin_tls_handshake_times_out_when_peer_stalls() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _hold = stream;
+            std::future::pending::<()>().await;
+        });
+
+        let runtime =
+            crate::credential::Runtime::build(crate::credential::CredentialSet::new(), None)
+                .unwrap();
+        let target = Target::Dns("example.com".to_string());
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let err = connect_origin_tls(&runtime, &target, tcp, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("TLS handshake timed out"),
+            "{err:#}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn origin_response_header_times_out_when_peer_stalls() {
+        use http_body_util::BodyExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _hold = stream;
+            std::future::pending::<()>().await;
+        });
+
+        let body: ResBody = Full::new(Bytes::new())
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed();
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(HOST, "example.com")
+            .body(body)
+            .unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let err = send_h1_with_timeout(
+            TokioIo::new(tcp),
+            request,
+            "test",
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("response header timed out"),
+            "{err:#}"
+        );
+        server.abort();
     }
 }

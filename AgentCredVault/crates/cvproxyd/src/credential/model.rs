@@ -21,12 +21,14 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[serde(rename_all = "lowercase")]
 pub enum CredentialType {
     Https,
+    Http,
 }
 
 impl CredentialType {
     pub fn as_str(self) -> &'static str {
         match self {
             CredentialType::Https => "https",
+            CredentialType::Http => "http",
         }
     }
 }
@@ -119,9 +121,13 @@ pub fn validate_credential(c: &Credential, object_id: &str) -> Result<()> {
         );
     }
     validate_real_cred(&c.real_cred).with_context(ctx)?;
+    if c.real_cred == c.fake_cred {
+        bail!("{}: real_cred must differ from fake_cred", ctx());
+    }
 
-    if c.kind != CredentialType::Https {
-        bail!("{}: unsupported credential type", ctx());
+    // Keep this exhaustive so a future scheme cannot bypass validation.
+    match c.kind {
+        CredentialType::Https | CredentialType::Http => {}
     }
     if c.allowed_hosts.is_empty() {
         bail!("{}: allowed_hosts must not be empty", ctx());
@@ -244,5 +250,42 @@ impl CredentialSet {
 
     pub fn as_map(&self) -> &BTreeMap<String, Credential> {
         &self.credentials
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAKE: &str = "fcred-0123456789abcdef0123456789abcdef";
+
+    fn credential(fake: &str, real: &str) -> Credential {
+        Credential {
+            schema_version: SCHEMA_VERSION,
+            name: "test-cred".to_string(),
+            kind: CredentialType::Https,
+            user_id: "alice".to_string(),
+            user_name: "alice".to_string(),
+            fake_cred: fake.to_string(),
+            real_cred: real.to_string(),
+            allowed_hosts: vec!["api.example.com".to_string()],
+            rules: None,
+        }
+    }
+
+    #[test]
+    fn rejects_real_cred_equal_to_fake_cred() {
+        let credential = credential(FAKE, FAKE);
+        let err = validate_credential(&credential, FAKE).unwrap_err();
+        assert!(
+            err.to_string().contains("real_cred must differ from fake_cred"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn accepts_distinct_real_and_fake_cred() {
+        let credential = credential(FAKE, "sk-secret");
+        validate_credential(&credential, FAKE).expect("distinct values are valid");
     }
 }

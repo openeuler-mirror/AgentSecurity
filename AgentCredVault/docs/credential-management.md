@@ -30,7 +30,7 @@ CredVault 提供四种配置入口：
 | 字段 | 说明 |
 |---|---|
 | `name` | 凭据名称，全局唯一，可修改 |
-| `type` | 当前只支持 `https` |
+| `type` | 凭据协议：`https`（仅 TLS）或 `http`（仅明文 HTTP）；数据面按请求协议严格匹配 |
 | `user_id` | 归属用户 id |
 | `user_name` | 归属用户名 |
 | `fake_cred` | agent 使用的替代值，创建后不可修改 |

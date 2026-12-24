@@ -1,3 +1,5 @@
 # CredVault SG backend Python runtime.
-# security_gateway and its etcd HTTP client are provided by openjiuwen-security.
+# security_gateway is provided by openjiuwen-security (new etcd config API).
+# etcd3gw is the HTTP/JSON gateway client (>=2.4 auto-discovers the API path).
 openjiuwen-security==0.0.1b2
+etcd3gw>=2.4

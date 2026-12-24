@@ -12,7 +12,14 @@ Group=root
 WorkingDirectory=/
 UMask=0077
 ExecStartPre=/usr/bin/install -d -o root -g root -m 0700 __DATA__/vault-sg
+ExecStartPre=+__PYTHON__ __EXEC__/scripts/trust-bootstrap.py \
+    --config /root/.agentos/deploy/config.yaml \
+    --cvstore-config __CONFIG__/cvstore.json \
+    --cvstore-bin __EXEC__/bin/cvstore \
+    --bundle __CONFIG__/etcd/node-ca.pem \
+    --retry-timeout 300
 ExecStart=__EXEC__/bin/cvstore run --socket __RUN__/store.sock --config __CONFIG__/cvstore.json
+TimeoutStartSec=360
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s

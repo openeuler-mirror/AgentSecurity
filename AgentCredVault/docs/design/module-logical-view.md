@@ -57,7 +57,7 @@ flowchart TB
 | `ingress → proxy` | `DataPlane::handle(stream, peer, orig)` | 每个已接受连接交给数据面；`ingress` 不持有 `Shared`/`Mitm` | 每个连接 |
 | `proxy → credential` | `snapshot(&Shared) -> Arc<Runtime>`；读 `Runtime` 字段；`matches_any`、`contains_anchor`、`DISCOVERY_ANCHORS` | 读取快照做凭据发现、Host 校验 | 每连接 / 每次上游发送 |
 | `proxy → trust` | `Mitm::acceptor(Option<IpAddr>)` | 按目标取缓存或签发 leaf（进程级固定 leaf key），返回 `TlsAcceptor` | 每次客户端 TLS 握手 |
-| `credential → cvstore` | `StoreClient`（CSIP over `store.sock`） | 枚举、读取、写入、删除 `data` 对象 | 启动装载 + 每次变更 |
+| `credential → cvstore` | `StoreClient`（CSIP over `store.sock`） | 枚举、读取、写入、删除 `data` 对象；`HEALTH` 探活 | 启动装载 + 每次变更 + 2 秒心跳 |
 | `capture → config` | `CaptureConfig`（类型） | 只消费已校验的捕获参数 | 编译期依赖 |
 
 ### 1.2 启动装配顺序
@@ -194,8 +194,8 @@ sequenceDiagram
 | 接口 | 功能 | 使用模块 |
 |---|---|---|
 | `execute(ctx: &Ctx, op: &str, args: Value) -> CtlResult` | 执行 `health`、`credentials.list`、`credential.get/add/update/remove`、`validate`、`dump` | `admin` |
-| `Ctx::new(shared, store, bound_transparent) -> Arc<Ctx>` | 管理面上下文：快照、存储客户端、监听地址 | `main` |
-| `Ctx` 公开字段 | `shared`、`store`、`bound_transparent`、`started` | `admin`、`credential::ops` |
+| `Ctx::new(shared, store, bound_transparent, refresh_gate) -> Arc<Ctx>` | 管理面上下文：快照、存储客户端、监听地址、单飞刷新协调器 | `main` |
+| `Ctx` 公开字段 | `shared`、`store`、`bound_transparent`、`started`；内部持有 `refresh_gate` | `admin`、`credential::ops` |
 | `CtlError`, `CtlResult` | 管理用例错误码与结果 | `admin` |
 
 **运行时快照与读侧**
@@ -218,10 +218,9 @@ sequenceDiagram
 | `load_credentials(&StoreClient) -> Result<CredentialSet>` | 启动时枚举并解析 `data/<fake_cred>` 对象 | `main` |
 | `apply_bootstrap_credentials(&StoreClient, &mut CredentialSet, &Path) -> Result<()>` | 启动时读取 seed 文件，只补充缺失的凭据 | `main` |
 | `StoreClient::connect(path)`, `connect_with_retry(path, total)` | 连接 `cvstore` 的 `store.sock` | `main` |
-| `StoreClient::data_put/get/delete/list` | `data` 命名空间读写 | `credential::ops`、tests |
+| `StoreClient::data_put/get/delete/list`, `probe` | `data` 命名空间读写与 `HEALTH` 无副作用探活；发送暂时失败短退避重试，socket 关闭后立即重连，重连失败由后续周期请求/2 秒心跳重试 | `credential::ops`、`main`、tests |
 | `credential_object(fake_cred) -> String`, `credential_from_object(name) -> Option<&str>` | 凭据对象名编码/解码 | `credential::ops`、tests |
-| `fatal_if_connection(&StoreError) -> bool` | 判断错误是否导致 store 连接不可恢复 | `credential::ops` |
-| `Status`, `StoreError` | `cvstore` 线协议状态与客户端错误 | `credential::ops`、tests |
+| `Status`, `StoreError` | `cvstore` 线协议状态与客户端错误；`StoreError::Connection` 由管理面映射为 store 错误（HTTP 503），不退出 daemon | `credential::ops`、tests |
 
 **领域模型与数据面辅助**
 
@@ -535,7 +534,8 @@ frame(response: &Response, opcode: u8, request_id: u64) -> Vec<u8>;
 - 读 header 超时 60 s，读 payload 超时 30 s；
 - 用 `Header::decode` / `check_request` 校验 magic / version / msg_type / opcode / payload 上限；
 - `parse_request` 失败回错误帧并关闭连接；
-- `spawn_blocking(store.execute)`；
+- `HEALTH`（opcode 9）空 payload 直接在连接任务回 `OK` 空响应，不调用 `Store` 或后端；
+- 其他请求经 `spawn_blocking(store.execute)`；
 - 用 `frame` 编码 `store::Response`；
 - SIGTERM/SIGINT 退出时删除 socket 文件。
 
@@ -594,7 +594,7 @@ sequenceDiagram
 
 | 类别 | 不变量 |
 |---|---|
-| 线协议 | 状态码不可重编号；opcode 5–8；magic `CSIP`、version 1；整数小端 |
+| 线协议 | 状态码不可重编号；opcode 5–8 为数据操作、9 为 `HEALTH`；magic `CSIP`、version 1；整数小端 |
 | 存储路径 | 1–2 段；非空、非 `.`/`..`、无 NUL、无 `/` |
 | 数据名称 | 1–128 可打印 ASCII；无 `/`、`\`；非 `.`/`..`；首尾无空格；不以 `_` 开头 |
 | 大小 | 对象内容 ≤ 4 MiB；帧 payload ≤ 8 MiB；后端值 ≤ 8 MiB |

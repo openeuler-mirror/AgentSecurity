@@ -10,10 +10,11 @@
 //! builds a new runtime snapshot and swaps it in. A failed write leaves both
 //! the persisted and the in-memory state as they were.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -21,13 +22,14 @@ use super::model::{self, Credential, CredentialSet, CredentialType, SCHEMA_VERSI
 use super::placeholder;
 use super::runtime::{self, Runtime, Shared};
 use super::store_client::{
-    credential_from_object, credential_object, fatal_if_connection, Status, StoreClient, StoreError,
+    credential_from_object, credential_object, Status, StoreClient, StoreError,
 };
 
 pub struct Ctx {
     pub shared: Shared,
     pub store: Arc<StoreClient>,
     admin: AsyncMutex<()>,
+    refresh_gate: Arc<RefreshGate>,
     /// Listener address actually bound at startup (from the bootstrap config);
     /// reported by `health`. Changing it is a bootstrap-config edit plus a
     /// restart, not a management operation.
@@ -36,14 +38,73 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub fn new(shared: Shared, store: Arc<StoreClient>, bound_transparent: String) -> Arc<Ctx> {
+    pub fn new(
+        shared: Shared,
+        store: Arc<StoreClient>,
+        bound_transparent: String,
+        refresh_gate: Arc<RefreshGate>,
+    ) -> Arc<Ctx> {
         Arc::new(Ctx {
             shared,
             store,
             admin: AsyncMutex::new(()),
+            refresh_gate,
             bound_transparent,
             started: Instant::now(),
         })
+    }
+}
+
+/// Single-flight cache for credential refreshes.
+///
+/// The periodic task and `health` are both refresh triggers. A caller that
+/// arrives while a refresh is already in progress waits for that refresh to
+/// finish and reuses its result instead of starting another load.
+pub struct RefreshGate {
+    state: AsyncMutex<RefreshState>,
+    epoch: AtomicU64,
+}
+
+struct RefreshState {
+    epoch: u64,
+    last: Option<Result<bool, String>>,
+}
+
+impl RefreshGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AsyncMutex::new(RefreshState {
+                epoch: 0,
+                last: None,
+            }),
+            epoch: AtomicU64::new(0),
+        })
+    }
+
+    async fn run<F, Fut>(&self, work: F) -> Result<bool>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        let observed = self.epoch.load(Ordering::Acquire);
+        let mut state = self.state.lock().await;
+        if state.epoch != observed {
+            return match &state.last {
+                Some(Ok(changed)) => Ok(*changed),
+                Some(Err(message)) => Err(anyhow!(message.clone())),
+                None => Ok(false),
+            };
+        }
+        let result = work().await;
+        state.epoch += 1;
+        state.last = Some(
+            result
+                .as_ref()
+                .map(|changed| *changed)
+                .map_err(|e| format!("{e:#}")),
+        );
+        self.epoch.store(state.epoch, Ordering::Release);
+        result
     }
 }
 
@@ -86,7 +147,6 @@ impl CtlError {
     }
 
     pub fn from_store(e: StoreError) -> CtlError {
-        fatal_if_connection(&e);
         CtlError::new("store", e)
     }
 }
@@ -288,9 +348,10 @@ async fn credential_add(ctx: &Ctx, args: &Value) -> CtlResult {
     }
     let kind = match arg_str(args, "type")?.as_str() {
         "https" => CredentialType::Https,
+        "http" => CredentialType::Http,
         other => {
             return Err(CtlError::invalid(format!(
-                "unsupported credential type {other:?}; only \"https\" is accepted"
+                "unsupported credential type {other:?}; only \"https\" and \"http\" are accepted"
             )))
         }
     };
@@ -444,11 +505,12 @@ async fn credential_get(ctx: &Ctx, args: &Value) -> CtlResult {
 }
 
 async fn health(ctx: &Ctx) -> CtlResult {
+    let (store, status) =
+        match refresh_credentials(&ctx.shared, &ctx.store, &ctx.refresh_gate).await {
+            Ok(_) => ("ok", "ok"),
+            Err(_) => ("unavailable", "degraded"),
+        };
     let rt = runtime::snapshot(&ctx.shared).await;
-    let (store, status) = match ctx.store.data_list().await {
-        Ok(_) => ("ok", "ok"),
-        Err(_) => ("unavailable", "degraded"),
-    };
     Ok(json!({
         "status": status,
         "version": env!("CARGO_PKG_VERSION"),
@@ -536,6 +598,43 @@ async fn dump(ctx: &Ctx, args: &Value) -> CtlResult {
 // Startup load
 // ---------------------------------------------------------------------------
 
+/// Reloads credentials from the store and atomically swaps the runtime
+/// snapshot when it changed. Returns `true` when the snapshot was replaced.
+///
+/// Refresh triggers (the periodic task and `health`) are coalesced through
+/// `gate`: a trigger that arrives while a refresh is running waits for that
+/// refresh and observes its result instead of loading the store again.
+/// A concurrent management update wins over the stale comparison.
+pub async fn refresh_credentials(
+    shared: &Shared,
+    store: &StoreClient,
+    gate: &RefreshGate,
+) -> Result<bool> {
+    gate.run(|| perform_refresh(shared, store)).await
+}
+
+async fn perform_refresh(shared: &Shared, store: &StoreClient) -> Result<bool> {
+    let before = runtime::snapshot(shared).await;
+    let fresh = load_credentials(store).await?;
+    let current = runtime::snapshot(shared).await;
+    if current.credentials == fresh {
+        return Ok(false);
+    }
+    let next = current
+        .with_credentials(fresh)
+        .context("build runtime from refreshed credentials")?;
+    let mut guard = shared.write().await;
+    if guard.credentials == before.credentials {
+        *guard = Arc::new(next);
+        eprintln!(
+            "cvproxyd: refreshed {} credential(s) from the vault",
+            guard.credentials.len()
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Loads and fully validates every `data/<fake_cred>` object. Any other object
 /// name in `data` is a storage error and refuses startup. The daemon's own
 /// configuration is loaded separately by the config module.
@@ -614,5 +713,92 @@ mod tests {
     fn colliding_fake_cred_is_rejected() {
         let err = resolve_fake_cred(&json!({"fake_cred": FAKE}), &set_with(FAKE)).unwrap_err();
         assert_eq!(err.code, "conflict");
+    }
+
+    #[tokio::test]
+    async fn refresh_gate_coalesces_concurrent_triggers() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        let gate = RefreshGate::new();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let run_one = {
+            let gate = gate.clone();
+            let started = started.clone();
+            let release = release.clone();
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                gate.run(|| async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(true)
+                })
+                .await
+            })
+        };
+        started.notified().await;
+        let run_two = {
+            let gate = gate.clone();
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                gate.run(|| async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(false)
+                })
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        release.notify_one();
+        assert!(run_one.await.unwrap().unwrap());
+        assert!(run_two.await.unwrap().unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A trigger after the first refresh completed starts a new refresh.
+        let third = gate
+            .run(|| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert!(third);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_gate_shares_in_flight_failure() {
+        use tokio::sync::Notify;
+
+        let gate = RefreshGate::new();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let run_one = {
+            let gate = gate.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                gate.run(|| async {
+                    started.notify_one();
+                    release.notified().await;
+                    Err(anyhow!("boom"))
+                })
+                .await
+            })
+        };
+        started.notified().await;
+        let run_two = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.run(|| async { Ok(true) }).await })
+        };
+        tokio::task::yield_now().await;
+        release.notify_one();
+        assert!(run_one.await.unwrap().is_err());
+        let err = run_two.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("boom"));
     }
 }
