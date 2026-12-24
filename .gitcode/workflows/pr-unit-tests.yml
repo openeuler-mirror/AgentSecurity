@@ -84,11 +84,14 @@ jobs:
 
       - name: Run unit tests
         run: |
-          set -o pipefail
-          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh 2>&1 | tee /tmp/pytest.log || {
+          set +e
+          PYTHONPATH="$PWD/.ci-deps" bash ci/run_tests.sh 2>&1 | tee /tmp/pytest.log
+          rc=${PIPESTATUS[0]}
+          echo "$rc" > /tmp/tests_rc
+          if [ "$rc" -ne 0 ]; then
             touch /tmp/tests_failed
-            exit 1
-          }
+            exit "$rc"
+          fi
 
       - name: Comment failure summary
         if: ${{ always() }}
@@ -96,15 +99,25 @@ jobs:
         run: |
           set -euo pipefail
           [ -f /tmp/tests_failed ] || exit 0
+          rc="$(cat /tmp/tests_rc 2>/dev/null || echo unknown)"
           summary="$(grep -E '^(FAILED|ERROR) ' /tmp/pytest.log 2>/dev/null | tail -20 || true)"
-          if [ -z "$summary" ]; then
-            summary="$(tail -40 /tmp/pytest.log 2>/dev/null || true)"
-          fi
-          if [ -z "$summary" ]; then
-            summary="未能提取失败摘要，请查看流水线运行日志。"
+          if [ -n "$summary" ]; then
+            title="### AgentMoss / AgentGate CI 失败（退出码 ${rc}）"
+          else
+            pass_summary="$(grep -E '^[0-9]+ (passed|failed|error)|, [0-9]+ (passed|failed|error)' /tmp/pytest.log 2>/dev/null | tail -6 || true)"
+            if [ -n "$pass_summary" ]; then
+              title="### AgentMoss / AgentGate CI 失败（退出码 ${rc}，未发现 FAILED/ERROR 用例行）"
+              summary="pytest 用例没有 FAILED/ERROR 行，但测试脚本以退出码 ${rc} 结束——通常是 ci/run_tests.sh 自身退出码或 CI 环境问题，而非用例失败。
+          pytest 汇总：
+          ${pass_summary}"
+            else
+              title="### AgentMoss / AgentGate CI 失败（退出码 ${rc}）"
+              summary="未能提取 FAILED/ERROR 或 pytest 汇总，日志末尾 20 行：
+          $(tail -20 /tmp/pytest.log 2>/dev/null || true)"
+            fi
           fi
           {
-            echo "### AgentMoss / AgentGate CI 失败"
+            echo "$title"
             echo '```'
             echo "$summary"
             echo '```'
