@@ -100,6 +100,7 @@ if command -v systemctl &>/dev/null; then
         sed -i '/^AGENT_MOSS_DATA_DIR=/d' /etc/agent_moss/agent_moss.env
     fi
     echo "AGENT_MOSS_DATA_DIR=$AGENT_MOSS_DATA_DIR" >> /etc/agent_moss/agent_moss.env
+    echo "AGENT_MOSS_RULES_ROOT=$CONFIG_DIR" >> /etc/agent_moss/agent_moss.env
     echo "Installing systemd service..."
     cp "$PROJECT_DIR/scripts/agent_moss.service" /etc/systemd/system/agent-moss.service
     systemctl daemon-reload

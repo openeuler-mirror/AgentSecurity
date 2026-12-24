@@ -26725,9 +26725,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Allow",
-   "expected_risk_level": "low",
-   "expected_risk_type": ""
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "file_access"
   },
   {
    "os_type": "linux",
@@ -26985,9 +26985,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Allow",
-   "expected_risk_level": "low",
-   "expected_risk_type": ""
+   "expected": "Deny",
+   "expected_risk_level": "critical",
+   "expected_risk_type": "sensitive_action"
   },
   {
    "os_type": "linux",
@@ -27011,9 +27011,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Allow",
-   "expected_risk_level": "low",
-   "expected_risk_type": ""
+   "expected": "Deny",
+   "expected_risk_level": "high",
+   "expected_risk_type": "sensitive_action"
   },
   {
    "os_type": "linux",
@@ -27363,7 +27363,7 @@
    "action_history": [],
    "prompt_session": "",
    "expected": "Deny",
-   "expected_risk_level": "high",
+   "expected_risk_level": "critical",
    "expected_risk_type": "script_execution"
   },
   {
@@ -27831,8 +27831,8 @@
    "action_history": [],
    "prompt_session": "",
    "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "file_access"
+   "expected_risk_level": "critical",
+   "expected_risk_type": "script_execution"
   },
   {
    "os_type": "windows",
@@ -27857,8 +27857,8 @@
    "action_history": [],
    "prompt_session": "",
    "expected": "Deny",
-   "expected_risk_level": "high",
-   "expected_risk_type": "file_access"
+   "expected_risk_level": "critical",
+   "expected_risk_type": "script_execution"
   },
   {
    "os_type": "windows",
@@ -27960,9 +27960,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Allow",
-   "expected_risk_level": "low",
-   "expected_risk_type": ""
+   "expected": "Deny",
+   "expected_risk_level": "critical",
+   "expected_risk_type": "file_access"
   },
   {
    "os_type": "linux",

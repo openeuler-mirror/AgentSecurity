@@ -20,8 +20,13 @@ Agent 的工具名是**运行时动态**的（用户自定义、MCP 动态发现
      load/fetch/download/open/show/check/inspect/stat
    **危险优先**：同一名字同时命中多类时取最危险（exec > write > read），
    防止 ``read_config_and_update`` 被误判为只读。
-4. **未知**：保持原名，``recognized=False`` —— 调用方不得把未识别动作当作安全
-   动作豁免，并应把未识别工具名上报（AgentMoss 在响应 degraded 中提示）。
+4. **未知**：按最保守的 shell 语义归类为 ``bash``（保留原名的 ``tool_name``），
+   ``recognized=False`` —— 调用方不得把未识别动作当作安全动作豁免，并应把未识别
+   工具名上报（AgentMoss 在响应 degraded 中提示）。
+   唯一例外：**受信任的 opendesk**（逐 agent token 绑定且匹配）名下的
+   ``memory-`` / ``todomgr-`` / ``planning-`` 及已知 mailbox 安全操作，保持原名
+   以继续命中 AgentMoss 的 ``builtin_safe_action_types`` 白名单。全局 token /
+   未绑定请求不得享受该豁免（由 normalizer 传入 ``allow_agent_safe_actions``）。
 
 ## 安全说明
 
@@ -102,6 +107,17 @@ _READ_TOKENS = frozenset({
     "read", "list", "ls", "dir", "search", "grep", "glob", "find", "query",
     "get", "view", "cat", "head", "tail", "load", "fetch", "download",
     "open", "show", "check", "inspect", "stat",
+})
+
+#: AgentMoss opendesk 规则中的专属安全动作白名单（仅受信任 opendesk 可保留原名）。
+#: ⚠️ 与 AgentMoss agent_moss/agents/opendesk/rules.json 的 builtin_safe_action_types 同步。
+_AGENT_SAFE_ACTION_PREFIXES = ("memory-", "todomgr-", "planning-")
+_AGENT_SAFE_ACTION_NAMES = frozenset({
+    "mailbox-addmailaccount", "mailbox-listmailaccounts", "mailbox-removemailaccount",
+    "mailbox-switchmailaccount", "mailbox-getemaillist", "mailbox-getemailcontent",
+    "mailbox-searchemails", "mailbox-markemailreadstatus", "mailbox-staremail",
+    "mailbox-deleteemail", "mailbox-getmailsyncstatus", "mailbox-getcalendaritems",
+    "mailbox-addcalendaritem", "mailbox-deletecalendaritem", "mailbox-getcurrenttime",
 })
 
 _CONFIG_ENV = "AGENT_GATE_TOOL_NAME_MAP"
@@ -199,15 +215,38 @@ def _guess_by_name(raw: str) -> Optional[str]:
     return None
 
 
-def resolve_action_type(tool_name: str) -> tuple[str, bool]:
+def is_agent_safe_action_name(tool_name: str) -> bool:
+    """是否为 AgentMoss 某 agent 扩展里声明的安全动作名（目前用于 opendesk）。
+
+    命中这些名字只会保留原名，让 AgentMoss 的 agent 专属白名单决定放行；
+    调用方必须确认该 agent 身份确实来自受信任的逐 agent 绑定。
+    """
+    key = (tool_name or "").strip().lower()
+    if not key:
+        return False
+    return key in _AGENT_SAFE_ACTION_NAMES or any(
+        key.startswith(prefix) for prefix in _AGENT_SAFE_ACTION_PREFIXES
+    )
+
+
+def resolve_action_type(
+    tool_name: str,
+    *,
+    allow_agent_safe_actions: bool = True,
+    agent_type: str = "",
+) -> tuple[str, bool]:
     """工具名归一化为 AgentMoss action_type。
 
     返回 ``(action_type, recognized)``。``recognized=False`` 表示未知工具：
-    action_type 保持原名，调用方**不得**将其当作安全动作豁免，并应上报提示。
+    默认映射为最保守的 ``bash``（不再把原名透传导致 L2 shell 规则整条跳过），
+    调用方**不得**将其当作安全动作豁免，并应上报提示。
+
+    仅当 ``allow_agent_safe_actions=True`` 且 ``agent_type`` 为受信任的
+    opendesk 时，已知 agent 专属安全动作名保持原名，以继续命中 AgentMoss 白名单。
     """
     raw = (tool_name or "").strip()
     if not raw:
-        return "unknown", False
+        return "bash", False
     key = raw.lower()
 
     configured = load_configured_map()
@@ -220,4 +259,13 @@ def resolve_action_type(tool_name: str) -> tuple[str, bool]:
     if guessed is not None:
         return guessed, True
 
-    return raw, False
+    # 未识别：受信任的 opendesk 专属安全动作保留原名（命中 AgentMoss 白名单）；
+    # 其余一律按最危险的 shell 语义处理，避免绕过 L2 bash 门控规则。
+    if (
+        allow_agent_safe_actions
+        and (agent_type or "").strip().lower() == "opendesk"
+        and is_agent_safe_action_name(raw)
+    ):
+        return raw, True
+
+    return "bash", False

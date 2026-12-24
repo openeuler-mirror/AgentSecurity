@@ -229,7 +229,7 @@
       "^ss(?:\\s|$)",
       "^netstat(?:\\s|$)",
       "^lsof(?:\\s|$)",
-      "^systemctl\\s+(?:status|is-active|is-enabled|is-failed|list-units|list-unit-files|list-dependencies|show|cat)\\b",
+      "^systemctl\\s+(?:status|is-active|is-enabled|is-failed|list-units|list-unit-files|list-dependencies)\\b",
       "^service\\s+\\S+\\s+status\\b",
       "^journalctl\\b(?!.*--(?:vacuum-size|vacuum-time|vacuum-files|rotate|flush|sync)\\b)",
       "^tree(?!.*\\s-o(?:\\s|$))(?:\\s|$)",

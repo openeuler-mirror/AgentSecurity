@@ -83,6 +83,7 @@ def analyze(
     script_diagnostics: "ScriptDiagnostics | None" = None,
     *,
     include_l3_diagnostics: bool = False,
+    disable_agent_safe_action_types: bool = False,
 ) -> dict[str, str]:
     """
     分析 agent 的下一步动作是否在安全范围内，并在允许时生成最小 policy。
@@ -171,6 +172,7 @@ def analyze(
             session_history=session_history,
             instance_id=instance_id,
             script_diagnostics=script_diagnostics,
+            disable_agent_safe_action_types=disable_agent_safe_action_types,
         )
 
         if not judgment.allowed:
@@ -375,7 +377,7 @@ def analyze(
         result = {
             "decision": "Deny",
             "policy": "",
-            "reason": f"分析过程发生未预期异常：{e}",
+            "reason": "分析过程发生未预期异常",
             "violated_policy": "未知异常",
         }
         moss_log.log_result("Deny", result["reason"])

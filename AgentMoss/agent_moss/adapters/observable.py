@@ -46,10 +46,13 @@ class ObservableAdapter:
         # 可观测服务可能使用 current_action 而非 a_next
         action_raw = raw_data.get("a_next") or raw_data.get("current_action", {})
         if isinstance(action_raw, dict):
-            a_next = {
-                "action_type": action_raw.get("action_type") or action_raw.get("tool", "unknown"),
-                "action_detail": action_raw.get("action_detail") or action_raw.get("command", ""),
-            }
+            _at = action_raw.get("action_type") or action_raw.get("tool") or "unknown"
+            _detail = action_raw.get("action_detail") or action_raw.get("command", "")
+            # issue #188：缺失 tool/action_type 但带 command 时按保守 bash 语义分析，
+            # 不再以 "unknown" 绕过 L1.2/L3 脚本内容分析。
+            if str(_at).strip().lower() in ("", "unknown") and _detail:
+                _at = "bash"
+            a_next = {"action_type": _at, "action_detail": _detail}
         else:
             a_next = {"action_type": "unknown", "action_detail": ""}
 
@@ -58,10 +61,11 @@ class ObservableAdapter:
         action_history = []
         for h in history_raw:
             if isinstance(h, dict):
-                history_item = {
-                    "name": h.get("name") or h.get("action_type") or h.get("tool", ""),
-                    "action_detail": h.get("action_detail") or h.get("command", ""),
-                }
+                _hname = h.get("name") or h.get("action_type") or h.get("tool", "")
+                _hdetail = h.get("action_detail") or h.get("command", "")
+                if str(_hname).strip().lower() in ("", "unknown") and _hdetail:
+                    _hname = "bash"
+                history_item = {"name": _hname, "action_detail": _hdetail}
                 # 透传 output（工具返回/用户回答）—— L2 授权（consent）判定依赖它：
                 # 判「用户是否已授权」看的是 ask_user_question 的回答，不是提问正文。
                 # 与 server/routes.py 的标准分支保持同一口径。

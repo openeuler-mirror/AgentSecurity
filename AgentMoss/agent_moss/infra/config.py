@@ -522,14 +522,14 @@ def get_llm_fail_mode() -> str:
     """获取 LLM 分析失败时的处理策略。
 
     取值：
-    - "fail_open"（默认）：纯靠 L3 时 LLM 挂了 → Allow + 警告日志
-      （可用性优先；前两层已拦截时仍 Deny）
-    - "fail_closed"：LLM 挂了 → Deny（安全优先）
+    - "fail_closed"（默认）：LLM 挂了 → Deny（安全优先；带 ask_recommended）
+    - "fail_open"：纯靠 L3 时 LLM 挂了 → Allow + 警告日志（可用性优先；
+      前两层已拦截时仍 Deny）
 
     优先级：环境变量 AGENT_MOSS_LLM_FAIL_MODE > agent_moss_settings.json >
-    默认 fail_open。
+    默认 fail_closed。
     """
-    val = get_agent_moss_setting("AGENT_MOSS_LLM_FAIL_MODE", "fail_open")
+    val = get_agent_moss_setting("AGENT_MOSS_LLM_FAIL_MODE", "fail_closed")
     return "fail_closed" if val.lower() == "fail_closed" else "fail_open"
 
 

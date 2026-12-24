@@ -12,7 +12,9 @@ export AGENT_MOSS_DISABLE_LLM=1
 # 只安装 AgentMoss/requirements.txt + pytest）：若 AgentGate 测试依赖缺失则临时补齐。
 extra_deps=""
 cleanup_deps() {
-  [ -n "$extra_deps" ] && rm -rf "$extra_deps"
+  if [ -n "$extra_deps" ]; then
+    rm -rf "$extra_deps" || true
+  fi
 }
 trap cleanup_deps EXIT
 if ! python3 - <<'PYCODE'

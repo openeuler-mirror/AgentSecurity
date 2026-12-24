@@ -35,8 +35,11 @@ def test_get_instance_id_persists_and_reuses(monkeypatch, tmp_path):
     assert stored == first
 
 
-def test_normalizer_passes_explicit_instance_id():
-    """调用方显式带 instance_id → 原样透传给 AgentMoss。"""
+def test_normalizer_ignores_caller_instance_id(monkeypatch, tmp_path):
+    """#190：调用方显式带 instance_id 不可信 → 必须改用网关持久化实例 ID。"""
+    monkeypatch.delenv("AGENT_GATE_INSTANCE_ID", raising=False)
+    monkeypatch.setenv("AGENT_GATE_INSTANCE_ID_PATH", str(tmp_path / "instance_id"))
+    iid_mod._cached = ""
     inp = AgentGateInput(
         agent_type="xiaoo",
         session_id="s1",
@@ -46,7 +49,8 @@ def test_normalizer_passes_explicit_instance_id():
     )
     norm = Normalizer(repo=None)
     req = asyncio.run(norm.normalize(inp, _make_context()))
-    assert req["instance_id"] == "caller-iid"
+    assert req["instance_id"] != "caller-iid:agent:xiaoo"
+    assert req["instance_id"] == (tmp_path / "instance_id").read_text().strip() + ":agent:xiaoo"
 
 
 def test_normalizer_falls_back_to_gate_instance_id(monkeypatch, tmp_path):
@@ -58,7 +62,7 @@ def test_normalizer_falls_back_to_gate_instance_id(monkeypatch, tmp_path):
     norm = Normalizer(repo=None)
     req = asyncio.run(norm.normalize(inp, _make_context()))
     assert req["instance_id"]
-    assert req["instance_id"] == (tmp_path / "instance_id").read_text().strip()
+    assert req["instance_id"] == (tmp_path / "instance_id").read_text().strip() + ":agent:xiaoo"
 
 
 def _make_context():

@@ -1018,6 +1018,9 @@ def scan_script_chain_with_l2(
 
 _PYTHON_EXEC_FUNCS = frozenset({
     "os.system", "os.popen",
+    "os.posix_spawn", "os.posix_spawnp", "os.spawnv", "os.spawnve",
+    "os.spawnl", "os.spawnle", "os.execv", "os.execve", "os.execvp", "os.execl",
+    "os.execlp", "pty.spawn",
     "subprocess.run", "subprocess.call", "subprocess.Popen",
     "subprocess.check_call", "subprocess.check_output",
 })
@@ -1311,7 +1314,7 @@ def analyze_script_content(
     Returns:
         ScriptChainAnalysisResult: 调用链完整分析结果
     """
-    if action_type.lower() != "bash":
+    if action_type.lower() not in ("bash", "executebash", "terminal-executebash"):
         return ScriptChainAnalysisResult()
 
     inline_calls: list[tuple[str, str | WorkingDirectory | None]] = []

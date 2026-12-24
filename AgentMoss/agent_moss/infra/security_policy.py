@@ -221,6 +221,27 @@ def _read_explicit_token() -> str:
     return _read_explicit_token_result()[0]
 
 
+def _reject_symlink_chain(path: Path) -> None:
+    """从 path 向上逐级 lstat，拒绝任何已存在的符号链接分量（issue #174）。"""
+    cur = path
+    while True:
+        try:
+            st = cur.lstat()
+        except FileNotFoundError:
+            if cur.parent == cur:
+                return
+            cur = cur.parent
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"拒绝符号链接路径分量: {cur}")
+        if cur == path:
+            return
+        parent = cur.parent
+        if parent == cur:
+            return
+        cur = parent
+
+
 def _ensure_auto_token() -> str:
     """首次启动生成 token（0600）；已存在则读取。
 
@@ -230,8 +251,14 @@ def _ensure_auto_token() -> str:
     """
     path = auto_token_path()
     try:
+        _reject_symlink_chain(path)
         if path.is_file() and not path.is_symlink():
-            tok = path.read_text(encoding="utf-8").strip()
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), flags)
+            try:
+                tok = os.read(fd, 65536).decode("utf-8", errors="ignore").strip()
+            finally:
+                os.close(fd)
             if tok:
                 harden_permissions(path, stat.S_IRUSR | stat.S_IWUSR)
                 return tok
@@ -251,9 +278,16 @@ def _ensure_auto_token() -> str:
             finally:
                 os.close(fd)
         except FileExistsError:
-            tok = path.read_text(encoding="utf-8").strip()
+            _reject_symlink_chain(path)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), flags)
+            try:
+                tok = os.read(fd, 65536).decode("utf-8", errors="ignore").strip()
+            finally:
+                os.close(fd)
             if not tok:
                 raise RuntimeError(f"自动 token 文件已存在但为空: {path}")
+            harden_permissions(path, stat.S_IRUSR | stat.S_IWUSR)
             return tok
         logger.warning(
             "已生成访问 token 并写入 %s（0600）。客户端需带 "
@@ -411,13 +445,18 @@ def check_request_auth(headers, path: str) -> tuple[bool, str]:
         return False, ""
     if gate_tok and path in _GATE_AUTH_PATHS and _const_eq(tok, gate_tok):
         return True, GATE_PRINCIPAL
+    is_console_api = path.startswith("/console/api")
     # Console 自己的 token 继续有效（存量部署已经配了 AGENT_MOSS_CONSOLE_TOKEN 的不用改）
-    if path.startswith("/console/api"):
+    if is_console_api:
         console_tok = _env("AGENT_MOSS_CONSOLE_TOKEN")
         if console_tok and _const_eq(tok, console_tok):
             return True, "console"
     if global_tok and _const_eq(tok, global_tok):
         return True, "global"
+    # issue #203：Console 管理 API 不接受普通 agent token（只能 console/global），
+    # 防止 agent 读取全部规则或通过 Console 改写规则；分析接口不受影响。
+    if is_console_api:
+        return False, ""
     for agent, expected in agents.items():
         if _const_eq(tok, expected):
             return True, f"agent:{agent}"

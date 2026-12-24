@@ -120,6 +120,9 @@ class SkillEngine:
                 cache = {}
                 if self._skills_dir.exists():
                     for md_file in sorted(self._skills_dir.glob("*.md")):
+                        if md_file.is_symlink():
+                            logger.warning("忽略符号链接 skill 文件: %s", md_file)
+                            continue
                         cache[md_file.stem] = md_file.read_text(encoding="utf-8")
                 _FROZEN_SKILLS_CACHE[key] = cache
             self._skills_cache = dict(cache)
@@ -142,6 +145,9 @@ class SkillEngine:
             return
         content: dict[str, str] = {}
         for md_file in files:
+            if md_file.is_symlink():
+                logger.warning("忽略符号链接 skill 文件: %s", md_file)
+                continue
             content[md_file.stem] = md_file.read_text(encoding="utf-8")
         _HOT_SKILLS_CACHE[key] = (sig, content)
         self._skills_cache = dict(content)

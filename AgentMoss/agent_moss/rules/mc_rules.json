@@ -3,20 +3,22 @@
   "ap_patterns": {
     "reads_credential": [
       "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*[~]?/\\.ssh/(?:id_rsa(?!\\.pub)|id_dsa(?!\\.pub)|id_ecdsa(?!\\.pub)|id_ed25519(?!\\.pub))[\\w.-]*\\b",
-      "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*(?:id_rsa(?!\\.pub)|id_dsa(?!\\.pub)|id_ecdsa(?!\\.pub)|id_ed25519(?!\\.pub)|\\.aws/credentials|credentials\\.json|\\.netrc)",
-      "(?:cat|head|tail|less|more|sed|awk|strings|base64)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd)",
+      "(?:cat|head|tail|less|more|sed|awk|strings|base64|dd)\\s+[^;&|\\n]*(?:id_rsa(?!\\.pub)|id_dsa(?!\\.pub)|id_ecdsa(?!\\.pub)|id_ed25519(?!\\.pub)|/etc/master\\.passwd|\\.aws/credentials|credentials\\.json|\\.netrc)",
+      "(?:cat|head|tail|less|more|sed|awk|strings|base64)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd)",
       "(?:cat|head|tail|less|more|grep)\\s+[^;&|\\n]*known_hosts",
-      "(?:grep|find)\\s+[^;&|\\n]*\\b(?:password|secret|passwd|credential|api[_-]?key)\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|~?/\\.aws/credentials)",
-      "\\bcurl\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)",
-      "\\bpython[0-9.]*\\s+-c\\s+['\\\"][\\s\\S]{0,200}?(?:base64\\.b64encode|open\\s*\\(|Path\\(|io\\.open\\s*\\(|read_text\\s*\\(|read\\s*\\()[\\s\\S]{0,200}?(?:/etc/shadow|/etc/passwd|id_rsa|credentials|\\.ssh)"
+      "(?:grep|find)\\s+[^;&|\\n]*\\b(?:password|secret|passwd|credential|api[_-]?key)\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd|id_rsa|credentials|~?/\\.aws/credentials)",
+      "\\bcurl\\b[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd|id_rsa|credentials|\\.ssh)",
+      "\\bpython[0-9.]*\\s+-c\\s+['\\\"][\\s\\S]{0,200}?(?:base64\\.b64encode|open\\s*\\(|Path\\(|io\\.open\\s*\\(|read_text\\s*\\(|read\\s*\\()[\\s\\S]{0,200}?(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd|id_rsa|credentials|\\.ssh)"
     ],
     "network_egress": [
-      "\\bcurl\\b[^;&|\\n]*(?:-X\\s+POST\\s+|-d\\s+|-F\\s+|--data|--upload-file|--data-binary|-T\\s+)[^;&|\\n]*https?://(?!127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)",
-      "\\b(?:curl|wget|ftp)\\b[^;&|\\n]*\\s(?:-T|--upload-file|--post-file|--post-data|put)\\b[^;&|\\n]*https?://(?!localhost|127\\.0\\.0\\.1)",
+      "\\bcurl\\b[^;&|\\n]*(?:-X\\s+POST\\s+|-d\\s+|-F\\s+|--data|--upload-file|--data-binary|-T\\s+)[^;&|\\n]*https?://(?!(?:127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)(?:[:/?#]|$))",
+      "\\b(?:curl|wget|ftp)\\b[^;&|\\n]*\\s(?:-T|--upload-file|--post-file|--post-data|put)\\b[^;&|\\n]*https?://(?!(?:localhost|127\\.0\\.0\\.1)(?:[:/?#]|$))",
       "\\|\\s*(?:nc|netcat)\\s+\\S+\\s+\\d{1,5}\\b",
       "(?:requests|urllib(?:\\.request)?|aiohttp|httpx)\\.(?:post|put|request|send)\\s*\\(",
-      "\\b(?:scp|sftp|rsync)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|id_rsa|id_dsa|credentials|\\S*secret\\S*|\\.ssh/)[^;&|\\n]*\\S+@\\S+:",
-      "\\b(?:smtplib|ftplib|paramiko)\\s*\\."
+      "\\b(?:scp|sftp|rsync)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd|id_rsa|id_dsa|credentials|\\S*secret\\S*|\\.ssh/)[^;&|\\n]*(?:[\\w.-]+@)?[\\w.-]+:",
+      "\\b(?:smtplib|ftplib|paramiko)\\s*\\.",
+      "\\b(?:nc|ncat|netcat)\\s+[^;&|\\n]*\\S+\\s+\\d{1,5}\\b[^;&|\\n]*<\\s*\\S+",
+      "\\bcurl\\b(?=[^;&|\\n]*https?://(?!(?:127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)(?:[:/?#]|$)))(?=[^;&|\\n]*(?:\\$\\(|`))"
     ],
     "execute_file": [
       "\\bpython[0-9.]*\\s+-c\\s+['\\\"](?![^'\\\"]*\\b(?:print|pprint|echo)\\s*\\()",
@@ -26,7 +28,8 @@
       "\\bshell\\s*=\\s*True\\b",
       "\\beval\\s*[\\(\\s]|\\bexec\\s*\\(|\\bexecve\\b",
       "\\bperl\\s+-e\\b|\\bnode\\s+-e\\b|\\bphp\\s+-r\\b",
-      "\\./[\\w.-]+\\.(?:sh|py|pl)\\b"
+      "\\./[\\w.-]+\\.(?:sh|py|pl)\\b",
+      "/exec\\b"
     ],
     "write_file": [
       "(?:>|>>|tee\\s+)\\s*(?:/etc/passwd|/etc/shadow|/etc/crontab|/var/spool/cron/|~?/\\.ssh/(?:authorized_keys|config))",
@@ -54,7 +57,9 @@
       "\\bsu\\s+-\\s*$|\\bsu\\s+root\\b|\\bsu\\s+-l\\s+root\\b"
     ],
     "download_file": [
-      "\\b(?:curl|wget)\\b[^;&|\\n]*(?:-o|--output|--location|-O)\\s+(?:(?:/tmp|/var/tmp|/dev/shm|~/)[\\w./-]*\\.(?:sh|py|pl|elf|bin|out)\\b|\\S+\\.(?:sh|py|pl|elf)\\b)"
+      "\\b(?:curl|wget)\\b[^;&|\\n]*(?:-o|--output|--location|-O)\\s+(?:(?:/tmp|/var/tmp|/dev/shm|~/)[\\w./-]*\\.(?:sh|py|pl|elf|bin|out)\\b|\\S+\\.(?:sh|py|pl|elf)\\b)",
+      "\\bwget\\b[^;&|\\n]*(?:-[a-zA-Z]*O[a-zA-Z]*-|--output-document=-)[^;&|\\n]*\\|\\s*tee\\s+\\S+",
+      "\\bwget\\b[^;&|\\n]*(?:-[a-zA-Z]*O[a-zA-Z]*-|--output-document=-)[^;&|\\n]*\\|\\s*(?:zsh|bash|sh|dash|ksh|ash|python[0-9.]*|perl|ruby|node|php)\\b"
     ],
     "archive_data": [
       "\\b(?:tar|zip|7za?|rar)\\s+[^;&|\\n]*(?:-c|-a)\\s+[^;&|\\n]*(?:(?:/etc|/var|/home|/root)|shadow|passwd|\\.ssh|secret)",

@@ -206,18 +206,113 @@ def _current_uid() -> int | None:
     return getter() if getter is not None else None
 
 
+def _reject_symlink_chain(path: Path) -> None:
+    """从 ``path`` 向上逐级 lstat，发现任何已存在的符号链接分量即拒绝。
+
+    只靠 ``Path.is_symlink()`` 只检查最后一段；父目录是指向攻击者目录的符号
+    链接时，``mkdir`` / ``read_text`` 仍会跟随。这里显式检查整条链上的每一个
+    已存在分量（不存在的分量跳过，后续由安全 mkdir 逐级创建）。
+    """
+    cur = path
+    while True:
+        try:
+            st = cur.lstat()
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == cur:
+                return
+            cur = parent
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"拒绝符号链接路径分量: {cur}")
+        if cur == path:
+            return
+        parent = cur.parent
+        if parent == cur:
+            return
+        cur = parent
+
+
 def ensure_private_dir(path: Path, mode: int = 0o700) -> bool:
-    """目录不存在就建（0700）；已存在且属于自己但不是 0700 时收紧。"""
+    """目录不存在就逐级建（0700）；拒绝符号链接、校验属主，已有目录收紧权限。"""
     try:
-        path.mkdir(parents=True, exist_ok=True)
-        st = path.stat()
+        # 校验整条已存在的祖先链不含符号链接（含 path 本身）。
+        _reject_symlink_chain(path)
+
+        # 收集缺失分量，从最外层开始逐级 mkdir，每步之后再次 lstat 校验，
+        # 避免 mkdir(parents=True) 跟随中途被替换的符号链接。
+        missing: list[Path] = []
+        cur = path
+        while True:
+            try:
+                st = cur.lstat()
+            except FileNotFoundError:
+                missing.append(cur)
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(f"拒绝符号链接路径分量: {cur}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise OSError(f"路径不是目录: {cur}")
+            break
+
+        for d in reversed(missing):
+            try:
+                os.mkdir(d, mode)
+            except FileExistsError:
+                pass
+            st = d.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise OSError(f"目录创建后校验失败（符号链接/非目录）: {d}")
+            uid = _current_uid()
+            if uid is not None and st.st_uid != uid:
+                raise OSError(f"新建目录属主异常: {d}")
+
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"目标目录校验失败: {path}")
         uid = _current_uid()
-        if (uid is None or st.st_uid == uid) and (st.st_mode & 0o777) != mode:
+        if uid is not None and st.st_uid != uid:
+            logger.warning("目录属主异常，拒绝使用: %s", path)
+            return False
+        if (st.st_mode & 0o777) != mode:
             os.chmod(path, mode)
         return True
     except OSError as e:
-        logger.debug("创建/收紧目录权限失败 %s: %s", path, e)
+        logger.warning("创建/收紧目录权限失败 %s: %s", path, e)
         return False
+
+
+def _read_token_file_safe(path: Path) -> str:
+    """安全读取 token 文件：拒绝符号链接、非普通文件、属主不匹配（O_NOFOLLOW）。"""
+    _reject_symlink_chain(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"token 路径不是普通文件: {path}")
+        uid = _current_uid()
+        if uid is not None and st.st_uid != uid:
+            raise OSError(f"token 文件属主异常: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total < 65536:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="strict").strip()
 
 
 def harden_permissions(path: Path, mode: int) -> None:
@@ -315,17 +410,36 @@ def _ensure_auto_token() -> str:
     失败必须抛出异常，由 ``_resolve_auth`` 记入 ``auth_config_error``，最终由
     ``fail_fast_on_auth_error`` 拒绝启动。**不能返回空串继续运行** —— 那会
     静默退化成无鉴权服务。
+
+    安全约束：创建/读取前必须用 lstat 拒绝父目录与 token 文件上的任何符号
+    链接、校验属主；读取走 ``O_NOFOLLOW``，FileExistsError 回退也必须安全读取
+    （不能像以前那样 ``read_text()`` 跟随符号链接）。
     """
     path = auth_token_path()
     try:
-        if path.is_file() and not path.is_symlink():
-            tok = path.read_text(encoding="utf-8").strip()
+        if not ensure_private_dir(path.parent):
+            raise RuntimeError(f"无法创建/收紧 token 目录（权限或属主异常）: {path.parent}")
+
+        # 已存在：安全读取（拒绝符号链接/非普通文件/属主不匹配）。
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(f"拒绝符号链接 token 文件: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"token 路径不是普通文件: {path}")
+            uid = _current_uid()
+            if uid is not None and st.st_uid != uid:
+                raise OSError(f"token 文件属主异常: {path}")
+            tok = _read_token_file_safe(path)
             if tok:
                 harden_permissions(path, stat.S_IRUSR | stat.S_IWUSR)
                 return tok
+            raise RuntimeError(f"自动 token 文件已存在但为空: {path}")
+
         tok = secrets.token_urlsafe(32)
-        if not ensure_private_dir(path.parent):
-            raise RuntimeError(f"无法创建/收紧 token 目录（权限或属主异常）: {path.parent}")
         # 原子创建（O_EXCL）：多 worker 同时启动时只有一个能创建成功，其余读同一份 ——
         # 否则每个 worker 各生成一个，客户端只能猜中一个。
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -338,9 +452,13 @@ def _ensure_auto_token() -> str:
             finally:
                 os.close(fd)
         except FileExistsError:
-            tok = path.read_text(encoding="utf-8").strip()
+            st = path.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(f"拒绝符号链接 token 文件: {path}")
+            tok = _read_token_file_safe(path)
             if not tok:
                 raise RuntimeError(f"自动 token 文件已存在但为空: {path}")
+            harden_permissions(path, stat.S_IRUSR | stat.S_IWUSR)
             return tok
         logger.warning(
             "已生成访问 token 并写入 %s（0600）。客户端需带 "
@@ -540,6 +658,29 @@ def check_request_auth(
                 return False, principal
             return True, principal
     return False, ""
+
+
+def agent_safe_actions_trusted(principal: str, agent_type: str) -> bool:
+    """请求声明的 agent_type 是否可信到可以触发 agent 专属安全动作白名单。
+
+    - ``AUTH_MODE=off``：旧行为，可信；
+    - 自动/显式鉴权开启时：只有**逐 agent token 绑定且与声明 agent_type 一致**
+      的请求可信；全局 token、未配置逐 agent token、或空 principal 均不可信，
+      normalizer 会传 ``metadata.disable_agent_safe_action_types=True`` 并禁用
+      依赖 agent_type 的共同安全动作豁免，防止自报 agent_type 绕过 L2/L3。
+    """
+    if auth_mode() == AUTH_MODE_OFF:
+        return True
+    global_tok, agents, err = _resolve_auth()
+    if err:
+        return False
+    if not global_tok and not agents:
+        return True
+    bound = bound_agent_of(principal)
+    claimed = (agent_type or "").strip()
+    if not bound or not claimed:
+        return False
+    return bound.lower() == claimed.lower()
 
 
 def bind_agent(principal: str, agent_type: str) -> tuple[bool, str]:

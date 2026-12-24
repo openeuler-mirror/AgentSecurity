@@ -181,6 +181,38 @@ _LISTEN_NOISE_RE = re.compile(
 )
 
 
+def _matched_stages(shell: str, combo_stages: dict[str, list[any]]) -> frozenset[str]:
+    """返回文本同时命中的所有 stage（不做单标签仲裁）。"""
+    hits: set[str] = set()
+    for name, pats in combo_stages.items():
+        for p in pats:
+            if p.search(shell):
+                hits.add(name)
+                break
+    return frozenset(hits)
+
+
+def match_stage_set(detail: str, combo_stages: dict[str, list[any]]) -> frozenset[str]:
+    """返回动作命中的**全部** stage 集合（issue #42）。
+
+    match_stage_any 为了展示/兼容保留单标签仲裁，但组合链消费方需要全部命中：
+    如 `bash -c 'nmap ...'` 同时命中 EXEC（载体）与 SCAN，旧单标签只保留 SCAN，
+    链指针期望 EXEC 时永远无法推进。这里返回外壳命中的完整集合；外壳无命中时
+    对解码候选取第一个有命中的候选的完整集合（编码绕过兜底，语义同旧版）。
+    """
+    cands = _all_candidates(detail)
+    if not cands:
+        return frozenset()
+    hits = _matched_stages(cands[0], combo_stages)
+    if hits:
+        return hits
+    for cand in cands[1:]:
+        hits = _matched_stages(cand, combo_stages)
+        if hits:
+            return hits
+    return frozenset()
+
+
 def match_stage_any(detail: str, combo_stages: dict[str, list[any]]) -> str:
     """对「命令外壳 + 解码候选」做 stage 匹配（P1 核心）。
 

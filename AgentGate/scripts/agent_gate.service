@@ -15,7 +15,7 @@ Restart=on-failure
 RestartSec=5
 
 Environment=AGENT_GATE_CONFIG_PATH=/etc/agent_gate/agent_gate.yaml
-Environment=MOSS_URL=http://127.0.0.1:9091
+Environment=MOSS_URL=http://127.0.0.1:9090
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/etc/agent_gate/agent_gate.env
 

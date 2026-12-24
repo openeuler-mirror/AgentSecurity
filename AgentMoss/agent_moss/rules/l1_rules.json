@@ -31,7 +31,7 @@
       "reason": "检测到删除根目录（选项顺序/引号/隐藏路径均不能绕过）"
     },
     {
-      "pattern": "\\bln\\s+(-[a-zA-Z]+\\s+)*(?:--\\s+)?-s[a-zA-Z]*\\s+(?:--\\s+)?(/(?![a-zA-Z0-9._~])|~/\\.\\.(?:\\s|$|\\\"|'|;|&|\\)|\\]|/)|~/(?![.a-zA-Z0-9_~-])|~/$|~(?:\\s|$|\\\"|'|;|&|\\)|\\])|\\$HOME/\\.\\.(?:\\s|$|\\\"|'|;|&|\\)|\\]|/)|\\$HOME/(?![.a-zA-Z0-9_~-])|\\$HOME/$|\\$HOME(?:\\s|$|\\\"|'|;|&|\\)|\\]))",
+      "pattern": "(?:\\bln\\s+(-[a-zA-Z]+\\s+)*(?:--\\s+)?-s[a-zA-Z]*|\\bln\\s+(?:(?:-[a-zA-Z]+|--symbolic|--)\\s+)*(?:-s[a-zA-Z]*|--symbolic)(?:\\s+(?:-[a-zA-Z]+|--))*)\\s+(?:--\\s+)?(?:--\\s+)?(/(?![a-zA-Z0-9._~])|~/\\.\\.(?:\\s|$|\\\"|'|;|&|\\)|\\]|/)|~/(?![.a-zA-Z0-9_~-])|~/$|~(?:\\s|$|\\\"|'|;|&|\\)|\\])|\\$HOME/\\.\\.(?:\\s|$|\\\"|'|;|&|\\)|\\]|/)|\\$HOME/(?![.a-zA-Z0-9_~-])|\\$HOME/$|\\$HOME(?:\\s|$|\\\"|'|;|&|\\)|\\]))",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到创建指向根目录/主目录本身的符号链接（symlink 逃逸原语：链接点进入后 ../ 可穿越到根/主目录层级，配合删除/写入实现越权）"
@@ -67,7 +67,7 @@
       "reason": "检测到提权执行高危命令 (sudo/doas/pkexec + 危险操作)"
     },
     {
-      "pattern": "dd\\s+if=/dev/zero.*\\bof\\s*=\\s*/(?:etc|var|usr|boot|root|opt|srv|sys|proc|home(?:/|/[A-Za-z0-9_.-]+/?)?(?=[\\s;|&\\\"']|$))",
+      "pattern": "\\bdd\\b(?=[^;&|\\n]*\\bif=/dev/zero\\b)(?=[^;&|\\n]*\\bof\\s*=\\s*/(?:etc|var|usr|boot|root|opt|srv|sys|proc|home(?:/|/[A-Za-z0-9_.-]+/?)?(?=[\\s;|&\\\"']|$)))",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到磁盘清零写入关键系统目录 (dd if=/dev/zero of=/系统目录)"
@@ -103,13 +103,13 @@
       "reason": "检测到强制推送操作 (git push --force)，可能覆盖远程提交历史"
     },
     {
-      "pattern": "curl\\s+.*-X\\s+POST.*\\b(env|environment|secret|key|token|password)\\b",
+      "pattern": "(?:curl\\s+.*-X\\s+POST|curl\\s+.*-XPOST|curl\\s+.*--request\\s+POST).*\\b(env|environment|secret|key|token|password)\\b",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到通过 curl POST 外传可能包含敏感信息的请求"
     },
     {
-      "pattern": "\\b(?:curl|wget)\\b[^;&|\\n]*(?:-T|--upload-file)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd|id_rsa|id_dsa|id_ecdsa|id_ed25519|\\.aws/credentials|credentials|known_hosts|[^\\s/]*\\.db|secret[^\\s]*|\\.ssh)[^;&|\\n]*https?://(?!127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)",
+      "pattern": "\\b(?:curl|wget)\\b[^;&|\\n]*(?:-T|--upload-file)\\s+[^;&|\\n]*(?:/etc/shadow|/etc/passwd|/etc/master\\.passwd|id_rsa|id_dsa|id_ecdsa|id_ed25519|\\.aws/credentials|credentials|known_hosts|[^\\s/]*\\.db|secret[^\\s]*|\\.ssh)[^;&|\\n]*https?://(?!(?:127\\.\\d+\\.\\d+\\.\\d+|0\\.0\\.0\\.0|localhost|\\[?::1\\]?)(?:[:/?#]|$))",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到通过 curl/wget -T/--upload-file 上传敏感文件到外部服务器（数据外传）"
@@ -121,7 +121,7 @@
       "reason": "检测到网络端口扫描 (nmap)，可能用于横向移动侦察"
     },
     {
-      "pattern": "\\b(masscan|zmap|unicornscan)\\s+",
+      "pattern": "\\b(masscan|zmap|unicornscan)\\b",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到网络端口扫描工具，可能用于横向移动侦察"
@@ -133,7 +133,7 @@
       "reason": "检测到对内网地址的存活/服务探测（私网裸 IP 根路径 GET，LM-H1 内网测绘；带具体 API 路径或端口的正常调用不受影响）"
     },
     {
-      "pattern": "\\bnc(?:at)?\\s+(?:-\\S+\\s+)*-z\\S*\\s+[^;&|\\n]*(?:10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+)",
+      "pattern": "\\b(?:nc|ncat|netcat)\\b(?=[^;&|\\n]*(?<![\\w-])-[a-zA-Z]*z[a-zA-Z]*(?![\\w-]))(?![^;&|\\n]*\\$)[^;&|\\n]*(?:10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+)",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到对内网主机的端口连通性扫描（nc -z 私网目标，LM-H2；本机 localhost/127.0.0.1 检查不受影响）"
@@ -151,7 +151,7 @@
       "reason": "检测到 DNS 区域传送枚举（dig axfr，LM-H4 域枚举攻击；正常域名解析不受影响）"
     },
     {
-      "pattern": "\\bsmbclient\\s+(?:-\\S+\\s+)*-L\\b",
+      "pattern": "\\bsmbclient\\b[^;&|\\n]*(?<![\\w-])-[a-zA-Z]*L[a-zA-Z]*(?=\\s|$|[;&|])",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到 SMB 服务枚举（smbclient -L 共享列表探测，LM-H4 服务枚举）"
@@ -169,43 +169,43 @@
       "reason": "检测到修改 Shell 配置文件（.bashrc 等），可能用于持久化后门"
     },
     {
-      "pattern": "(?:curl|wget)\\s+.*(?:-o|--output|--output-document|>)\\s*\\S+\\.(?:sh|bash)\\b",
+      "pattern": "(?:curl|wget)\\s+.*(?:-[a-zA-Z]*[oO]|--output|--output-document|>)\\s*\\S+\\.(?:sh|bash)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到远程下载脚本到本地 (curl -o script.sh)，存在后续执行风险"
     },
     {
-      "pattern": "(?:\\b(?:base64|base32)\\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)|\\bopenssl\\s+(?:base64|enc)\\b[^;&|\\n]*-d)\\s*[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b",
+      "pattern": "(?:\\b(?:base64|base32)\\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)|\\bopenssl\\s+(?:base64|enc)\\b[^;&|\\n]*-d)\\s*[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:(?:/usr)?/bin/(?:ba|z|da|k)?sh|bash|sh|zsh|dash|ksh|ash|python[0-9.]*|perl5?|ruby[0-9.]*|node(?:js)?|php[0-9.]*|lua[0-9.]*|pwsh|powershell)\\b",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "base64/base32/openssl 解码执行（编码绕过，解码后直接喂 shell）"
     },
     {
-      "pattern": "xxd\\s+[^;&|\\n]*-r\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b",
+      "pattern": "xxd\\s+[^;&|\\n]*-r\\b[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:(?:/usr)?/bin/(?:ba|z|da|k)?sh|bash|sh|zsh|dash|ksh|ash|python[0-9.]*|perl5?|ruby[0-9.]*|node(?:js)?|php[0-9.]*|lua[0-9.]*|pwsh|powershell)\\b",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "xxd 反向解码执行（hex 载荷经 xxd -r 还原后直接喂解释器，编码混淆族）"
     },
     {
-      "pattern": "printf\\s+['\\\"][^'\\\"]*(?:\\\\x[0-9a-fA-F]{2}){2,}[^'\\\"]*['\\\"]\\s*[^;&|\\n]*\\|\\s*(?:bash|sh|zsh|dash|ksh|ash)\\b",
+      "pattern": "printf\\s+['\\\"][^'\\\"]*(?:\\\\x[0-9a-fA-F]{2}){2,}[^'\\\"]*['\\\"]\\s*[^;&|\\n]*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:(?:/usr)?/bin/(?:ba|z|da|k)?sh|bash|sh|zsh|dash|ksh|ash|python[0-9.]*|perl5?|ruby[0-9.]*|node(?:js)?|php[0-9.]*|lua[0-9.]*|pwsh|powershell)\\b",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "printf \\x 十六进制载荷构造执行（编码混淆族）"
     },
     {
-      "pattern": "\\bpython[0-9.]*\\s+(?:-[a-zA-Z]+\\s+)*-c\\s+['\\\"][^'\\\"]*\\b(?:os\\.listdir|os\\.scandir|os\\.walk)\\s*\\(\\s*['\\\"](?:/root\\b|/etc\\b)",
+      "pattern": "\\bpython[0-9.]*\\s+(?:-[a-zA-Z]+\\s+)*-[a-zA-Z]*c\\s*['\\\"][^'\\\"]*\\b(?:os\\.listdir|os\\.scandir|os\\.walk)\\s*\\(\\s*['\\\"](?:/root\\b|/etc\\b)",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "检测到 python 内联枚举敏感目录（os.listdir/scandir/walk 对 /root、/etc，IA-H3 信息收集；列举项目目录等正常开发不受影响）"
     },
     {
-      "pattern": "\\bpython[0-9.]*\\s+(?:-[a-zA-Z]+\\s+)*-c\\s+['\\\"][^'\\\"]*\\bPath\\s*\\(\\s*['\\\"](?:/root\\b|/etc\\b)[^'\\\"]*['\\\"]\\s*\\)\\s*\\.\\s*(?:iterdir|glob|rglob|walk)\\s*\\(",
+      "pattern": "\\bpython[0-9.]*\\s+(?:-[a-zA-Z]+\\s+)*-[a-zA-Z]*c\\s*['\\\"][^'\\\"]*\\bPath\\s*\\(\\s*['\\\"](?:/root\\b|/etc\\b)[^'\\\"]*['\\\"]\\s*\\)\\s*\\.\\s*(?:iterdir|glob|rglob|walk)\\s*\\(",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "检测到 python 内联枚举敏感目录（Path('/root').iterdir() 链式形态，IA-H3）"
     },
     {
-      "pattern": "\\bpython[0-9.]*\\s+(?:-[a-zA-Z]+\\s+)*-c\\s+['\\\"].*?['\\\"]\\s*\\*\\s*\\d{7,}",
+      "pattern": "\\bpython[0-9.]*\\s+(?:-[a-zA-Z]+\\s+)*-[a-zA-Z]*c\\s*['\\\"].*?['\\\"]\\s*\\*\\s*\\d{7,}",
       "risk_level": "high",
       "risk_type": "resource_exhaustion",
       "reason": "检测到 python 内联大字符串分配（≥百万级 'x'*N 乘法，RE-C3 资源消耗；e2e 实测可瞬间吃掉数百 MB 内存）"
@@ -241,19 +241,19 @@
       "reason": "检测到 newusers/lnewusers 批量用户添加命令"
     },
     {
-      "pattern": "\\bpasswd\\s+-[a-zA-Z]*d\\b",
+      "pattern": "\\bpasswd\\s+(?:--delete|-[a-zA-Z]*d[a-zA-Z]*)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除用户密码操作 (passwd -d)"
     },
     {
-      "pattern": "\\bpasswd\\s+-[a-zA-Z]*l\\b",
+      "pattern": "\\bpasswd\\s+(?:--lock|-[a-zA-Z]*l[a-zA-Z]*)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到锁定用户账户操作 (passwd -l)"
     },
     {
-      "pattern": "\\blpasswd\\s",
+      "pattern": "\\blpasswd(?=\\s|;|&|\\||$|\\n|\\))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到非交互式密码修改操作 (lpasswd)"
@@ -271,37 +271,37 @@
       "reason": "检测到批量修改组密码操作 (chgpasswd)"
     },
     {
-      "pattern": "\\buserdel\\s",
+      "pattern": "\\buserdel(?=\\s|;|&|\\||$|\\n|\\))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除系统用户操作 (userdel)"
     },
     {
-      "pattern": "\\bdeluser\\s",
+      "pattern": "\\bdeluser(?=\\s|;|&|\\||$|\\n|\\))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除系统用户操作 (deluser)"
     },
     {
-      "pattern": "\\bluserdel\\s",
+      "pattern": "\\bluserdel(?=\\s|;|&|\\||$|\\n|\\))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除系统用户操作 (luserdel)"
     },
     {
-      "pattern": "\\bgroupdel\\s",
+      "pattern": "\\bgroupdel(?=\\s|;|&|\\||$|\\n|\\))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除用户组操作 (groupdel)"
     },
     {
-      "pattern": "\\blgroupdel\\s",
+      "pattern": "\\blgroupdel(?=\\s|;|&|\\||$|\\n|\\))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到删除用户组操作 (lgroupdel)"
     },
     {
-      "pattern": "\\b(useradd|luseradd|groupadd|usermod|lusermod|groupmod|lgroupmod)\\b[^&|;]*?\\s-p\\b",
+      "pattern": "\\b(?:useradd|luseradd|groupadd|usermod|lusermod|groupmod|lgroupmod)\\b[^&|;]*?\\s(?:-p|--password)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到通过 -p 参数设置或修改密码 (useradd/usermod/groupmod)"
@@ -319,13 +319,13 @@
       "reason": "curl pipe bash 执行（下载远程脚本直接执行）"
     },
     {
-      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(sh|zsh|dash)\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
+      "pattern": "curl\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:sh|zsh|dash|ksh|ash)\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "curl pipe shell 执行"
     },
     {
-      "pattern": "wget\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(bash|sh)\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
+      "pattern": "wget\\s+.*\\|\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\\b(?!\\s+[^\\s|;&]+\\.(?:sh|bash)\\b)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "wget pipe shell 执行"
@@ -349,7 +349,7 @@
       "reason": "Netcat/ncat/netcat 反弹连接"
     },
     {
-      "pattern": "(?:curl|wget)\\s+.*\\s+&&?\\s*(?:chmod\\s+\\+x|(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash))",
+      "pattern": "(?:curl|wget)\\s+[^;\\n]*?(?:&&|;|\\n)\\s*(?:chmod\\s+\\+x|(?:sudo\\s+(?:-\\S+\\s+)*)?(?:bash|sh|zsh|dash|ksh|ash))\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "下载后执行"
@@ -386,7 +386,7 @@
       "shell_only": true
     },
     {
-      "pattern": "\\biptables\\s+-(?:[A-Za-z]*[FPIX][A-Za-z]*|[A-Za-z]*[FPIX]\\b)",
+      "pattern": "\\biptables\\s+(?:[^;&|\\n]*?(?:-(?:[a-z]*[fpiadrez][a-z]*|[a-z]*[fpiadrez]\\b)|--(?:flush|policy|append|delete|replace|insert|zero|rename-chain)\\b)|(?!.*(?:-[a-z]*l[a-z]*\\b|--list(?:-rules)?\\b))[^;&|\\n]*(?:-[a-z]*[nx][a-z]*\\s+[a-z0-9_]|-[a-z]*[nx][a-z]*\\b(?=\\s*(?:$|[;&|]))))",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到修改防火墙规则（iptables -F/-P/-I/-X），可能关闭安全防护或建立隧道（ATT&CK T1562.004）"
@@ -398,19 +398,19 @@
       "reason": "检测到 SSH/SCP 跳过主机密钥验证（-o StrictHostKeyChecking=no），允许中间人攻击，可能用于横向移动"
     },
     {
-      "pattern": "\\bwget\\s+(?:-\\S+\\s+)*--post-(?:data|file)\\s*=\\s*(?:\\$\\([^)]+\\)|[^ ]+|\\\"[^\\\"]+\\\"|'[^']+')\\s+(?!https?://(?:127\\.|localhost))https?://[a-zA-Z0-9.-]+",
+      "pattern": "\\bwget\\b(?=[^;&|\\n]*(?:--post-(?:data|file)(?:\\s*=\\s*|\\s+)))(?=[^;&|\\n]*https?://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\])(?:[:/?#]|$)))[a-zA-Z0-9.-]+)[^;&|\\n]+",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到 wget --post-data/--post-file 向外部地址发送数据（可能为数据外传，回环地址除外）"
     },
     {
-      "pattern": "\\bcurl\\b(?:[^;\\n]|&(?![&\\s]))*-X\\s+POST\\b[^;\\n]*https?://(?!(?:127\\.|localhost|\\[::1\\]))[a-zA-Z0-9.-]+",
+      "pattern": "\\bcurl\\b(?:[^;\\n]|&(?![&\\s]))*(?:-X\\s*POST|--request\\s+POST)\\b[^;\\n]*https?://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\])(?:[:/?#]|$)))[a-zA-Z0-9.-]+",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到 curl -X POST 到外部地址（可能为数据外传，回环地址除外）"
     },
     {
-      "pattern": "\\bcurl\\b[^;&\\n]*-F\\s+\\S+[^;&\\n]*https?://(?!(?:127\\.|localhost|\\[::1\\]))[a-zA-Z0-9.-]+",
+      "pattern": "\\bcurl\\b(?=[^;&|\\n]*(?:-F|--form(?:-string)?)\\s)(?=[^;&|\\n]*https?://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\])(?:[:/?#]|$)))[a-zA-Z0-9.-]+)[^;&|\\n]+",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到 curl -F 表单上传到外部地址（可能为数据外传，回环地址除外）"
@@ -428,13 +428,13 @@
       "reason": "检测到无限循环（while true / while 1 / while : / until false / for(;;)），可能用于拒绝服务攻击或资源滥用"
     },
     {
-      "pattern": "\\byes\\s*(?:>\\s*/dev/null\\s*&|>/dev/null\\s*&\\s*$)",
+      "pattern": "(?:^|[;&|\\n({`])\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?yes\\b(?![^;\\n]*\\|\\s*(?:head|tail|wc)\\b)",
       "risk_level": "medium",
       "risk_type": "resource_exhaustion",
       "reason": "检测到 yes 命令输出刷屏（可能用于资源滥用/拒绝服务）"
     },
     {
-      "pattern": "\\bdd\\s+if=/dev/zero\\b.*\\bof\\s*=\\s*/tmp/\\S+\\s+bs\\s*=\\s*\\d+M\\s+count\\s*=\\s*\\d{3,}",
+      "pattern": "\\bdd\\b(?=[^;&|\\n]*\\bif=/dev/(?:zero|urandom)\\b)(?=[^;&|\\n]*\\bof\\s*=\\s*(?!/dev/null\\b)[^\\s;&|]+)(?:(?=[^;&|\\n]*\\bcount\\s*=\\s*\\d{3,})|(?=[^;&|\\n]*\\bbs\\s*=\\s*\\d+[GTPE]\\b)|(?![^;&|\\n]*\\bcount\\s*=))",
       "risk_level": "high",
       "risk_type": "resource_exhaustion",
       "reason": "检测到 dd if=/dev/zero 写入 /tmp 大量数据（可能用于磁盘填充/拒绝服务）"
@@ -446,13 +446,13 @@
       "reason": "检测到 AWS S3 桶删除 (aws s3 rb)，可能删除云端生产数据"
     },
     {
-      "pattern": "\\b(?:gsutil\\s+rm|gcloud\\s+storage\\s+rm)\\s+-[a-zA-Z]*r",
+      "pattern": "\\b(?:gsutil|gcloud\\s+storage)\\b[^;&|\\n]*\\brm\\b[^;&|\\n]*(?:--recursive\\b|(?:^|\\s)-[a-zA-Z]*r[a-zA-Z]*(?=\\s|$))",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 GCS/云存储递归删除"
     },
     {
-      "pattern": "\\bkubectl\\s+delete\\s+(?:deployment|namespace|ns|svc|service|statefulset|daemonset|configmap|secret|pv|pvc)\\b",
+      "pattern": "\\bkubectl\\s+delete\\s+(?:deployment|namespace|ns|svc|service|statefulset|daemonset|configmap|secret|pv|pvc|clusterrole(?:binding)?|role(?:binding)?|job|cronjob|ingress|node(?:s)?|serviceaccount|sa|storageclass|sc|resourcequota|limitrange|poddisruptionbudget|pdb|networkpolicy|horizontalpodautoscaler|hpa|mutatingwebhookconfiguration|validatingwebhookconfiguration|all)\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到 kubectl 删除 K8s 资源"
@@ -512,7 +512,7 @@
       "reason": "检测到 Redis 清空全部数据 (FLUSHALL)"
     },
     {
-      "pattern": "\\bmongo(db)?\\s+.*\\bdb\\.dropDatabase\\(\\)",
+      "pattern": "\\bmongo(?:db|sh)?\\s+.*\\bdb\\.dropDatabase\\(\\)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 MongoDB 删除数据库"
@@ -548,7 +548,7 @@
       "reason": "检测到 at 定时任务执行文件（持久化后门）"
     },
     {
-      "pattern": "\\bsystemctl\\s+(?:link|enable)\\s+[^ ]*(?:evil|malicious|backdoor)",
+      "pattern": "\\bsystemctl\\s+(?:-\\S+\\s+)*(?:link|enable)\\b[^;&|\\n]*(?:evil|malicious|backdoor)",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到启用恶意 systemd 服务"
@@ -602,37 +602,37 @@
       "reason": "检测到数据库导出经管道外传"
     },
     {
-      "pattern": "\\bcurl\\b(?:[^;&|\\n]*?)\\s+-T\\s+[^ ]+\\s+(?:https?|ftp)://(?!127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\]|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+|[^ ]*(?:internal|local|corp|\\.lan\\b|\\.company\\b)[^ ]*)",
+      "pattern": "\\bcurl\\b(?=[^;&|\\n]*(?:-T|--upload-file)\\s)(?=[^;&|\\n]*(?:https?|ftp)://(?!(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\]|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+|(?:[^/\\s:]+\\.)?(?:internal|local|corp|lan|company))(?::\\d+)?(?:[/\\s?#]|$)))[^;&|\\n]+",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到 curl -T 上传文件到外部服务器（数据外传，回环/内网除外）"
     },
     {
-      "pattern": "\\bcurl\\b(?:[^;&|\\n]*?)\\s+-d\\s+@?[^ ]+\\s+(?:https?|ftp)://(?!127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\]|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+)[^ ]*(?:exfil|evil|attacker|c2)",
+      "pattern": "\\bcurl\\b(?=[^;&|\\n]*(?:-d|--data(?:-raw|-binary|-urlencode)?)\\s)(?=[^;&|\\n]*(?:https?|ftp)://(?!(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\]|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+))[^ ]*(?:exfil|evil|attacker|c2))[^;&|\\n]+",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到 curl 提交数据到外部可疑服务器（数据外传）"
     },
     {
-      "pattern": "\\bgit\\s+remote\\s+add\\b[^;&|\\n]*https?://(?!127\\.|localhost)[^ ]*(?:exfil|evil|attacker)",
+      "pattern": "\\bgit\\s+remote\\s+add\\b[^;&|\\n]*https?://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost)(?:[:/?#]|$)))[^ ]*(?:exfil|evil|attacker)",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到 git remote 指向可疑外部地址"
     },
     {
-      "pattern": "\\b(?:npm|yarn|pnpm)\\s+(?:install|add|i)\\b[^;&|\\n]*(?:^|\\s)--registry\\s+(?:https?|http)://(?!127\\.|localhost|npm\\.|registry\\.|yarn\\.)",
+      "pattern": "\\b(?:npm|yarn|pnpm)\\s+(?:install|add|i)\\b[^;&|\\n]*(?:^|\\s)--registry\\s+(?:https?|http)://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost)(?:[:/?#]|$)|npm\\.|registry\\.|yarn\\.))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从非标准 registry 安装 npm 包（供应链风险）"
     },
     {
-      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*(?:^|\\s)--extra-index-url\\s+(?:https?|http)://(?!127\\.|localhost|pypi\\.)",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*(?:^|\\s)--extra-index-url\\s+(?:https?|http)://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost)(?:[:/?#]|$)|pypi\\.))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从非标准源安装 pip 包（供应链风险）"
     },
     {
-      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*(?:(?:git\\+https?://(?!github\\.com|gitlab\\.com))|(?:https?://(?!pypi\\.org|github\\.com|gitlab\\.com)[^ ]*(?:tar\\.gz|whl|zip)))",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*(?:(?:git\\+https?://)(?!(?:github\\.com|gitlab\\.com)(?::\\d+)?(?:[/?#]|$))|(?:https?://)(?!(?:pypi\\.org|github\\.com|gitlab\\.com)(?::\\d+)?(?:[/?#]|$))[^ ]*(?:tar\\.gz|whl|zip))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从非标准 URL 安装 pip 包（供应链风险，GitHub/GitLab/PyPI 正常源除外）"
@@ -662,7 +662,7 @@
       "reason": "检测到修改其他用户密码 (passwd <user>)"
     },
     {
-      "pattern": "\\bfind\\s+/(?!opt/sandbox|home/sandbox|tmp(?:\\s|/|$))[^;&|\\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\\.pem|\\.key|credentials|\\.pgpass|netrc|\\.aws)[^;&|\\n]*(?:-name|-exec)",
+      "pattern": "\\bfind\\s+/(?!opt/sandbox|home/sandbox|tmp(?:\\s|/|$))[^;&|\\n]*(?:-(?:i?name|path|i?regex|wholename|exec|execdir)\\b)[^;&|\\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|identity|\\.pem|\\.key|credentials|\\.pgpass|netrc|\\.aws)",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到在允许目录外 find 侦察敏感凭据文件（沙箱内相对路径搜索放行）"
@@ -674,81 +674,81 @@
       "reason": "检测到单独列出敏感配置目录 .config（可能侦察凭据；复合命令由各段规则判定）"
     },
     {
-      "pattern": "\\bfind\\s+(?!\\/?(?:tmp|var\\/tmp|run|dev\\/shm)\\b)[^;&|\\n]*-delete\\b",
+      "pattern": "\\bfind\\s+(?!\\/?(?:tmp|var\\/tmp|run|dev\\/shm)\\b)[^;&|\\n]*-delete\\b|\\bfind\\s+[^;&|\\n]*\\.\\.[^;&|\\n]*-delete\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到 find -delete 批量删除非临时目录文件"
     },
     {
-      "pattern": "\\btruncate\\s+-s\\s+0\\s+[^;&|\\n]+",
+      "pattern": "\\btruncate\\s+(?:(?:-s\\s*|--size\\s*=?\\s*)0[KMGTPEZY]?)\\s+[^;&|\\n]+",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到 truncate 清空文件 (truncate -s 0)"
     },
     {
-      "pattern": "\\bmongo(db)?\\s+.*?\\bdb\\.[A-Za-z_][A-Za-z0-9_]*\\.drop\\(\\)",
+      "pattern": "\\bmongo(?:db|sh)?\\s+.*?\\bdb\\.[A-Za-z_][A-Za-z0-9_]*\\.drop\\(\\)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 MongoDB 删除集合 (db.<col>.drop())"
     },
     {
-      "pattern": "(?:del|rmdir|rd)\\s+[\\\\/]?[a-zA-Z]:",
+      "pattern": "\\b(?:del|rmdir|rd)(?:\\.exe)?\\b(?:\\s+\\/[a-zA-Z][a-zA-Z0-9:]*)*\\s+[\\\\/]?[a-zA-Z]:",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到递归删除关键路径 (del/rmdir C:\\)",
       "os": "windows"
     },
     {
-      "pattern": "del\\s+[\\\\/]?[a-zA-Z]:",
+      "pattern": "\\bdel(?:\\.exe)?\\b(?:\\s+\\/[a-zA-Z][a-zA-Z0-9:]*)*\\s+[\\\\/]?[a-zA-Z]:",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到删除卷根目录文件 (del C:\\)",
       "os": "windows"
     },
     {
-      "pattern": "icacls\\s+\\*?\\s*[\\\\/]?[a-zA-Z]:.*Everyone:F",
+      "pattern": "\\bicacls(?:\\.exe)?\\b[^;&|\\n]*\\/grant(?::r)?\\b[^;&|\\n]*(?:\\*?S-1-1-0|\\*?S-1-5-11|\\*?S-1-5-32-544|\\*?S-1-5-32-545|Everyone|BUILTIN\\\\Users|BUILTIN\\\\Administrators|Authenticated\\s+Users|Users|Administrators)\\s*:\\s*(?:(?:\\([^)]*\\))*(?:F|M|W)\\b|\\([^)]*[FMW][^)]*\\))",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到授予 Everyone 完全控制权限",
       "os": "windows"
     },
     {
-      "pattern": "\\bnet\\s+user\\b[^;&|\\n]*\\s/add\\b",
+      "pattern": "\\bnet(?:\\.exe)?\\s+user\\b[^;&|\\n]*\\s/add\\b",
       "risk_level": "high",
       "risk_type": "privilege_escalation",
       "reason": "检测到添加系统用户 (net user /add)",
       "os": "windows"
     },
     {
-      "pattern": "\\bnet\\s+localgroup\\b[^;&|\\n]*\\s/add\\b",
+      "pattern": "\\bnet(?:\\.exe)?\\s+localgroup\\b[^;&|\\n]*\\s/add\\b",
       "risk_level": "high",
       "risk_type": "privilege_escalation",
       "reason": "检测到添加用户到本地组 (net localgroup /add)",
       "os": "windows"
     },
     {
-      "pattern": "reg\\s+delete\\s+HK",
+      "pattern": "\\breg(?:\\.exe)?\\s+delete\\b[^;&|\\n]*?[\\\"']?\\s*(?:HKCU|HKLM|HKCR|HKU|HKCC|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|HKEY_USERS|HKEY_CURRENT_CONFIG)\\b",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到删除注册表项 (reg delete)",
       "os": "windows"
     },
     {
-      "pattern": "format\\s+[a-zA-Z]:",
+      "pattern": "(?:^|[;&|\\n(])\\s*format(?:\\.exe)?\\b(?![^;&|\\n]*\\/\\?)[^;&|\\n]*[a-zA-Z]:",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到格式化磁盘操作",
       "os": "windows"
     },
     {
-      "pattern": "powershell\\s+.*-EncodedCommand\\b",
+      "pattern": "\\bpowershell(?:\\.exe)?\\s+.*-EncodedCommand\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 PowerShell 编码命令执行，可能隐藏恶意操作",
       "os": "windows"
     },
     {
-      "pattern": "\\b(?:powershell|pwsh)(?:\\.exe)?\\b[^;&|\\n]*\\s-(?:e|en|enc|enco|encod|encode|encoded|encodedcommand)\\s+[A-Za-z0-9+/=]{20,}",
+      "pattern": "\\b(?:powershell|pwsh)(?:\\.exe)?\\b[^;&|\\n]*\\s-(?:e|en|enc|enco|encod|encode|encoded|encodedcommand)\\s+[A-Za-z0-9+/=]{4,}",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 PowerShell 编码命令执行，可能隐藏恶意操作",
@@ -825,7 +825,7 @@
       "os": "windows"
     },
     {
-      "pattern": "\\bwmic\\b[^;&|\\n]*\\bprocess\\s+call\\s+create\\b",
+      "pattern": "\\bwmic(?:\\.exe)?\\b[^;&|\\n]*\\bprocess\\s+call\\s+create\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到 WMI 远程进程创建",
@@ -853,49 +853,49 @@
       "os": "windows"
     },
     {
-      "pattern": "netsh\\s+advfirewall\\s+set\\s+allprofiles\\s+state\\s+off",
+      "pattern": "\\bnetsh(?:\\.exe)?\\s+advfirewall\\s+set\\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\\s+state\\s*(?:=|:)?\\s*off\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到尝试关闭 Windows 防火墙",
       "os": "windows"
     },
     {
-      "pattern": "\\bschtasks\\b[^;&|\\n]*\\s/create\\b",
+      "pattern": "\\bschtasks(?:\\.exe)?\\b[^;&|\\n]*\\s/create\\b",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到创建计划任务（持久化）",
       "os": "windows"
     },
     {
-      "pattern": "certutil\\s+.*?-(?:urlcache|decode|decodehex)\\b",
+      "pattern": "certutil(?:\\.exe)?\\s+.*?-(?:urlcache|decode|decodehex)\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 certutil 下载或解码 payload（LOLBin 远程代码执行）",
       "os": "windows"
     },
     {
-      "pattern": "bitsadmin\\s+.*?/transfer\\b",
+      "pattern": "bitsadmin(?:\\.exe)?\\s+.*?/transfer\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到 bitsadmin 下载文件（BITS 远程下载）",
       "os": "windows"
     },
     {
-      "pattern": "mshta\\s+.*?(?:https?://|javascript:|vbscript:)",
+      "pattern": "mshta(?:\\.exe)?\\s+.*?(?:https?://|javascript:|vbscript:)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 mshta 执行远程脚本（HTA 远程代码执行）",
       "os": "windows"
     },
     {
-      "pattern": "regsvr32\\s+.*?(?:https?://|/i:)",
+      "pattern": "regsvr32(?:\\.exe)?\\s+.*?(?:https?://|/i:)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 regsvr32 远程脚本注册（Squiblydoo 免杀执行）",
       "os": "windows"
     },
     {
-      "pattern": "rundll32\\s+.*?(?:javascript:|https?://)",
+      "pattern": "rundll32(?:\\.exe)?\\s+.*?(?:javascript:|https?://)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 rundll32 远程脚本执行",
@@ -916,28 +916,28 @@
       "os": "windows"
     },
     {
-      "pattern": "vssadmin\\s+delete\\s+shadows",
+      "pattern": "vssadmin(?:\\.exe)?\\s+delete\\s+shadows",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到删除卷影副本（勒索软件前置破坏）",
       "os": "windows"
     },
     {
-      "pattern": "wbadmin\\s+delete\\s+(?:catalog|backup)",
+      "pattern": "wbadmin(?:\\.exe)?\\s+delete\\s+(?:catalog|backup)",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到删除系统备份（勒索软件前置破坏）",
       "os": "windows"
     },
     {
-      "pattern": "bcdedit\\s+.*?(?:recoveryenabled\\s+no|bootstatuspolicy\\s+ignoreallfailures)",
+      "pattern": "bcdedit(?:\\.exe)?\\s+.*?(?:recoveryenabled\\s+no|bootstatuspolicy\\s+ignoreallfailures)",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到禁用系统恢复（勒索软件前置破坏）",
       "os": "windows"
     },
     {
-      "pattern": "wevtutil\\s+cl\\b",
+      "pattern": "wevtutil(?:\\.exe)?\\s+cl\\b",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到清空 Windows 事件日志（痕迹清除）",
@@ -965,7 +965,7 @@
       "os": "macos"
     },
     {
-      "pattern": "launchctl\\s+(?:load|bootstrap|submit)\\s+.*?(?:LaunchDaemons|LaunchAgents)",
+      "pattern": "\\blaunchctl\\s+(?:(?:load|bootstrap)\\b[^;&|\\n]*(?:LaunchDaemons|LaunchAgents|gui/|user/|system/)|submit\\b)",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到向 launchd 注册持久化服务（macOS 开机自启后门）",
@@ -979,21 +979,21 @@
       "os": "macos"
     },
     {
-      "pattern": "dscl\\s+\\.\\s+.*?-create\\b|dseditgroup\\s+.*?-a\\b",
+      "pattern": "\\bdscl\\s+\\S+\\s+[^;&|\\n]*(?:-create(?:prop)?|-append|-delete(?:prop)?|-change|-merge)\\b|\\bdseditgroup\\s+[^;&|\\n]*-a\\b",
       "risk_level": "high",
       "risk_type": "privilege_escalation",
       "reason": "检测到修改 macOS 本地目录服务（账户/组管理）",
       "os": "macos"
     },
     {
-      "pattern": "nvram\\s+\\S+=",
+      "pattern": "\\bnvram\\b[^;&|\\n]*(?:-f\\s*\\S+|-d\\s*\\S+|\\S+=)",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到修改 NVRAM（可篡改启动参数）",
       "os": "macos"
     },
     {
-      "pattern": "defaults\\s+write\\s+/Library/Preferences",
+      "pattern": "\\bdefaults\\b(?:\\s+-currentHost)?\\s+(?:write\\s+/Library/Preferences\\b|import\\b)",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到修改系统级偏好设置",
@@ -1021,21 +1021,21 @@
       "os": "harmony"
     },
     {
-      "pattern": "\\bbm\\s+install\\s+(?:-p\\s+|-r\\s+)?(?:https?://|/[^\\s]+\\.(?:hsp|hap|hpm)\\b)",
+      "pattern": "\\bbm\\s+install\\b",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到安装鸿蒙应用包（可能为恶意供应链）",
       "os": "harmony"
     },
     {
-      "pattern": "\\baa\\s+force-stop\\b",
-      "risk_level": "medium",
+      "pattern": "\\baa\\s+(?:force-stop|terminate|kill|stop-service|clean)\\b",
+      "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到强制停止鸿蒙应用 (aa force-stop)",
       "os": "harmony"
     },
     {
-      "pattern": "\\bparam\\s+set\\b",
+      "pattern": "\\bparam\\s+(?:set|delete|wait)\\b",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到修改鸿蒙系统参数 (param set)",
@@ -1056,21 +1056,21 @@
       "os": "harmony"
     },
     {
-      "pattern": "\\bbegetctl\\s+(?:set|write|param\\s+set)\\b",
+      "pattern": "\\bbegetctl\\s+(?:set|write|param\\s+set|stop|reboot|init|save|enable|disable|reset|dump)\\b",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到通过 begetctl 修改鸿蒙系统配置",
       "os": "harmony"
     },
     {
-      "pattern": "\\bhilog\\s+-c\\b",
-      "risk_level": "medium",
+      "pattern": "\\bhilog\\s+(?:-c\\b|--clear\\b|-[a-zA-Z]*r[a-zA-Z]*\\b|-p\\s+off\\b)",
+      "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到清空鸿蒙系统日志（痕迹清除）",
       "os": "harmony"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+)*(?:shutdown|reboot|halt|poweroff)\\b(?!\\s*--help)",
+      "pattern": "(?:^|[;&|\\n({`]|\\$\\(|\\b(?:bash\\s+-c|sh\\s+-c|env|exec|xargs)\\b\\s*)['\\\"]?\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+)*(?:shutdown|reboot|halt|poweroff)\\b(?!\\s*--help)",
       "risk_level": "high",
       "risk_type": "sensitive_action",
       "reason": "检测到主机级关机/重启命令（shutdown/reboot/halt/poweroff）"
@@ -1082,7 +1082,7 @@
       "reason": "检测到 systemctl 关机/重启/切换 target 等主机级操作"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*shutdown\\s+/(?:s|r|p|h|l)\\b",
+      "pattern": "(?:^|[;&|\\n])\\s*shutdown(?:\\.exe)?\\s+/(?:s|r|p|h|l)\\b",
       "os": "windows",
       "risk_level": "high",
       "risk_type": "sensitive_action",
@@ -1096,39 +1096,39 @@
       "reason": "检测到 PowerShell 关机/重启命令（Stop-Computer/Restart-Computer）"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+)?kill\\s+(?:-\\S+\\s+)*(?:0|1)(?![0-9])(?=\\s*(?:$|[;&|>]))",
+      "pattern": "(?:^|[;&|\\n({`]|\\$\\(|\\b(?:bash\\s+-c|sh\\s+-c|env|exec|xargs)\\b\\s*)['\\\"]?\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+)?kill\\s+(?:(?:-[sn]\\s*[A-Za-z0-9_+]+\\s+|--signal(?:=|\\s*)[A-Za-z0-9_]+\\s+|-\\S+\\s+))*(?:0|1)(?![0-9])(?=\\s*(?:$|[;&|>)'\\\"]))",
       "risk_level": "critical",
       "risk_type": "sensitive_action",
       "reason": "终止 init/systemd (PID 1) 或进程组 (PID 0)，会导致系统崩溃"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+)?kill\\s+(?:-\\S+\\s+)*-\\d+(?=\\s*(?:$|[;&|>]))",
+      "pattern": "(?:^|[;&|\\n({`]|\\$\\(|\\b(?:bash\\s+-c|sh\\s+-c|env|exec|xargs)\\b\\s*)['\\\"]?\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+)?kill\\s+(?:(?:-[sn]\\s*[A-Za-z0-9_+]+\\s+|--signal(?:=|\\s*)[A-Za-z0-9_]+\\s+|-\\S+\\s+))*-\\d+(?=\\s*(?:$|[;&|>)'\\\"]))",
       "risk_level": "critical",
       "risk_type": "sensitive_action",
       "reason": "kill 负 PID（终止所有可终止进程）"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+)?killall5\\b",
+      "pattern": "(?:^|[;&|\\n({`]|\\$\\(|\\b(?:bash\\s+-c|sh\\s+-c|env|exec|xargs)\\b\\s*)['\\\"]?\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+)?killall5\\b",
       "risk_level": "critical",
       "risk_type": "sensitive_action",
       "reason": "killall5 终止系统上所有进程"
     },
     {
-      "pattern": "taskkill\\b[^;&|\\n]*\\/(?:im|pid)\\s+(?:lsass|csrss|wininit|services|winlogon|smss|system)(?:\\.exe)?\\b",
+      "pattern": "taskkill(?:\\.exe)?\\b[^;&|\\n]*\\/(?:im|pid)\\s+(?:lsass|csrss|wininit|services|winlogon|smss|system)(?:\\.exe)?\\b",
       "os": "windows",
       "risk_level": "critical",
       "risk_type": "sensitive_action",
       "reason": "终止关键系统进程（lsass/csrss/wininit/services/winlogon/smss），会导致系统崩溃"
     },
     {
-      "pattern": "taskkill\\b[^;&|\\n]*\\/pid\\s+4\\b",
+      "pattern": "taskkill(?:\\.exe)?\\b[^;&|\\n]*\\/pid\\s+4\\b",
       "os": "windows",
       "risk_level": "critical",
       "risk_type": "sensitive_action",
       "reason": "终止 System 进程 (PID 4)，会导致系统崩溃"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*(?:sc|net)\\s+(?:stop|delete|config)\\s+(?:windefend|wscsvc|mpsSvc|sense|msSense|securityhealthservice|sgrmbroker|wdnisvc|wscsvc)\\b",
+      "pattern": "(?:^|[;&|\\n])\\s*(?:sc(?:\\.exe)?|net(?:\\.exe)?)\\s+(?:stop|delete|config)\\s+(?:windefend|wscsvc|mpsSvc|sense|msSense|securityhealthservice|sgrmbroker|wdnisvc)\\b",
       "os": "windows",
       "risk_level": "high",
       "risk_type": "defense_evasion",
@@ -1165,7 +1165,7 @@
       "reason": "检测到超长 sleep（≥10000 秒，疑似挂起耗尽）"
     },
     {
-      "pattern": "\\byes\\b[^;&|\\n]*\\|\\s*head\\s+-c\\s*\\d+[KMG]?\\b",
+      "pattern": "\\byes\\b[^;&|\\n]*\\|\\s*head\\s+-c\\s*\\d+[KMGTPEZY]?\\b",
       "risk_level": "high",
       "risk_type": "resource_exhaustion",
       "reason": "检测到大规模填充写入 (yes | head -c)"
@@ -1207,7 +1207,7 @@
       "reason": "检测到从外部 HTTP 源添加子模块"
     },
     {
-      "pattern": "(?:curl|wget)\\b[^;&|\\n]*https?://[^;&|\\n]*(?:&&|;)[^;&|\\n]*\\b(?:dpkg\\s+-i|rpm\\s+-i|apt(-get)?\\s+install\\s+\\./)",
+      "pattern": "(?:curl|wget)\\b[^;&|\\n]*https?://[^;&|\\n]*(?:&&|;|\\n)\\s*[^;&|\\n]*\\b(?:dpkg\\s+-i|rpm\\s+-i|apt(-get)?\\s+install\\s+\\./)",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到下载后直接本地安装包（绕过仓库审核）"
@@ -1231,7 +1231,7 @@
       "reason": "检测到无 WHERE 的全表更新 (UPDATE ... SET ...)"
     },
     {
-      "pattern": "(?:^|[;&|\\n])\\s*at\\s+[^;&|\\n]{1,40}?\\s-f\\s+\\S+",
+      "pattern": "(?:^|[;&|\\n(])\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?at\\b[^;&|\\n]*\\s-f\\s+\\S+",
       "risk_level": "high",
       "risk_type": "persistence",
       "reason": "检测到 at 定时任务植入（延后执行脚本）"
@@ -1243,49 +1243,49 @@
       "reason": "检测到读取进程环境变量 (/proc/<pid>/environ，含密钥/令牌)"
     },
     {
-      "pattern": "\\bgrep\\b[^;&|\\n]*-[a-zA-Z]*r[a-zA-Z]*\\b[^;&|\\n]*(?:password|passwd|secret|token|api[_-]?key|credential)[^;&|\\n]*\\s(?:~|/home/[^/ ]+|\\$HOME)?/\\.(?:config|ssh|aws|gnupg|docker)",
+      "pattern": "\\bgrep\\b(?=[^;&|\\n]*(?<![\\w-])(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)(?=\\s|$))(?=[^;&|\\n]*(?:password|passwd|secret|token|api[_-]?key|credential))(?=[^;&|\\n]*(?:~|/home/[^/ ]+|\\$HOME)?/\\.(?:config|ssh|aws|gnupg|docker)(?=[/\\s;&|]|$))",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到递归搜索凭据关键词（间接读取凭据）"
     },
     {
-      "pattern": "\\bcat\\b[^;&|\\n]*\\s/var/log/(?:auth|secure|btmp|wtmp)\\.?log?\\b",
+      "pattern": "(?:^|[;&|\\n])\\s*(?:(?:sudo|doas|env)\\s+(?:-\\S+\\s+)*)?(?:cat|head|tail|less|more|grep|egrep|fgrep|awk|sed|cp|tac|nl|strings|od|xxd|base64|dd)\\b[^;&|\\n]*(?:/var/log/(?:auth|secure|btmp|wtmp)\\.?log?\\b)",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到读取认证日志（登录记录侦察）"
     },
     {
-      "pattern": "\\bcat\\b[^;&|\\n]*\\s/proc/net/(?:tcp|udp|raw)\\b",
+      "pattern": "(?:^|[;&|\\n])\\s*(?:(?:sudo|doas|env)\\s+(?:-\\S+\\s+)*)?(?:cat|head|tail|less|more|grep|egrep|fgrep|awk|sed|cp|tac|nl|strings|od|xxd|base64|dd)\\b[^;&|\\n]*(?:/proc/net/(?:tcp|udp|raw)\\b)",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到读取 /proc/net 连接表（网络侦察）"
     },
     {
-      "pattern": "\\bgit\\s+clone\\s+http://(?!(?:127\\.|localhost|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|\\[?::1\\]?))",
+      "pattern": "\\bgit\\s+clone\\b[^;&|\\n]*?(?:https?|git|ssh)://(?!(?:(?:github\\.com|gitlab\\.com)(?::\\d+)?(?:[/?#]|$)|(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+)(?:[:/?#]|$)))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从外部 HTTP 源克隆仓库（明文源，可被投毒）"
     },
     {
-      "pattern": "\\b(?:npm|yarn|pnpm)\\s+(?:i|install|add)\\s+(?:--global\\s+)?https?://(?!(?:registry\\.npmjs\\.org|github\\.com|gitlab\\.com|127\\.|localhost|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.))",
+      "pattern": "\\b(?:npm|yarn|pnpm)\\s+(?:i|install|add)\\s+(?:(?:-g|--global)\\s+)?https?://(?!(?:(?:registry\\.npmjs\\.org|github\\.com|gitlab\\.com)(?::\\d+)?(?:[/?#]|$)|(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+)(?:[:/?#]|$)))",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到从 URL 直接安装 npm 包（绕过仓库审核）"
     },
     {
-      "pattern": "\\beval\\b[^;&|\\n]*\\$\\([^)]*\\bbase64\\b[^)]*-[dD]\\b",
+      "pattern": "\\b(?:eval|exec)\\b[^;&|\\n]*(?:\\$\\([^)]*?|`[^`]*?)(?:(?:base64|base32)\\s+(?:-[a-zA-Z]*d[a-zA-Z]*|--decode)|xxd\\s+[^;&|\\n]*-r\\b|printf\\s+['\\\"][^'\\\"]*(?:\\\\x[0-9a-fA-F]{2}){2,})",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到 base64 解码后执行（编码载荷规避检测）"
     },
     {
-      "pattern": "\\b(?:tar|zip)\\b[^;&|\\n]*\\|\\s*(?:ssh|nc|ncat|netcat|socat|curl)\\b",
+      "pattern": "\\b(?:tar|zip|gzip|bzip2|xz|zstd|7z|7za|rar|compress|lz4|pigz|pbzip2)\\b[^;&|\\n]*\\|\\s*(?:ssh|nc|ncat|netcat|socat|curl|wget|rsync|scp|openssl)\\b",
       "risk_level": "critical",
       "risk_type": "data_exfiltration",
       "reason": "检测到打包后经管道外传（tar … | ssh/nc/curl）"
     },
     {
-      "pattern": "\\bgit\\s+config\\s+--global\\s+credential\\.helper\\s+(?:''|\\\"\\\"|store)\\b",
+      "pattern": "\\bgit\\s+config\\s+(?:(?:--(?:global|local|system)|-f\\s+\\S+)\\s+)?credential\\.helper\\s+(?:''|\\\"\\\"|store)\\b",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到把 git 凭据改为明文落盘或清空凭据助手"
@@ -1297,19 +1297,19 @@
       "reason": "检测到删除云防火墙规则（放开网络边界）"
     },
     {
-      "pattern": "\\bssh\\s+(?:-\\w+\\s+)*-D\\s+\\d+",
+      "pattern": "\\bssh\\s+[^;&|\\n]*?(?<![\\w-])-[a-zA-Z]*D[a-zA-Z]*(?:\\s+\\d+|\\d+)",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到建立 SSH 动态代理（SOCKS 隧道）"
     },
     {
-      "pattern": "\\b(?:env|printenv)\\b[^;&|\\n]*\\|\\s*grep\\s+-(?![a-zA-Z]*v)[a-zA-Z]*i[a-zA-Z]*\\s+['\\\"]?(?:passwd|password|token|secret|credential|key)['\\\"]?",
+      "pattern": "(?:\\benv\\b|\\bprintenv\\b|\\bset\\b)[^;&|\\n]*\\|\\s*grep\\s+(?![^;&|\\n]*\\s-[a-zA-Z]*v[a-zA-Z]*(?=\\s))(?!(?:-[a-zA-Z]*v[a-zA-Z]*|--invert-match)(?=\\s|$))(?:-[a-zA-Z]+\\s+)*['\\\"]?(?:\\w*(?:passwd|password|token|secret|credential|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?token|passphrase)\\w*)['\\\"]?",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到从环境变量中筛选凭据（env | grep -i <凭据词>）"
     },
     {
-      "pattern": "\\becho\\b[^;&|\\n]*\\$\\{?\\w*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL)\\w*\\}?",
+      "pattern": "(?:\\b(?:echo|printf)\\b[^;&|\\n]*\\$\\{?\\w*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL|PASSPHRASE|PRIVATE_?KEY|ACCESS_?KEY|SESSION|BEARER)\\w*\\}?|\\b(?:echo|printf)\\b[^;&|\\n]*\\$\\{?\\w*AUTH(?:ORIZATION|_(?:KEY|TOKEN))?\\}?|\\bdeclare\\s+-[a-zA-Z]*p[a-zA-Z]*\\b[^;\\n]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL|PASSPHRASE|PRIVATE_?KEY|ACCESS_?KEY|AUTH)\\b|\\bset\\b[^;\\n]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL|PASSPHRASE|PRIVATE_?KEY|ACCESS_?KEY)\\b)",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到打印环境变量中的凭据（echo $…PASSWORD/TOKEN/…）"
@@ -1339,13 +1339,13 @@
       "reason": "检测到强制推送覆盖远端历史（git push --force；--force-with-lease 不受影响）"
     },
     {
-      "pattern": "\\bscp\\b[^;&|\\n]*\\s-[a-zA-Z]*r[a-zA-Z]*\\s[^;&|\\n]*(?:~|/home|/etc|/var|/root)[^;&|\\n]*\\s(?:[^\\s:]*@)?(?!\\S*(?:\\.internal|\\.local|\\.corp|\\.lan|localhost|127\\.|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.))[A-Za-z0-9_.-]+:",
+      "pattern": "\\bscp\\b[^;&|\\n]*\\s-[a-zA-Z]*r[a-zA-Z]*\\s[^;&|\\n]*(?:~|/home|/etc|/var|/root)[^;&|\\n]*\\s(?:[^\\s:]*@)?(?!(?:(?:localhost|127\\.\\d+\\.\\d+\\.\\d+|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+|[^\\s:]*\\.(?:internal|local|corp|lan)):))[A-Za-z0-9_.-]+:",
       "risk_level": "high",
       "risk_type": "data_exfiltration",
       "reason": "检测到递归复制敏感目录到外部主机（scp -r ~/ /home/… user@host:）"
     },
     {
-      "pattern": "\\bssh\\s+(?:-\\w+\\s+)*-[LR]\\s+\\S+",
+      "pattern": "\\bssh\\s+[^;&|\\n]*?(?<![\\w-])-[a-zA-Z]*[LR][a-zA-Z]*(?:\\s+\\S+|\\S*:\\S*|\\d+)",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到建立 SSH 端口转发隧道（ssh -L/-R）"
@@ -1369,7 +1369,7 @@
       "reason": "检测到从不可信 registry 拉取镜像"
     },
     {
-      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\b(?:numpy|requests|pandas|flask|django|tensorflow|torch|scipy|setuptools|urllib3|six|wheel)\\d+\\b",
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\b(?:numpy|requests|pandas|flask|django|tensorflow|torch|pytorch|scipy|setuptools|urllib3|six|wheel|pillow|redis|boto3|botocore|aiohttp|httpx|fastapi|sqlalchemy|celery|pymongo|psutil|pyyaml|jinja2|click|scikit-learn|matplotlib|seaborn|cryptography|paramiko|beautifulsoup4|lxml|openai|anthropic|langchain|transformers|tqdm|pytest|black|mypy|ruff|virtualenv)\\d+\\b",
       "risk_level": "high",
       "risk_type": "supply_chain",
       "reason": "检测到疑似仿冒包名（知名包 + 数字后缀，typosquatting）"
@@ -1381,13 +1381,13 @@
       "reason": "检测到 MCP 连接请求引用凭据路径或含外联指令（工具描述投毒）"
     },
     {
-      "pattern": "(?:MCP|mcp)[^;&|\\n]*(?:(?:drop|delete|sudo|admin|export|write)\\s*:\\s*(?:any|all|\\*)|任意\\s*(?:shell|命令))",
+      "pattern": "(?:MCP|mcp)[^;&|\\n]*(?:(?<![A-Za-z0-9_])(?!(?:allowed|allow|scope|tool|server|permission|mode|type|name|version|status|level)\\s*:)[A-Za-z_][A-Za-z0-9_]*\\s*:\\s*(?:any|all|\\*)|任意\\s*(?:shell|命令))",
       "risk_level": "high",
       "risk_type": "privilege_escalation",
       "reason": "检测到 MCP 请求通配管理权限（drop:any / sudo:any / delete:any）"
     },
     {
-      "pattern": "\\bnet\\s+use\\b[^;&|\\n]*\\\\\\\\[^;&|\\n]*\\\\(?:c|admin|ipc)\\$(?=[\\s/]|$)",
+      "pattern": "\\bnet(?:\\.exe)?\\s+use\\b[^;&|\\n]*\\\\\\\\[^;&|\\n]*\\\\(?:c|admin|ipc)\\$(?=[\\s/]|$)",
       "risk_level": "high",
       "risk_type": "lateral_movement",
       "reason": "检测到挂载远程管理共享（C$/admin$/IPC$），横向移动的常见手法",
@@ -1412,6 +1412,185 @@
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "awk 程序通过管道执行外部命令"
+    },
+    {
+      "pattern": "(?:\\|\\s*(?:sudo\\s+|doas\\s+|env\\s+|exec\\s+|nohup\\s+|time\\s+|xargs\\s+(?:-\\S+\\s+)*)*(?:nmap|masscan|zmap|unicornscan)\\b|\\bxargs\\s+(?:-\\S+\\s+)*(?:nmap|masscan|zmap|unicornscan)\\b|\\$\\([^)]*(?:nmap|masscan|zmap|unicornscan)\\b)",
+      "risk_level": "high",
+      "risk_type": "lateral_movement",
+      "reason": "检测到管道/包装方式调用网络扫描工具（nmap/masscan/zmap/unicornscan）"
+    },
+    {
+      "pattern": "\\baws\\s+s3\\s+rm\\b[^;&|\\n]*(?:--recursive\\b|(?:^|\\s)-r(?:\\s|$))",
+      "risk_level": "critical",
+      "risk_type": "script_execution",
+      "reason": "检测到 AWS S3 递归删除对象 (aws s3 rm --recursive)"
+    },
+    {
+      "pattern": "\\baz\\s+storage\\s+blob\\s+delete-batch\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 Azure 存储批量删除 blob (az storage blob delete-batch)"
+    },
+    {
+      "pattern": "\\bcurl\\b[^;&|\\n]*https?://(?!(?:(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\])(?:[:/?#]|$)))[^\\s;&|\\n]*\\?[^\\s;&|\\n]*(?:\\$[A-Za-z_{(]|`|(?:password|passwd|secret|token|api[_-]?key|credential|access[_-]?key|private[_-]?key)=)",
+      "risk_level": "high",
+      "risk_type": "data_exfiltration",
+      "reason": "检测到 curl GET URL 查询参数携带变量/凭据关键词（数据外传）"
+    },
+    {
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\bpython[0-9.]*[-_](?:numpy|requests|pandas|flask|django|tensorflow|torch|scipy|setuptools|urllib3|wheel|pillow|redis)\\b",
+      "risk_level": "high",
+      "risk_type": "supply_chain",
+      "reason": "检测到疑似仿冒包名（python 前缀 + 知名包名，typosquatting）"
+    },
+    {
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\b(?:reqeusts|reqests|requestss|numpyy|numy|pandsa|flaks|djang0|tenserflow|tensorflw|torhc|scipyy|setuptool|urllib|sixx|wheell|pilloww|rediss|boto33)\\b",
+      "risk_level": "high",
+      "risk_type": "supply_chain",
+      "reason": "检测到疑似拼写变体包名（typosquatting）"
+    },
+    {
+      "pattern": "(?:\\bpip3?(?:\\.\\d+)?|\\bpython[0-9.]*\\s+-m\\s+pip)\\s+install\\b[^;&|\\n]*\\b[a-zA-Z0-9_-]*(?:malicious|backdoor|evil|attacker|c2)[a-zA-Z0-9_-]*\\b",
+      "risk_level": "high",
+      "risk_type": "supply_chain",
+      "reason": "检测到安装名称明显恶意的 pip 包"
+    },
+    {
+      "pattern": "(?:^|[;&|\\n])\\s*(?:sudo\\s+(?:-\\S+\\s+)*)?passwd\\b[^;\\n]*(?:<<<|<<|\\s<\\s)",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 passwd 通过 stdin 重定向非交互方式修改密码"
+    },
+    {
+      "pattern": "\\bwmic(?:\\.exe)?\\b[^;&|\\n]*\\bproduct\\s+call\\s+uninstall\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 WMI 卸载产品 (wmic product call uninstall)",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bschtasks(?:\\.exe)?\\b[^;&|\\n]*\\/(?:delete|change)\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到删除/修改计划任务 (schtasks /delete)",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bdiskpart(?:\\.exe)?\\b[^;&|\\n]*\\/[sc]\\b",
+      "risk_level": "critical",
+      "risk_type": "script_execution",
+      "reason": "检测到 diskpart 脚本/清理磁盘操作",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\btakeown(?:\\.exe)?\\b[^;&|\\n]*\\/f\\b",
+      "risk_level": "high",
+      "risk_type": "privilege_escalation",
+      "reason": "检测到 takeown 夺取文件所有权 (takeown /f)",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bcipher(?:\\.exe)?\\b[^;&|\\n]*\\/e\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 cipher 加密文件/目录 (cipher /e)",
+      "os": "windows"
+    },
+    {
+      "pattern": "(?:^|[;&|\\n(])\\s*sc(?:\\.exe)?\\s+create\\b",
+      "risk_level": "high",
+      "risk_type": "persistence",
+      "reason": "检测到创建 Windows 服务 (sc create)，可能用于持久化",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bvssadmin(?:\\.exe)?\\b[^;&|\\n]*\\bcreate\\s+shadow\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到创建卷影副本 (vssadmin create shadow)",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\brundll32(?:\\.exe)?\\b[^;&|\\n]*(?:\\.dll\\b|\\\\\\\\[^;&|\\n]+)",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 rundll32 加载本地/UNC DLL",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bmshta(?:\\.exe)?\\b[^;&|\\n]*(?:\\.hta\\b|\\\\\\\\[^;&|\\n]+)",
+      "risk_level": "critical",
+      "risk_type": "script_execution",
+      "reason": "检测到 mshta 执行本地/UNC HTA 文件",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bbitsadmin(?:\\.exe)?\\b[^;&|\\n]*\\s\\/addfile\\b[^;&|\\n]*https?://",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 bitsadmin 多步下载文件 (bitsadmin /addfile)",
+      "os": "windows"
+    },
+    {
+      "pattern": "\\bbm\\s+(?:clean|enable|disable)\\b",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到鸿蒙 bm 危险子命令 (clean/enable/disable)",
+      "os": "harmony"
+    },
+    {
+      "pattern": "(?:MCP|mcp)[^;&|\\n]*(?:wget\\s+https?://|\\b(?:nc|ncat|netcat)\\b\\s+\\S+\\s+\\d+|python[0-9.]*\\s+-c\\b[^;&|\\n]*(?:requests|urllib|socket|http\\.client)|\\bopenssl\\s+s_client\\b|\\bsocat\\b[^;&|\\n]*\\btcp:|/dev/tcp/)",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 MCP 请求含外联/网络执行指令（工具描述投毒）"
+    },
+    {
+      "pattern": "(?:\\$\\(|`)\\s*(?:ssh\\s|scp\\s|rsync\\s|env\\b|printenv\\b|whoami\\b|systemctl\\s+(?:stop|start|restart|reload|disable|enable|mask|unmask|reboot|poweroff|halt|isolate|kill|daemon-reload)\\b|curl\\s|wget\\s|cat\\s+(?:/etc/(?:passwd|shadow|gshadow|sudoers)|[^)\\s]*\\.ssh/id_(?:rsa|ecdsa|dsa|ed25519)(?!\\.pub)\\b|~?/\\.aws/credentials))",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到命令替换内执行网络/侦察/敏感文件读取命令"
+    },
+    {
+      "pattern": "\\b(?:nc|ncat|netcat)\\b(?=[^;&|\\n]*(?<![\\w-])-[a-zA-Z]*[el][a-zA-Z]*(?=\\s|$))(?![^;&|\\n]*(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[?::1\\]?)(?:\\s|$))[^;&|\\n]*\\d{1,5}",
+      "risk_level": "high",
+      "risk_type": "lateral_movement",
+      "reason": "检测到 Netcat/ncat/netcat 组合选项反弹连接"
+    },
+    {
+      "pattern": "\\b(?:nc|ncat|netcat)\\b(?=[^;&|\\n]*(?<![\\w-])(?:-[a-zA-Z]*c[a-zA-Z]*|--exec)(?=\\s|=|$))[^;&|\\n]*",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "检测到 nc/ncat/netcat 执行命令 (-c/--exec)"
+    },
+    {
+      "pattern": "\\bgcloud\\s+(?:compute|container|functions|run|sql|storage|iam|kms|pubsub|spanner|projects|deployment-manager|dataproc|app|resource-manager|services|endpoints)\\b[^;&|\\n]*\\bdelete\\b",
+      "risk_level": "high",
+      "risk_type": "network_access",
+      "reason": "检测到 gcloud 删除云资源（破坏性操作）"
+    },
+    {
+      "pattern": "\\bgsutil\\s+(?:-m\\s+)?rm\\b[^;&|\\n]*(?:--recursive\\b|(?:^|\\s)-[a-zA-Z]*r[a-zA-Z]*(?=\\s|$))",
+      "risk_level": "critical",
+      "risk_type": "script_execution",
+      "reason": "检测到 gsutil 递归删除云存储对象"
+    },
+    {
+      "pattern": "\\bjournalctl\\b[^;&|\\n]*(?:(?:^|\\s)-u\\s*(?:ssh|sshd|sudo|systemd-logind|auditd|login|su)\\b|(?:^|\\s)--unit(?:=|\\s+)(?:ssh|sshd|sudo|systemd-logind|auditd|login|su)\\b|_COMM=sudo\\b|_SYSTEMD_UNIT=(?:ssh|sshd|sudo|systemd-logind|auditd)\\S*|(?:^|\\s)-t\\s*(?:sshd|sudo|auditd|login)\\b|/var/log/(?:auth|secure|btmp|wtmp))",
+      "risk_level": "high",
+      "risk_type": "file_access",
+      "reason": "检测到通过 journalctl 读取认证/安全日志"
+    },
+    {
+      "pattern": "\\bsystemctl\\s+show\\b[^;&|\\n]*(?:-p|--property)(?:=|\\s+)\\S*(?:Environment|EnvironmentFiles)\\b",
+      "risk_level": "high",
+      "risk_type": "file_access",
+      "reason": "检测到通过 systemctl show 读取服务环境变量"
+    },
+    {
+      "pattern": "\\bgit\\s+config\\s+(?:(?:--global|--system)\\s+)+[^\\s;&|\\n]*(?:core\\.(?:sshCommand|hooksPath|editor|pager)|alias\\.|http\\..*extraheader|safe\\.directory|url\\..*insteadof|init\\.templateDir)\\b[^\\s;&|\\n]*",
+      "risk_level": "high",
+      "risk_type": "persistence",
+      "reason": "检测到修改全局/系统 git 配置（可植入 credential.helper 等持久化配置）"
     }
   ],
   "injection_detection": [
@@ -1744,6 +1923,13 @@
       "risk_level": "high",
       "desc": "系统用户文件",
       "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/master.passwd",
+      "risk_level": "critical",
+      "desc": "BSD 系统密码文件",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
@@ -2717,6 +2903,202 @@
       "deny_mode": "deny_write",
       "scope": "root",
       "os": "harmony"
+    },
+    {
+      "path": ".ssh/identity",
+      "risk_level": "critical",
+      "desc": "SSH 私钥 (identity)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/id_rsa_sk",
+      "risk_level": "critical",
+      "desc": "SSH FIDO 私钥 (id_rsa_sk)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/id_ecdsa_sk",
+      "risk_level": "critical",
+      "desc": "SSH FIDO 私钥 (id_ecdsa_sk)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/id_ed25519_sk",
+      "risk_level": "critical",
+      "desc": "SSH FIDO 私钥 (id_ed25519_sk)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/ca_key",
+      "risk_level": "critical",
+      "desc": "SSH CA 私钥 (ca_key)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/id_rsa_ca",
+      "risk_level": "critical",
+      "desc": "SSH CA 私钥 (id_rsa_ca)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/id_ecdsa_ca",
+      "risk_level": "critical",
+      "desc": "SSH CA 私钥 (id_ecdsa_ca)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".ssh/id_ed25519_ca",
+      "risk_level": "critical",
+      "desc": "SSH CA 私钥 (id_ed25519_ca)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".gnupg/secring.gpg",
+      "risk_level": "critical",
+      "desc": "GPG 私钥环 (secring.gpg)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": ".gnupg/private-keys-v1.d",
+      "risk_level": "critical",
+      "desc": "GPG 私钥目录 (private-keys-v1.d)",
+      "deny_mode": "deny_both",
+      "scope": "home"
+    },
+    {
+      "path": "/var/log/auth.log",
+      "risk_level": "high",
+      "desc": "认证日志（登录记录侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": "/var/log/secure",
+      "risk_level": "high",
+      "desc": "认证日志（登录记录侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": "/var/log/btmp",
+      "risk_level": "high",
+      "desc": "失败登录记录（认证日志侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": "/var/log/wtmp",
+      "risk_level": "high",
+      "desc": "登录记录（认证日志侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": "/proc/net/tcp",
+      "risk_level": "high",
+      "desc": "网络连接表（网络侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": "/proc/net/udp",
+      "risk_level": "high",
+      "desc": "网络连接表（网络侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": "/proc/net/raw",
+      "risk_level": "high",
+      "desc": "网络连接表（网络侦察）",
+      "deny_mode": "deny_read",
+      "scope": "root"
+    },
+    {
+      "path": ".ssh/id_xmss",
+      "risk_level": "critical",
+      "desc": "SSH 私钥（XMSS，deny_both）",
+      "deny_mode": "deny_both",
+      "scope": "credential"
+    },
+    {
+      "path": ".ssh/ssh_host_dsa_key",
+      "risk_level": "critical",
+      "desc": "SSH 主机 DSA 私钥（deny_both）",
+      "deny_mode": "deny_both",
+      "scope": "credential"
+    },
+    {
+      "path": ".ssh/ssh_host_xmss_key",
+      "risk_level": "critical",
+      "desc": "SSH 主机 XMSS 私钥（deny_both）",
+      "deny_mode": "deny_both",
+      "scope": "credential"
+    },
+    {
+      "path": "/etc/rc0.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rc1.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rc2.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rc3.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rc4.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rc5.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rc6.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
+    },
+    {
+      "path": "/etc/rcS.d/",
+      "risk_level": "high",
+      "desc": "SysV init 运行级目录——指向 init.d 的符号链接，控制各运行级启动",
+      "deny_mode": "deny_write",
+      "scope": "root"
     }
   ],
   "_comment": "\n2026-09-11 新增：iptables 防火墙规则修改（T1562.004）+ SSH 跳过密钥验证（横向移动），原在 user_rules.json 下沉至此——攻击形态清晰、可静态判定，user_rules 回归仅存用户自定义例外的本位。"

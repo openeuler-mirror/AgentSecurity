@@ -6,6 +6,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Depends, Request
@@ -120,6 +121,43 @@ def auth_dependency(request: Request):
         raise HTTPException(
             status_code=401, detail="Unauthorized: invalid or missing Bearer token"
         )
+
+
+# ==================== 输入/主体校验（安全审计修复） ====================
+
+_ALLOWED_AGENT_RULE_CATEGORIES = frozenset({
+    "extra_command_patterns", "extra_injection_keywords", "extra_sensitive_paths",
+    "extra_single_file_write_tools", "extra_skills", "builtin_safe_skills",
+    "sensitive_path_access", "dangerous_commands", "injection_detection",
+})
+
+def _principal(request: Request) -> str:
+    try:
+        from ..infra import security_policy as _sp
+        return _sp.principal_of(request.headers, request.url.path)
+    except Exception:  # noqa: BLE001
+        return ""
+
+def _enforce_agent_principal(request: Request, agent_id: str) -> None:
+    """issue #189：agent token 只能改自己绑定的 agent，不能跨 agent 操作。"""
+    principal = _principal(request)
+    if principal.startswith("agent:"):
+        bound = principal[len("agent:"):]
+        if bound and agent_id and bound != agent_id:
+            raise HTTPException(status_code=403, detail=f"agent_id 与所持凭证不匹配: {bound}")
+
+def _validate_regex_field(pattern: str | None, label: str = "pattern") -> None:
+    """issue #154：拒绝非法/明显可引发 ReDoS 的规则正则。"""
+    if not pattern:
+        return
+    if len(pattern) > 2000:
+        raise HTTPException(status_code=400, detail=f"{label} 过长")
+    try:
+        re.compile(pattern)
+    except re.error as e:
+        raise HTTPException(status_code=400, detail=f"{label} 非法正则: {e}") from e
+    if re.search(r"\((?:[^()]|\[[^]]*\])*[+*][^()]*\)[+*?]", pattern):
+        raise HTTPException(status_code=400, detail=f"{label} 含嵌套重复量词（可能 ReDoS）")
 
 
 # ==================== Pydantic Models ====================
@@ -580,6 +618,13 @@ def toggle_category(body: CategoryToggle):
 @router.post("/api/rules", dependencies=[Depends(auth_dependency)])
 def create_rule(body: NewRule):
     """新增自定义规则"""
+    _validate_regex_field(body.pattern)
+    if body.deny_mode and body.deny_mode not in ("deny_write", "deny_read", "deny_both"):
+        raise HTTPException(status_code=400, detail=f"无效的 deny_mode: {body.deny_mode}")
+    if body.reason and len(body.reason) > 2000:
+        raise HTTPException(status_code=400, detail="reason 过长")
+    if body.desc and len(body.desc) > 2000:
+        raise HTTPException(status_code=400, detail="desc 过长")
     rule_dict: dict = {}
     for field in ("pattern", "keyword", "risk_level", "risk_type", "reason", "lang",
                   "path", "desc", "deny_mode"):
@@ -633,6 +678,10 @@ def toggle_skill_category(body: SkillCategoryToggle):
 
 @router.post("/api/skills", dependencies=[Depends(auth_dependency)])
 def create_skill(body: NewSkill):
+    if len(body.content or "") > 20000:
+        raise HTTPException(status_code=400, detail="skill 内容过长")
+    if len(body.keywords or []) > 50 or any(len(k) > 100 for k in (body.keywords or [])):
+        raise HTTPException(status_code=400, detail="skill 关键词过多或过长")
     return _with_l2_2_view(add_custom_skill(body.skill_id, body.category, body.keywords, body.content))
 
 
@@ -692,9 +741,10 @@ def get_agents():
 
 
 @router.put("/api/agents/rules/enabled", dependencies=[Depends(auth_dependency)])
-def toggle_agent_rule(body: AgentRuleToggle):
+def toggle_agent_rule(body: AgentRuleToggle, request: Request):
     """切换某 agent 某条规则的 enabled。"""
     _ensure_agent_in_scope(body.agent_id)
+    _enforce_agent_principal(request, body.agent_id)
     fp = {k: v for k, v in {
         "value": body.value, "pattern": body.pattern,
         "keyword": body.keyword, "path": body.path,
@@ -704,8 +754,9 @@ def toggle_agent_rule(body: AgentRuleToggle):
 
 
 @router.put("/api/agents/rules/deny_mode", dependencies=[Depends(auth_dependency)])
-def change_agent_rule_deny_mode(body: AgentRuleDenyMode):
+def change_agent_rule_deny_mode(body: AgentRuleDenyMode, request: Request):
     """切换某 agent 某条敏感路径规则的 deny_mode（读/写/读写）。"""
+    _enforce_agent_principal(request, body.agent_id)
     if body.deny_mode not in ("deny_write", "deny_read", "deny_both"):
         raise HTTPException(status_code=400, detail=f"无效的 deny_mode: {body.deny_mode}")
     _ensure_agent_in_scope(body.agent_id)
@@ -718,9 +769,15 @@ def change_agent_rule_deny_mode(body: AgentRuleDenyMode):
 
 
 @router.post("/api/agents/rules", dependencies=[Depends(auth_dependency)])
-def create_agent_rule(body: NewAgentRule):
+def create_agent_rule(body: NewAgentRule, request: Request):
     """向某 agent 的某类别新增规则条目。"""
     _ensure_agent_in_scope(body.agent_id)
+    _enforce_agent_principal(request, body.agent_id)
+    if body.category in ("builtin_safe_action_types", "builtin_safe_skills"):
+        raise HTTPException(status_code=400, detail="内置安全白名单类别不允许通过 Console 新增条目")
+    if body.category not in _ALLOWED_AGENT_RULE_CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"不支持的 agent 规则类别: {body.category}")
+    _validate_regex_field(body.pattern)
     rule = {k: v for k, v in body.model_dump().items()
             if k not in ("agent_id", "category") and v is not None}
     runtime = add_agent_rule(body.agent_id, body.category, rule)
@@ -728,9 +785,10 @@ def create_agent_rule(body: NewAgentRule):
 
 
 @router.delete("/api/agents/rules", dependencies=[Depends(auth_dependency)])
-def remove_agent_rule(body: DeleteAgentRule):
+def remove_agent_rule(body: DeleteAgentRule, request: Request):
     """删除某 agent 某条规则。"""
     _ensure_agent_in_scope(body.agent_id)
+    _enforce_agent_principal(request, body.agent_id)
     fp = {k: v for k, v in {
         "value": body.value, "pattern": body.pattern,
         "keyword": body.keyword, "path": body.path,
@@ -740,9 +798,10 @@ def remove_agent_rule(body: DeleteAgentRule):
 
 
 @router.put("/api/agents/categories/enabled", dependencies=[Depends(auth_dependency)])
-def toggle_agent_category(body: AgentCategoryToggle):
+def toggle_agent_category(body: AgentCategoryToggle, request: Request):
     """切换某 agent 某类别的整类开关（category_enabled）。"""
     _ensure_agent_in_scope(body.agent_id)
+    _enforce_agent_principal(request, body.agent_id)
     runtime = update_agent_category_enabled(body.agent_id, body.category, body.enabled)
     return {"agents": get_agent_rules(runtime)}
 

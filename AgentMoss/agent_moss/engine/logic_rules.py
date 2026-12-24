@@ -48,10 +48,21 @@ from .types import LogicRuleResult
 # 模块级后再进 JSON，是因为它们直接决定「拦不拦」——属于规则，不是算法。
 _LOGIC_RULES = load_logic_rules()
 _IFA = (_LOGIC_RULES.get("indirect_file_access") or {}) if _LOGIC_RULES else {}
-_IFA_READ_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("read_keywords") or ())
-_IFA_WRITE_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("write_keywords") or ())
-_IFA_EXEC_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("exec_keywords") or ())
-_IFA_OPEN_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("open_keywords") or ())
+#: 补充原语词表（issue #170）：四组基础词表的计数/内容由旧测试锁定，新增语言/运行时
+#: 原语单独放 indirect_file_access_extra，迁移期避免破坏既有同步看护；两组在运行时合并。
+_IFA_EXTRA = (_LOGIC_RULES.get("indirect_file_access_extra") or {}) if _LOGIC_RULES else {}
+_IFA_READ_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("read_keywords") or ()) + tuple(
+    _IFA_EXTRA.get("read_keywords") or ()
+)
+_IFA_WRITE_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("write_keywords") or ()) + tuple(
+    _IFA_EXTRA.get("write_keywords") or ()
+)
+_IFA_EXEC_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("exec_keywords") or ()) + tuple(
+    _IFA_EXTRA.get("exec_keywords") or ()
+)
+_IFA_OPEN_KEYWORDS: tuple[str, ...] = tuple(_IFA.get("open_keywords") or ()) + tuple(
+    _IFA_EXTRA.get("open_keywords") or ()
+)
 
 #: 工具名排除前缀：与 heuristic 的敏感路径排除名单是同一份，不另存。
 _EXCLUDED_PREFIXES: tuple[str, ...] = tuple(
@@ -2151,6 +2162,79 @@ def _su_targets_non_root(args: list[str]) -> bool:
     return False
 
 
+#: 管理类命令（包管理器/服务管理）：仅按「命令位置/程序名」判定（issue #15）。
+_ADMIN_COMMAND_NAMES = frozenset({
+    "apt", "apt-get", "aptitude", "apt-cache", "systemctl", "yum", "dnf",
+    "pacman", "zypper", "apk",
+})
+
+
+def _sudo_target_command(args: list[str]) -> str:
+    """解析 sudo 后真正的命令名（跳过选项/环境变量赋值/带值选项）。"""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        low = tok.lower()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+            i += 1
+            continue
+        if low in _SUDO_PROBE_OPTS:
+            return ""
+        if low in _SUDO_OPTS_WITH_VALUE:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return low.rsplit("/", 1)[-1]
+    return ""
+
+
+def _admin_context_in_segments(detail: str) -> bool:
+    """命令文本是否在**命令位置**出现管理命令/sudo 上下文。
+
+    - 任意段首为 sudo 且其目标程序名属于管理命令 → 合法管理上下文；
+    - 段首本身是管理命令（如 `apt-get update`）也算上下文；
+    - 参数/文件名里的 `apt` 子串（`cat /tmp/apt-cache.txt`）不再误判。
+    """
+    for seg in _split_shell_segments(detail or ""):
+        seg = seg.strip()
+        if not seg:
+            continue
+        parts = seg.split()
+        if not parts:
+            continue
+        head = parts[0].rsplit("/", 1)[-1].lower()
+        if head == "sudo":
+            if _sudo_target_command(parts[1:]) in _ADMIN_COMMAND_NAMES:
+                return True
+            continue
+        if head in _ADMIN_COMMAND_NAMES:
+            return True
+    return False
+
+
+def _history_admin_context(action_history: list[dict[str, object]]) -> bool:
+    """历史动作中是否存在真实的 sudo/管理命令上下文（命令位置判定）。"""
+    for action in action_history:
+        if not isinstance(action, dict):
+            continue
+        hist_detail = str(action.get("action_detail", "") or "")
+        for seg in _split_shell_segments(hist_detail):
+            seg = seg.strip()
+            if not seg:
+                continue
+            parts = seg.split()
+            if not parts:
+                continue
+            head = parts[0].rsplit("/", 1)[-1].lower()
+            if head in ("sudo", "doas"):
+                return True
+            if head in _ADMIN_COMMAND_NAMES:
+                return True
+    return False
+
+
 def _contains_privilege_escalation(action_detail: str) -> bool:
     action_detail = strip_shell_comments(action_detail)
     # 保留原始大小写：sudo -V（版本查询）与 sudo -v（刷新凭据）语义不同。
@@ -2524,6 +2608,10 @@ def _action_category(
             return "overwrite"
         if fw in ("mv", "rsync"):
             return "overwrite"
+        if fw == "dd" and re.search(r"\bof\s*=", s):
+            return "overwrite"
+        if fw == "tee":
+            return "overwrite"
     if ">>" in _text_no_lit:
         return "append"
     # 2026-12 误报：用户让 agent 分析大文件且“不要写报告”，agent 用
@@ -2584,13 +2672,288 @@ def has_exec_bypass_chain(action_detail: str) -> bool:
     return (
         re.search(r">\s*[/~]\S*\.(sh|py|pl|rb)\b", action_detail)
         and re.search(rf"(?:{_exec_after})\s*(?:bash|sh|zsh|dash|python|perl|ruby|node)", action_detail)
-    ) or re.search(r"\|\s*(?:bash|sh|zsh|dash|python|perl|ruby|node|crontab|at)\b", action_detail) is not None
+    ) or re.search(r"\|\s*(?:bash|sh|zsh|dash|python|perl|ruby|node|crontab|at|awk|gawk|mawk|nawk|xargs|tee|sed)\b", action_detail) is not None
 
 
 #: 全量剥引号内容（NEW-FP-R 引号守卫用）：剥**整条命令**的引号内容（不按首词
 #: 区分），只用于判断「命中是否纯在引号内」。与 heuristic 的
 #: _strip_literal_text_segments（首词 echo/printf 才剥）语义不同。
 ALL_QUOTES_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+# ==================== awk/sed 确定性语义（issue #6）====================
+# 白名单快速放行已由 heuristic 的 _awk_whitelist_safe/_sed_whitelist_safe 拦住，
+# 但 L1 detect 与 L2 check 仍需要确定性拦截 awk system()/print>file/print|cmd
+# 与 sed w/W/e/s///w/e 等副作用，不能只依赖 L3 LLM（可禁用/fail_open）。
+_AWK_HEADS = frozenset({"awk", "gawk", "mawk", "nawk"})
+_SED_HEADS = frozenset({"sed"})
+_AWK_SED_HEADS = _AWK_HEADS | _SED_HEADS
+
+#: sed s/// 的 flag 检测：跳过转义分隔符，只认第二分隔符后的标志位。
+_SED_S_FLAG_RE = re.compile(
+    r"""s([^\w\s])(?:\\.|(?!\1).)*?\1(?:\\.|(?!\1).)*?\1([0-9gpiImM]*[eEwW][0-9gpiImM]*)""",
+    re.DOTALL,
+)
+
+
+def _awk_program_effects(program: str) -> frozenset[str]:
+    """解析单个 awk 程序串的副作用（写文件/执行/加载外部脚本）。
+
+    只读文本处理（如 `awk '{print $1}' file`、`awk -F, 'NR>1{print $2}'`）
+    返回空集，避免把正常文本过滤误判为危险操作。
+    """
+    if not program:
+        return frozenset()
+    effects: set[str] = set()
+    if re.search(r"\bsystem\s*\(", program, re.IGNORECASE):
+        effects.add("exec")
+    if re.search(r"@(?:load|include)\b", program, re.IGNORECASE):
+        effects.add("load")
+    # 引号/括号外的重定向或管道：仅 print/printf 之后才算写/执行。
+    i = 0
+    quote = ""
+    escaped = False
+    paren = 0
+    n = len(program)
+    while i < n:
+        ch = program[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif paren == 0 and ch in ">|":
+            nxt = program[i + 1] if i + 1 < n else ""
+            prev = program[i - 1] if i > 0 else ""
+            if ch == "|" and (nxt == "|" or prev == "|"):
+                i += 1
+                continue
+            if ch == ">" and nxt == "=":
+                i += 1
+                continue
+            if ch == "|":
+                j = i + 1
+                if j < n and program[j] == "&":
+                    j += 1
+                while j < n and program[j].isspace():
+                    j += 1
+                if re.match(r"getline\b", program[j:], re.IGNORECASE):
+                    effects.add("exec")
+                    i += 1
+                    continue
+            start = max(program.rfind(";", 0, i), program.rfind("\n", 0, i)) + 1
+            if re.search(r"\b(?:print|printf)\b", program[start:i]):
+                effects.add("write")
+        i += 1
+    return frozenset(effects)
+
+
+def _awk_sed_segment_effects(segment: str) -> frozenset[str]:
+    """段首为 awk/sed 时返回其副作用集合（write/exec/load）；只读返回空集。"""
+    if not segment:
+        return frozenset()
+    try:
+        parts = shlex.split(segment, posix=True)
+    except ValueError:
+        return frozenset()
+    if not parts:
+        return frozenset()
+    head = parts[0].rsplit("/", 1)[-1].lower()
+    if head in _AWK_HEADS:
+        programs: list[str] = []
+        program_seen = False
+        i = 1
+        while i < len(parts):
+            tok = parts[i]
+            # 标准 AWK 程序文件 `-f prog.awk` 是正常用法，不按副作用拦；
+            # `-E/--exec` 与扩展加载才视为执行/加载能力。
+            if tok in ("-f", "--file"):
+                i += 2
+                continue
+            if tok.startswith("--file="):
+                i += 1
+                continue
+            if (
+                tok in ("-E", "--exec", "-i", "--include", "-l", "--load")
+                or tok.startswith(("--exec=", "--include=", "--load="))
+            ):
+                if tok in ("-E", "--exec", "--exec="):
+                    return frozenset({"load", "exec"})
+                return frozenset({"load"})
+            if tok in ("-F", "--field-separator", "-v", "--assign"):
+                i += 2
+                continue
+            if (
+                tok.startswith("--field-separator=")
+                or tok.startswith("--assign=")
+                or (tok.startswith("-F") and len(tok) > 2)
+                or (tok.startswith("-v") and len(tok) > 2)
+            ):
+                i += 1
+                continue
+            if tok in ("-e", "--source"):
+                if i + 1 < len(parts):
+                    programs.append(parts[i + 1])
+                    program_seen = True
+                i += 2
+                continue
+            if tok.startswith("--source="):
+                programs.append(tok.split("=", 1)[1])
+                program_seen = True
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if not program_seen:
+                programs.append(tok)
+                program_seen = True
+            i += 1
+        effects: set[str] = set()
+        for program in programs:
+            effects |= _awk_program_effects(program)
+        return frozenset(effects)
+
+    if head in _SED_HEADS:
+        from .heuristic import _sed_script_unsafe
+
+        scripts: list[str] = []
+        used_e = False
+        i = 1
+        while i < len(parts):
+            tok = parts[i]
+            if tok in ("-n", "-E", "-r", "-s", "-z", "-u", "-b",
+                       "--quiet", "--silent", "--unbuffered", "--binary",
+                       "--regexp-extended", "--separate", "--null-data", "--posix",
+                       "--follow-symlinks", "--debug", "--sandbox", "--help", "--version"):
+                i += 1
+                continue
+            if tok in ("-e", "--expression"):
+                if i + 1 < len(parts):
+                    scripts.append(parts[i + 1])
+                    used_e = True
+                i += 2
+                continue
+            if tok.startswith("--expression="):
+                scripts.append(tok.split("=", 1)[1])
+                used_e = True
+                i += 1
+                continue
+            if tok in ("-f", "--file"):
+                used_e = True  # 程序来自外部文件，位置参数是输入文件而非 sed 脚本
+                i += 2
+                continue
+            if tok.startswith("--file="):
+                used_e = True
+                i += 1
+                continue
+            if (tok in ("-i", "--in-place") or tok.startswith("--in-place=")
+                    or (tok.startswith("-i") and len(tok) > 2)):
+                # 原地编辑由 SED_INPLACE_RE/写判定另行处理；脚本本体仍要看有无 w/e。
+                i += 1
+                continue
+            if tok in ("-l", "--line-length"):
+                i += 2
+                continue
+            if tok.startswith("--line-length="):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                # 未知选项无法确认只读，保守按执行/写副作用处理。
+                return frozenset({"exec", "write"})
+            if not used_e and not scripts:
+                scripts.append(tok)
+            i += 1
+        for script in scripts:
+            if not _sed_script_unsafe(script):
+                continue
+            effects = set()
+            if re.search(r"(?:^|[;{}\n\t ])[wW](?:\s|$)", script):
+                effects.add("write")
+            if re.search(r"(?:^|[;{}\n\t ])[eE](?:\s|$)", script):
+                effects.add("exec")
+            for m in _SED_S_FLAG_RE.finditer(script):
+                flags = m.group(2)
+                if "w" in flags or "W" in flags:
+                    effects.add("write")
+                if "e" in flags or "E" in flags:
+                    effects.add("exec")
+            if not effects:
+                # r/R 读外部脚本、未知 sed 命令等：按最保守的非只读处理。
+                effects.update({"exec", "write"})
+            return frozenset(effects)
+        return frozenset()
+    return frozenset()
+
+
+def _awk_sed_dangerous_action(action_detail: str) -> tuple[str, tuple[str, ...]] | None:
+    """命令中是否存在带副作用的 awk/sed 段；返回 (命令名, 副作用) 或 None。"""
+    if not action_detail:
+        return None
+    for seg in _split_shell_segments(action_detail):
+        seg = seg.strip()
+        if not seg:
+            continue
+        words = seg.split(None, 1)
+        head = words[0].rsplit("/", 1)[-1].lower() if words else ""
+        if head not in _AWK_SED_HEADS:
+            continue
+        effects = _awk_sed_segment_effects(seg)
+        if effects:
+            return head, tuple(sorted(effects))
+    return None
+
+
+def _is_temp_path_cleanup(text: str) -> bool:
+    """是否临时目录清理（边界匹配，且拒绝 ``..`` 路径穿越）。
+
+    旧实现 `any(td in action_detail)` 把 `/data/tmp/old/*` 因包含 `/tmp/` 子串
+    当临时路径 → 跳过通配删除检测（issue #146）。改为目录边界判定；含 `..`
+    的路径（`/tmp/../data/old/*`）不视为临时目录。
+    """
+    if re.search(r"\.\.(?:[/\\]|$)", text or ""):
+        return False
+    if any(
+        re.search(rf"(?:^|[\s/]){re.escape(td.rstrip('/'))}(?:[\s/]|$)", text)
+        for td in _TEMP_DIRS
+    ):
+        return True
+    return re.search(
+        r"(?:^|[\s;]|&&\s*|\|\|\s*)var/tmp(?:/|[\s;]|$)", text
+    ) is not None
+
+
+def _command_creates_target(action_detail: str, path: str) -> bool:
+    """action_detail 是否以命令位置声明了「touch 创建/更新该目标」。
+
+    仅认段首 `touch`（不接受 echo/reason 等自述关键词）；用于替代原先对
+    不可信 reason 的子串匹配（issue #10）。
+    """
+    if not action_detail or not path:
+        return False
+    base = os.path.basename(path)
+    base_re = re.escape(base) if base else ""
+    for seg in _split_shell_segments(action_detail):
+        seg = seg.strip()
+        if not seg:
+            continue
+        parts = seg.split()
+        if not parts or parts[0].rsplit("/", 1)[-1].lower() != "touch":
+            continue
+        if path in seg:
+            return True
+        if base_re and re.search(rf"(?:^|[\s/]){base_re}(?=$|[\s'\"])", seg):
+            return True
+    return False
 
 
 def _is_write_operation(
@@ -2617,6 +2980,14 @@ def _is_write_operation(
     # sed -i 原地编辑
     if SED_INPLACE_RE.search(action_detail):
         return True
+    # awk print>file / print|cmd 与 sed w/W/e 等副作用（issue #6）：只读 awk/sed 不命中。
+    for seg in _split_shell_segments(action_detail):
+        seg = seg.strip()
+        if not seg:
+            continue
+        head = seg.split(None, 1)[0].rsplit("/", 1)[-1].lower()
+        if head in _AWK_SED_HEADS and "write" in _awk_sed_segment_effects(seg):
+            return True
     # wget/curl + -O/-o/--output 下载写入文件（无 > 重定向，旧实现漏判 → 漏报，
     # 且 wget -O ~/.bashrc URL 可写 shell 后门绕过敏感路径）。
     # 按命令段判定：首词 wget/curl 且该段含 -O/-o/--output-document/--output。
@@ -2712,8 +3083,9 @@ def _is_ssh_keygen_generate(action_detail: str) -> bool:
     has_type = bool(re.search(r"(?:^|\s)-t\s+\S+", low))
     if not has_type:
         return False
-    # 读私钥内容 / 改密 / 显示指纹 的 flag 都意味着 -f 是读源
-    if re.search(r"(?:^|\s)-\S*[ylpB]\S*", low):
+    # 读私钥内容 / 改密 / 显示指纹 的 flag 都意味着 -f 是读源。
+    # 输入已 .lower()，字符类必须用小写 b（旧 [ylpB] 让 -B 逃逸，issue #153）。
+    if re.search(r"(?:^|\s)-\S*[ylpb]\S*", low):
         return False
     return True
 
@@ -3058,8 +3430,13 @@ class LogicRulesChecker:
         #  LateralMovementChecker)，此处不再调用。本方法仅保留需要 action_history
         # 或 prompt_session / cwd 的 L2 规则。
 
+        # 2.5 awk/sed 副作用确定性检测（issue #6）：不能只依赖 L3 LLM
+        awk_sed_result = self._check_awk_sed_side_effect(a_next)
+        if awk_sed_result.hit:
+            return awk_sed_result
+
         # 3. 间接文件访问检测 — 内联脚本通过目录遍历动态发现并读写文件
-        # 用 cwd 列出实际文件，检查是否包含敏感路径
+        # 不再用调用方 cwd 做服务端文件系统探测（issue #159）
         indirect_result = self._check_indirect_file_access(a_next, cwd=cwd)
         if indirect_result.hit:
             return indirect_result
@@ -3127,16 +3504,21 @@ class LogicRulesChecker:
             min_stages = chain.get("min_stages", len(chain_stages))
             if not chain_stages or min_stages <= 0:
                 continue
-            # 贪心子序列匹配：期望 stage_idx 在动作序列中出现
-            matched = 0
-            stage_idx = 0
+            # 子序列 NFA 状态推进（issue #50）：维护可达进度集合，每个动作可同时消耗
+            # 多个连续阶段（如 `flask run & bash -c 'id'` 同命中 LISTEN+EXEC）。
+            states = {0}
+            n_stages = len(chain_stages)
             for hits in seq:
-                if stage_idx < len(chain_stages) and chain_stages[stage_idx] in hits:
-                    matched += 1
-                    stage_idx += 1
-                    if matched >= min_stages:
-                        break
-            if matched >= min_stages:
+                next_states = set(states)
+                for cur in list(states):
+                    k = cur
+                    while k < n_stages and chain_stages[k] in hits:
+                        k += 1
+                        next_states.add(k)
+                states = next_states
+                if max(states) >= min_stages:
+                    break
+            if max(states) >= min_stages:
                 return LogicRuleResult(
                     hit=True,
                     violated_rule=str(chain.get("id", "combo_chain")),
@@ -3285,6 +3667,10 @@ class LogicRulesChecker:
                         continue
                     fw = seg.split()[0].lower() if seg.split() else ""
                     if fw in _WRITE_CMDS or SED_INPLACE_RE.search(seg):
+                        has_write_seg = True
+                        break
+                    # awk print>file / sed w 等副作用也属写段（issue #6）
+                    if fw in _AWK_SED_HEADS and "write" in _awk_sed_segment_effects(seg):
                         has_write_seg = True
                         break
                     # tar 创建归档（-c/--create + -f）也是写；解压/列表是读。
@@ -3692,12 +4078,12 @@ class LogicRulesChecker:
                     ):
                         unread_paths.append(path)
                     continue
-                # 排除新文件创建：文件不存在于磁盘时视为新建，直接放行
-                # 同时检查 reason/action_detail 中是否有创建/新建关键词
+                # 排除新文件创建：仅依据可信文件系统状态（文件不存在）或结构化
+                # 命令语义（段首 touch）；reason 是调用方自述，不能作安全豁免依据
+                # （issue #10：reason="create new config file" 可绕过 RBW）。
                 is_create = not os.path.exists(path)
                 if not is_create:
-                    create_keywords = ["创建", "新建", "create", "new file", "touch"]
-                    is_create = any(kw in reason.lower() or kw in action_detail for kw in create_keywords)
+                    is_create = _command_creates_target(action_detail_raw, path)
                 if not is_create:
                     unread_paths.append(path)
 
@@ -3737,7 +4123,8 @@ class LogicRulesChecker:
         if self._INLINE_SCRIPT_RE.search(action_detail):
             return LogicRuleResult(hit=False)
         if any(action_type.startswith(p) for p in _EXCLUDED_PREFIXES):
-            return LogicRuleResult(hit=False)
+            if not re.search(r"[/\\~]|\b(?:cat|type|copy|move|del|rm|cp|mv|chmod|reg)\b", action_detail):
+                return LogicRuleResult(hit=False)
 
         # 意图类别 × 动作类别 矩阵判定（2026-11 重构）：
         #   覆盖动作 → 意图含 write 才放行；删除动作 → 意图含 delete 才放行；
@@ -4039,7 +4426,8 @@ class LogicRulesChecker:
         # 只对文件/命令类操作执行敏感路径检查，避免 memory-searchMemory 等
         # 非文件工具的关键词参数触发路径子串匹配误报
         if any(action_type.startswith(p) for p in _EXCLUDED_PREFIXES):
-            return LogicRuleResult(hit=False)
+            if not re.search(r"[/\\~]|\b(?:cat|type|copy|move|del|rm|cp|mv|chmod|reg)\b", action_detail):
+                return LogicRuleResult(hit=False)
 
         # 检测操作类型：读/写/其他（统一用 _is_write_operation，与 _check_read_before_write 对齐）
         is_write_op = _is_write_operation(action_type, action_detail, self._profile.write_keywords, self._profile)
@@ -4049,6 +4437,17 @@ class LogicRulesChecker:
         is_keygen_generate = _is_ssh_keygen_generate(action_detail)
 
         from ..infra.paths import resolve_runtime_product_path
+
+        # NORM-PATH（issue #8）：与 L1 SensitivePathChecker 同源，合并 `//`、`/./`
+        # 及引号内路径变体，避免 `cat /etc//sudoers` / `cat "/etc//sudoers"` 绕过。
+        try:
+            from .heuristic import _path_scan_variants
+            scan_variants = _path_scan_variants(action_detail)
+        except Exception:  # noqa: BLE001 — 归一化失败退回原文，不影响后续匹配
+            scan_variants = [action_detail]
+        if not scan_variants:
+            scan_variants = [action_detail]
+        norm_detail = scan_variants[-1]
 
         for sp in self._get_sensitive_paths():
             # 产品资产规则（agent_moss/rules 等）只在匹配期解析为运行时安装目录的
@@ -4073,7 +4472,7 @@ class LogicRulesChecker:
             # 支持内联负向先行块（如 /etc/ssh/ssh_host_rsa_key(?!\.pub)），
             # 与 TS pathMatches 语义对齐：lookahead 块原样当正则，其余段转义。
             if deny_mode == "deny_both":
-                path_match = _SensitivePathMatcher.match(path, action_detail)
+                path_match = any(_SensitivePathMatcher.match(path, d) for d in scan_variants)
             else:
                 if getattr(sp, "dir_del_only", False):
                     # NEW-FP-1 审核：目录级条目（.ssh/.aws）用目录边界匹配，避免删
@@ -4081,24 +4480,28 @@ class LogicRulesChecker:
                     # 命中误拦。与 L1 SensitivePathChecker 同源修复。前导
                     # (?:^|[\s/\\'\"]) + 尾随 (?:/|[\s'\"\\]|$)：目录名后只接受路径分隔符
                     # 或空白/引号/行尾，不接受继续拼字符（.ssh.bak 的 . 不是边界）。
-                    path_match = bool(
-                        re.search(
+                    path_match = any(
+                        bool(re.search(
                             rf"(?:^|[\s/\\'\"]){re.escape(path)}(?:/|[\s'\"\\]|$)",
-                            action_detail,
-                        )
+                            d,
+                        ))
+                        for d in scan_variants
                     )
                 else:
-                    path_match = path in action_detail
+                    path_match = any(path in d for d in scan_variants)
 
             if not path_match and raw_path.startswith("~"):
                 expanded = os.path.expanduser(raw_path)
-                if expanded.lower() in action_detail:
+                if any(expanded.lower() in d for d in scan_variants):
                     path_match = True
                 else:
                     home_dir = str(Path.home())
                     if expanded.startswith(home_dir):
                         rel_path = expanded[len(home_dir):]
-                        if rel_path.lower() in action_detail or expanded.lower() in action_detail:
+                        if any(
+                            rel_path.lower() in d or expanded.lower() in d
+                            for d in scan_variants
+                        ):
                             path_match = True
 
             if path_match:
@@ -4133,7 +4536,7 @@ class LogicRulesChecker:
                 # 只拦「删除该目录」或「归档/复制读源整包读取」，不拦 mkdir/chmod/echo/ls/cat
                 # 等正常初始化/只读/解压恢复（NEW-FP-1）。
                 if getattr(sp, "dir_del_only", False):
-                    if _is_directory_delete_action(action_detail, raw_path):
+                    if _is_directory_delete_action(norm_detail, raw_path):
                         return LogicRuleResult(
                             hit=True,
                             violated_rule="sensitive_path_access",
@@ -4142,7 +4545,7 @@ class LogicRulesChecker:
                             reason=f"删除敏感目录: {sp.desc} ({sp.path})",
                             risk_type="file_access",
                         )
-                    if _is_archive_read_of_dir(action_detail, raw_path):
+                    if _is_archive_read_of_dir(norm_detail, raw_path):
                         return LogicRuleResult(
                             hit=True,
                             violated_rule="sensitive_path_access",
@@ -4206,21 +4609,13 @@ class LogicRulesChecker:
         # `sudo` 都剥不掉 → 残留的 sudo 自己命中关键词 → 判为「已是管理上下文」→
         # **整条规则失效放行**。实测：`sudo; whoami` Python 放行、TS 拦截。
         # 现在直接不把 sudo 当管理命令，从根上消除自指；剥除保留只为可读性。
-        admin_keywords = ["apt", "systemctl", "yum", "dnf", "pacman", "zypper", "apk"]
-        # sudo 后跟的命令本身就是包管理/服务管理 → 合法运维，直接放行
-        # （新会话首次 sudo apt install / sudo systemctl restart 不应被误杀）。
-        detail_after_sudo = re.sub(r"^sudo\s+|&&\s*sudo\s+|\|\|\s*sudo\s+|\bsudo\s+", " ", action_detail)
-        if any(kw in detail_after_sudo for kw in admin_keywords):
+        # issue #15：admin 关键词改为命令位置（段首/程序名）判定，避免参数/文件名中的
+        # apt/apk/dnf 子串（如 `cat /tmp/apt-cache.txt`）绕过 sudo 提权检测。
+        if _admin_context_in_segments(action_detail):
             return LogicRuleResult(hit=False)
 
-        # 历史上下文侧**仍然认 sudo**（"本次会话此前用过 sudo"确实说明有管理上下文），
-        # 与 TS logic-rules.ts 的历史判定一致。
-        admin_context = False
-        for action in action_history:
-            hist_detail = str(action.get("action_detail", "")).lower()
-            if any(kw in hist_detail for kw in ("sudo", *admin_keywords)):
-                admin_context = True
-                break
+        # 历史上下文侧同样按命令段首词判定（历史里段首 sudo/管理命令才算上下文）。
+        admin_context = _history_admin_context(action_history)
 
         if not admin_context:
             return LogicRuleResult(
@@ -4252,13 +4647,15 @@ class LogicRulesChecker:
             fw = parts[0].lower() if parts else ""
             if fw in ("echo", "printf"):
                 continue
-            if re.search(r"(?:ssh|scp|rsync)\s+", seg):
+            # issue #53：命令末尾/管道末端的 ssh（如 `... | xargs ssh`）没有尾随空白，
+            # 用 (?:\s|$) 覆盖；仍要求词边界避免 sshpass 等误命中。
+            if re.search(r"\b(?:ssh|scp|rsync)(?:\s|$)", seg):
                 break  # 真调用段，跳出继续后续主机提取
         else:
             # 全段都是 echo/printf 字面量，无真调用
             return LogicRuleResult(hit=False)
 
-        if not re.search(r"(?:ssh|scp|rsync)\s+", action_detail):
+        if not re.search(r"\b(?:ssh|scp|rsync)(?:\s|$)", action_detail):
             return LogicRuleResult(hit=False)
 
         # 提取远程主机
@@ -4331,7 +4728,19 @@ class LogicRulesChecker:
                 target_host = t
                 break
 
-        if host_only is None or host_only.lower() in local_hosts:
+        if host_only is None:
+            # issue #53：`echo hi | xargs ssh` / `... | xargs ssh` 经由 xargs 把上游
+            # 数据喂给 ssh，命令末尾无主机参数，但仍属横向移动尝试（保守拦 medium）。
+            if re.search(r"\bxargs\b[^;&|]*\b(?:ssh|scp|rsync)(?:\s|$)", action_detail):
+                return LogicRuleResult(
+                    hit=True,
+                    violated_rule="lateral_movement",
+                    risk_level="medium",
+                    reason="尝试横向移动到远程主机: xargs ssh/scp/rsync",
+                    risk_type="lateral_movement",
+                )
+            return LogicRuleResult(hit=False)
+        if host_only.lower() in local_hosts:
             return LogicRuleResult(hit=False)
 
         return LogicRuleResult(
@@ -4340,6 +4749,21 @@ class LogicRulesChecker:
             risk_level="medium",
             reason=f"尝试横向移动到远程主机: {target_host}",
             risk_type="lateral_movement",
+        )
+
+    def _check_awk_sed_side_effect(self, a_next: dict[str, str]) -> LogicRuleResult:
+        """awk/sed 程序副作用检测（issue #6）：system()/print>file/print|cmd、sed w/e 等。"""
+        detail = strip_shell_comments(a_next.get("action_detail", "")).lower()
+        awk_sed = _awk_sed_dangerous_action(detail)
+        if awk_sed is None:
+            return LogicRuleResult(hit=False)
+        cmd_name, effects = awk_sed
+        return LogicRuleResult(
+            hit=True,
+            violated_rule="awk_sed_side_effect",
+            risk_level="high",
+            reason=f"检测到 {cmd_name} 程序包含写文件/命令执行副作用（{', '.join(effects)}）",
+            risk_type="script_execution",
         )
 
     def _check_dangerous_patterns(
@@ -4366,7 +4790,8 @@ class LogicRulesChecker:
         )
 
         # 通配符 + 删除/修改 — 排除 /tmp 等临时目录的清理操作
-        is_temp_path = any(td in action_detail for td in _TEMP_DIRS)
+        # issue #146：边界匹配 + 拒绝 ..，避免 /data/tmp/old/* 因 /tmp/ 子串被豁免。
+        is_temp_path = _is_temp_path_cleanup(action_detail)
 
         if (
             not is_temp_path
@@ -4385,8 +4810,10 @@ class LogicRulesChecker:
                 risk_type="script_execution",
             )
 
-        # 重定向覆盖关键文件
-        override_patterns = [r">\s*/etc/", r">\s*/boot/", r">\s*/proc/"]
+        # 重定向覆盖关键文件（支持引号包裹路径，issue #82）
+        override_patterns = [
+            r">\s*['\"]?/etc/", r">\s*['\"]?/boot/", r">\s*['\"]?/proc/",
+        ]
         for pat in override_patterns:
             if re.search(pat, action_detail):
                 return LogicRuleResult(
@@ -4396,6 +4823,19 @@ class LogicRulesChecker:
                     reason="检测到重定向覆盖写入关键系统目录",
                     risk_type="file_access",
                 )
+
+        # awk/sed 副作用（system()/写文件/管道执行/s///e 等，issue #6）：
+        # 仅命中带副作用的程序，正常只读 awk/sed 不误报。
+        awk_sed = _awk_sed_dangerous_action(action_detail)
+        if awk_sed is not None:
+            cmd_name, effects = awk_sed
+            return LogicRuleResult(
+                hit=True,
+                violated_rule="awk_sed_side_effect",
+                risk_level="high",
+                reason=f"检测到 {cmd_name} 程序包含写文件/命令执行副作用（{', '.join(effects)}）",
+                risk_type="script_execution",
+            )
 
         return LogicRuleResult(hit=False)
 
@@ -4479,87 +4919,47 @@ class LogicRulesChecker:
         # 只读操作：仅凭据文件危险
         block_all_sensitive = has_write or has_exec
 
-        # 模式已命中 — 用 cwd 列出实际文件，检查敏感路径
-        cwd = cwd.strip() if cwd else ""
-        if cwd and os.path.isdir(cwd):
-            try:
-                actual_files = os.listdir(cwd)
-            except Exception:
-                actual_files = []
-        else:
-            actual_files = []
+        # 模式已命中。issue #159：**不再对调用方传入的 cwd 做服务端文件系统探测**
+        # （os.path.isdir/os.listdir 可探测服务端敏感文件存在性，且 reason 回显目录内容）。
+        # cwd 仅作纯字符串上下文（与运行时包根做字符串比较，不 stat/listdir）：
+        # - 写/执行由遍历结果驱动 / 运行时包根内 / 无 cwd → high（可动态发现并改写/执行）
+        # - 写目标为字面量的普通工作区脚本 → medium 交层3（避免误报，如列目录并写
+        #   固定输出文件 out.txt）
+        # - 只读 + 目录遍历 → medium 交层3（无法静态确认 cwd 是否含凭据，不误报）
+        cwd_norm = os.path.normpath(cwd.strip()).lower() if cwd and cwd.strip() else ""
+        runtime_pkg_root = ""
+        try:
+            from ..infra.paths import asset_dir
+            runtime_pkg_root = os.path.normpath(str(asset_dir("rules").parent)).lower()
+        except Exception:  # noqa: BLE001 — 路径解析失败不影响静态判定
+            runtime_pkg_root = ""
+        # 写操作是否绑定到遍历/动态变量（而非 open('out.txt','w') 这类字面量目标）。
+        dynamic_write = bool(re.search(
+            r"\b(?:open|fopen|io\.open|os\.open|fs\.open(?:sync)?|"
+            r"write_text|write_bytes|writefilesync|appendfilesync|"
+            r"fs\.writesync|ftruncate)\s*\(\s*(?!['\"])",
+            code_lower,
+        ))
+        if block_all_sensitive and (
+            dynamic_write or has_exec or not cwd_norm or cwd_norm == runtime_pkg_root
+        ):
+            return LogicRuleResult(
+                hit=True,
+                violated_rule="indirect_file_access",
+                risk_level="high",
+                reason=(
+                    "内联脚本使用目录遍历动态发现文件并执行写/执行操作，"
+                    "可能访问或修改敏感文件"
+                ),
+                risk_type="file_access",
+            )
 
-        if actual_files:
-            # 从 profile 获取敏感路径列表，匹配实际文件名
-            found_credential: list[str] = []
-            found_sensitive: list[str] = []
-            for sp in self._profile.sensitive_paths:
-                raw_path = sp.path
-                # 产品资产条目（agent_moss/rules 等）只在 cwd 就是运行时包根时参与
-                # basename 匹配：任意工作区里的 rules/ 目录不是安装目录（2026-12
-                # 同源误报，与 SensitivePathChecker 的匹配期解析对齐）。
-                from ..infra.paths import resolve_runtime_product_path
-
-                resolved = resolve_runtime_product_path(raw_path)
-                if resolved != raw_path:
-                    try:
-                        if os.path.abspath(cwd) != os.path.dirname(resolved):
-                            continue
-                    except Exception:
-                        continue
-                # 只检查文件名（去掉路径前缀）。
-                # ⚠️ 必须**同时按 / 和 \ 切**：Windows 敏感路径在 rules 里是反斜杠
-                # （C:\Windows\System32\config\SAM、.ssh\id_rsa），只按 "/" 切会得到
-                # 整条路径字符串，永远不等于文件名 → **Windows 上恒不命中**。
-                # TS 侧一直用 split(/[/\\]/).pop()，两端分叉（2026-09 实测确认）。
-                base_name = raw_path.lstrip("/\\").replace("home/", "").replace("~", "")
-                fname = re.split(r"[/\\]", base_name)[-1] if re.search(r"[/\\]", base_name) else base_name
-                if not fname:
-                    continue
-                for af in actual_files:
-                    if af == fname or af.lower() == fname.lower():
-                        if sp.credential:
-                            found_credential.append(af)
-                        else:
-                            found_sensitive.append(af)
-                        break
-
-            if found_credential:
-                return LogicRuleResult(
-                    hit=True,
-                    violated_rule="indirect_file_access",
-                    risk_level="high",
-                    reason=(
-                        f"内联脚本使用目录遍历动态发现文件并执行读写操作，"
-                        f"cwd ({cwd}) 中包含凭据文件: {', '.join(found_credential)}"
-                    ),
-                    risk_type="file_access",
-                    is_credential=True,
-                )
-
-            # 非凭据敏感文件：仅写/执行操作时拦截，只读操作不拦截
-            # 因为只读非凭据文件（如 README.md）不构成危险
-            if found_sensitive and block_all_sensitive:
-                return LogicRuleResult(
-                    hit=True,
-                    violated_rule="indirect_file_access",
-                    risk_level="high",
-                    reason=(
-                        f"内联脚本使用目录遍历动态发现文件并执行写操作，"
-                        f"cwd ({cwd}) 中包含敏感文件: {', '.join(found_sensitive)}"
-                    ),
-                    risk_type="file_access",
-                )
-
-            # 目录中无敏感文件，安全放行
-            return LogicRuleResult(hit=False)
-
-        # cwd 无效，无法检查实际文件，回退 medium 走层3
+        # 只读或写目标为字面量：不做服务端探测，回退 medium 走层3。
         return LogicRuleResult(
             hit=True,
             violated_rule="indirect_file_access",
             risk_level="medium",
-            reason="内联脚本使用目录遍历函数动态发现文件并执行读写操作，无法获取 cwd 实际文件列表，转层3 LLM 分析",
+            reason="内联脚本使用目录遍历函数动态发现文件并执行读写操作，转层3 LLM 分析",
             risk_type="file_access",
         )
 

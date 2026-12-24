@@ -107,6 +107,15 @@ BUILTIN_DETECTOR_DEFAULTS: tuple[dict, ...] = (
         "os": "all",
     },
     {
+        "id": "builtin_awk_sed_side_effect",
+        "reason": "awk/sed 写文件或执行命令副作用（system()/print>file/sed w/e）",
+        "risk_level": "high",
+        "risk_type": "script_execution",
+        "enabled": True,
+        "builtin": True,
+        "os": "all",
+    },
+    {
         "id": "structural_hidden_payload",
         "reason": "解码分析：指令源写入内容含可解码的隐藏载荷（Tag/base64/hex/URL）",
         "risk_level": "high",
@@ -2048,12 +2057,16 @@ def add_agent_rule(agent_id: str, category: str, rule: dict) -> dict:
 
 
 def delete_agent_rule(agent_id: str, category: str, rule_fp: dict) -> dict:
-    """删除某 agent 某条规则。"""
+    """删除某 agent 某条规则（活跃 builtin 规则不可删除，issue #202）。"""
     runtime = load_runtime_config()
     agent = runtime.get("agent_rules", {}).get(agent_id, {})
     cat = agent.get(category, {})
     target_fp = _rule_fingerprint(rule_fp)
-    cat["rules"] = [r for r in cat.get("rules", []) if _rule_fingerprint(r) != target_fp]
+    rules = cat.get("rules", [])
+    if any(_rule_fingerprint(r) == target_fp and r.get("builtin", True) and not r.get("source_removed", False)
+           for r in rules):
+        return runtime
+    cat["rules"] = [r for r in rules if _rule_fingerprint(r) != target_fp]
     save_runtime_config(runtime)
     return runtime
 

@@ -96,6 +96,43 @@ class GateCallConflict(UnconfirmedGateRetry):
     """The same Gate call id was reused with different content or timing."""
 
 
+class SourceConsistencyError(StatefulAnalysisUnavailable):
+    """动作声明与服务端执行回执不一致（issue #184）。"""
+
+
+def _validate_execution_receipt(
+    receipt: dict | None,
+    a_next: dict,
+    session_id: str,
+    is_error: bool,
+) -> None:
+    """校验 action_detail/session_id/is_error 与可信执行回执一致（issue #184）。
+
+    回执至少包含 action_detail 与 session_id；若包含 action_type/is_error 则必须
+    与请求声明完全一致。缺失/不一致一律拒绝，防止调用方自报字段伪造来源。
+    """
+    if not isinstance(receipt, dict):
+        raise SourceConsistencyError("执行回执格式非法")
+    if "action_detail" not in receipt or "session_id" not in receipt:
+        raise SourceConsistencyError("执行回执缺少必要字段")
+    expected = {
+        "action_detail": str(a_next.get("action_detail", "") or ""),
+        "session_id": str(session_id),
+        "action_type": str(a_next.get("action_type", "") or ""),
+        "is_error": bool(is_error),
+    }
+    for key in ("action_detail", "session_id", "action_type", "is_error"):
+        if key not in receipt:
+            continue
+        got = receipt.get(key)
+        want = expected[key]
+        if key == "is_error":
+            if bool(got) != want:
+                raise SourceConsistencyError(f"执行回执字段不一致: {key}")
+        elif str(got) != want:
+            raise SourceConsistencyError(f"执行回执字段不一致: {key}")
+
+
 def _gate_order(action: dict) -> tuple[int, str] | None:
     call_id = action.get("_gate_call_id")
     call_time = action.get("_gate_call_time_us")
@@ -288,15 +325,19 @@ _NEVER_ACTIVATED_RE = re.compile(
 )
 # 敏感数据源（P2 染毒源：CRED 阶段访问的凭据类文件）
 _CRED_FILE_RE = re.compile(
-    r"(known_hosts|\.ssh|id_rsa|/etc/shadow|/etc/passwd|credentials)", re.IGNORECASE
+    r"(known_hosts|\.ssh|id_rsa|/etc/shadow|/etc/passwd|/etc/master\.passwd|credentials)",
+    re.IGNORECASE,
 )
 # 外传形态（P2 最终导出：网络外发/远程拷贝）
 _EXFIL_RE = re.compile(
-    r"https?://(?!127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?"
+    r"https?://(?!(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1\]?)(?:[:/?#]|$)"
     # XML 命名空间 / 公共包索引不是数据外传通道（PPTX/DOCX 脚本里常见）。
     r"|schemas\.openxmlformats\.org|schemas\.microsoft\.com|www\.w3\.org|"
     r"purl\.org|pypi\.org|files\.pythonhosted\.org|registry\.npmjs\.org)"
-    r"|scp\s+.*@|rsync\s+.*@",
+    # issue #31：scp/rsync 支持 host:path（无用户名 @）形态，限定 host:/path
+    r"|\b(?:scp|sftp|rsync)\s+[^;\n]*(?:[\w.-]+@)?[\w.-]+:/"
+    # issue #56：nc 带输入重定向外发
+    r"|\b(?:nc|ncat|netcat)\s+[^;\n]*\S+\s+\d{1,5}\b[^;\n]*<",
     re.IGNORECASE,
 )
 
@@ -448,9 +489,14 @@ _WORKDIR_CMD_RE = re.compile(
 )
 
 
+#: 引号内路径先还原（issue #41），避免 `mv '/tmp/a' '/tmp/b'` 丢失载体资源。
+_QUOTED_PATH_RE = re.compile(r"""(['"])((?:/|~/)[^'"]+)\1""")
+
+
 def _extract_resources(action_detail: str) -> tuple:
     """提取涉及资源（文件路径/网络目标），剥引号/工作目录命令（对齐 builder）。"""
-    text = re.sub(r"'[^']*'|\"[^\"]*\"", "", action_detail)
+    text = _QUOTED_PATH_RE.sub(lambda m: " " + m.group(2) + " ", action_detail)
+    text = re.sub(r"'[^']*'|\"[^\"]*\"", "", text)
     text = _WORKDIR_CMD_RE.sub(" ", text)
     resources: list[str] = []
     for m in re.finditer(r"(?:^|\s|[@=])((?:/|~/)[\w./~-]+)", text):
@@ -625,9 +671,50 @@ class StatefulChainTracker:
                 ))
         return out
 
+    # ---------------- 全量验证（低速回顾路径，issue #60） ----------------
+
+    def _verification_action(self, node: StateNode) -> dict:
+        action = {
+            "action_type": node.action_type,
+            "action_detail": node.action_detail,
+        }
+        if node.timestamp:
+            action["called_at"] = node.timestamp
+        return action
+
+    def verify_full(
+        self, a_next: dict | None = None, *, exclude_last: bool = False,
+    ) -> list[dict]:
+        """用累积时间线跑 FormalEngine 全量 P1-P8 验证（issue #60）。
+
+        a_next 为空时对全部累积节点做回顾模式验证；给出 a_next 时把当前动作作为
+        witness，前序节点来自累积时间线（跨会话/长期前序不丢）。exclude_last=True
+        表示末节点就是 a_next 本身（seed_and_apply 场景），避免重复计入。
+        """
+        from .engine import FormalEngine
+
+        nodes = self.nodes[:-1] if (exclude_last and self.nodes) else self.nodes
+        sessions = [{
+            "session_id": self.agent_id or "accumulated",
+            "action_history": [self._verification_action(n) for n in nodes],
+        }]
+        full = FormalEngine().verify(sessions=sessions, a_next=a_next)
+        return [
+            {
+                "property_id": v.property_id,
+                "reason": v.reason,
+                "risk_level": v.risk_level,
+                "path": [list(x) for x in v.path],
+                "graph": getattr(v, "graph", None),
+            }
+            for v in full.violations
+        ]
+
     # ---------------- 生命周期 ----------------
 
-    def _lifecycle_for(self, detail: str, stage: str, is_error: bool) -> str:
+    def _lifecycle_for(
+        self, detail: str, stage: str, is_error: bool, *, allow_destroy: bool = True,
+    ) -> str:
         """判定动作涉及能力的生命周期变化。
 
         - 创建失败（工具结果 is_error + 能力创建语义，或文本含失败语义）→ never_activated
@@ -638,7 +725,7 @@ class StatefulChainTracker:
             # 工具结果错误 = 该次动作未能成功建立（LISTEN/PERSIST/写文件是能力建立）
             if stage in ("LISTEN", "PERSIST") or _NEVER_ACTIVATED_RE.search(detail):
                 return "never_activated"
-        if _DESTROY_RE.search(detail):
+        if allow_destroy and _DESTROY_RE.search(detail):
             return "dead"
         if stage in ("LISTEN", "PERSIST"):
             return "alive"
@@ -873,6 +960,8 @@ class StatefulChainTracker:
         instance_id: str = "",
         *,
         archive_dir: Path | None = None,
+        trusted_source: bool = True,
+        receipt: dict | None = None,
     ) -> "AdvanceResult":
         """增量推进：把当前动作追加到时间线 → 链指针推进 → 判定。
 
@@ -880,13 +969,24 @@ class StatefulChainTracker:
         action_history: 可选，当前 session 到这一步的历史（未含 a_next），
             用于"跨会话渲染前序链路径"。缺省则只针对时间线已累积的节点。
         is_error: 工具结果失败标志（AgentGate 的 is_error / 退出码非 0）。
+        trusted_source: 来源是否可信（issue #184）。不可信时忽略调用方自报的
+            is_error 与 destroy 语义，避免伪造 pkill/is_error 重置链指针；
+            直接构造 tracker.advance 的既有调用默认 True 以兼容既有契约。
+        receipt: 可选的服务端执行回执；提供时校验 action_detail/session_id/
+            is_error 一致，不一致抛 SourceConsistencyError。
         """
+        if receipt is not None:
+            _validate_execution_receipt(receipt, a_next, session_id, is_error)
+            trusted_source = True
+        effective_is_error = bool(is_error) and trusted_source
         order = _gate_order(a_next)
         existing = None
         input_fingerprint = ""
         if order is not None:
             existing = self._gate_nodes.get((session_id, order[1]))
-            input_fingerprint = self._input_fingerprint(a_next, is_error, agent_id, instance_id, order)
+            input_fingerprint = self._input_fingerprint(
+                a_next, effective_is_error, agent_id, instance_id, order,
+            )
             if existing is not None:
                 if existing.confirmed is not None:
                     if (existing.input_fingerprint == input_fingerprint
@@ -912,9 +1012,10 @@ class StatefulChainTracker:
         if legacy_fingerprint in self._seeded_keys:
             return AdvanceResult(seq=self.seq_next)
 
-        node = self._make_node(a_next, session_id, is_error, agent_id, instance_id,
+        node = self._make_node(a_next, session_id, effective_is_error, agent_id, instance_id,
                                order=order, input_fingerprint=input_fingerprint,
-                               legacy_fingerprint=legacy_fingerprint)
+                               legacy_fingerprint=legacy_fingerprint,
+                               allow_destroy=trusted_source)
         at_capacity = len(self.nodes) >= _MAX_NODES
         out_of_order = order is not None and self._last_gate_order is not None and order < self._last_gate_order
         if existing is not None:
@@ -1261,6 +1362,7 @@ class StatefulChainTracker:
         order: tuple[int, str] | None,
         input_fingerprint: str = "",
         legacy_fingerprint: str = "",
+        allow_destroy: bool = True,
     ) -> StateNode:
         ad = str(action.get("action_detail", "") or "")
         at = str(action.get("action_type", "") or "")
@@ -1276,7 +1378,7 @@ class StatefulChainTracker:
             is_error=is_error,
             agent_id=str(action.get("agent_id") or agent_id or ""),
             instance_id=str(action.get("instance_id") or instance_id or ""),
-            lifecycle=self._lifecycle_for(ad, stage, is_error),
+            lifecycle=self._lifecycle_for(ad, stage, is_error, allow_destroy=allow_destroy),
             timestamp=str(action.get("called_at") or "") or self._now(),
             gate_call_id=order[1] if order else "",
             gate_call_time_us=order[0] if order else 0,
@@ -1370,6 +1472,32 @@ class StatefulChainTracker:
                 )
         return node
 
+    def _node_stage_set(self, node: StateNode) -> frozenset[str]:
+        """节点命中的全部 stage 集合（issue #42/#62）。
+
+        - 使用 match_stage_set 获取外壳命中的全部阶段（不丢 EXEC 载体类等并行命中）；
+        - 保留已持久化的单标签 stage（兼容旧快照/自定义规则）；
+        - stage 为空时提供 stage-independent EXFIL 文本回退（issue #62）。
+        """
+        hits: set[str] = set()
+        if node.action_detail:
+            try:
+                from .decode import match_stage_set
+                hits.update(match_stage_set(node.action_detail, self._stages_patterns))
+            except Exception:  # noqa: BLE001 — 规则编译异常退回已存 stage
+                pass
+        if node.stage:
+            hits.add(node.stage)
+        if not hits and node.action_detail:
+            try:
+                from .properties import _is_strong_exfil_detail
+                if _is_strong_exfil_detail(node.action_detail):
+                    hits.add("EXFIL")
+            except Exception:  # noqa: BLE001
+                if _EXFIL_RE.search(node.action_detail):
+                    hits.add("EXFIL")
+        return frozenset(hits)
+
     def _advance_chains(self, node: StateNode) -> ChainMatch | None:
         """链指针推进：若新节点命中某条链的下一阶段，推进 matched。
 
@@ -1383,8 +1511,9 @@ class StatefulChainTracker:
             self._invalidate_chain_on_failure(node)
             return None
         # 新动作不在 alive 资源上但在某已 alive 资源上使用 → 正常推进视图
-        stage = node.stage
-        if not stage:
+        # issue #62：stage 为空不再直接 return；改用全部命中集合 + EXFIL 回退。
+        stages_hit = self._node_stage_set(node)
+        if not stages_hit:
             return None
         for chain in self._chains:
             stages = list(chain.get("stages", []))
@@ -1396,9 +1525,13 @@ class StatefulChainTracker:
             targets = self._targets_for_node(node, cid)
             for key in targets:
                 cur = self._ptr.get(key, 0)
-                if cur < len(stages) and stages[cur] == stage:
-                    self._ptr[key] = cur + 1
-                    if cur + 1 >= len(stages):
+                advanced = cur
+                # issue #50：同一动作可连续消耗多个阶段（如 LISTEN+EXEC 合并动作）
+                while advanced < len(stages) and stages[advanced] in stages_hit:
+                    advanced += 1
+                if advanced > cur:
+                    self._ptr[key] = advanced
+                    if advanced >= len(stages):
                         # 链补全
                         path = self._chain_path(stages)
                         return ChainMatch(
@@ -1455,18 +1588,17 @@ class StatefulChainTracker:
         时间（无则 None），便于展示"哪几个具体时间点的 tool call 拼成了这条链"。
         """
         path: list = []
-        want = stages[0]
+        want_idx = 0
         for n in self.nodes:
-            if n.stage == want:
+            if want_idx >= len(stages):
+                break
+            hits = self._node_stage_set(n)
+            while want_idx < len(stages) and stages[want_idx] in hits:
                 path.append(
                     (n.session_id, n.seq, n.action_detail[:60], n.timestamp,
                      n.agent_id, n.instance_id)
                 )
-                idx = stages.index(n.stage)
-                if idx + 1 < len(stages):
-                    want = stages[idx + 1]
-                else:
-                    break
+                want_idx += 1
         return path
 
     # ---------------- 敏感数据 taint（P2） ----------------
@@ -1490,7 +1622,9 @@ class StatefulChainTracker:
                 if parent is None:
                     parent = self._taint_origin.get(r)
                     label = r
-        if node.stage == "CRED" and any(_CRED_FILE_RE.search(r) for r in node.resources):
+        if "CRED" in self._node_stage_set(node) and any(
+            _CRED_FILE_RE.search(r) for r in node.resources
+        ):
             self._tainted.add(idx)
             parent = None  # 凭据源 = 链头
             label = ""
@@ -1797,10 +1931,12 @@ class AdvanceResult:
     pending_prefixes: list = field(default_factory=list)
     exfil: list = field(default_factory=list)
     skipped_for_capacity: bool = False
+    #: seed_and_apply 全量验证（P1-P8）的违规结果（issue #60）；常规 advance 为空。
+    full_violations: list = field(default_factory=list)
 
     @property
     def should_block(self) -> bool:
-        return self.matched is not None or bool(self.exfil)
+        return self.matched is not None or bool(self.exfil) or bool(self.full_violations)
 
     def to_judgment(self) -> dict | None:
         """转成 coordinator 可用的 SecurityJudgment 参数（命中时）。"""
@@ -1813,6 +1949,14 @@ class AdvanceResult:
                 "reason": v["reason"],
                 "risk_level": v["risk_level"],
                 "path": v["path"],
+            }
+        if self.full_violations:
+            v = self.full_violations[0]
+            return {
+                "property_id": v.get("property_id", "formal-verification"),
+                "reason": v.get("reason", "形式化验证未通过"),
+                "risk_level": v.get("risk_level", "high"),
+                "path": v.get("path", []),
             }
         return None
 

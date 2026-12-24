@@ -209,6 +209,9 @@ async def analyze(
     if not _ok:
         logger.warning("拒绝身份不匹配的请求: principal={} claimed={}", _principal, input_data.agent_type)
         raise HTTPException(status_code=403, detail=_who)
+    # 仅逐 agent token 绑定一致的请求可触发 agent 专属安全动作白名单；全局
+    # token / 未绑定请求自报 agent_type 不能绕过 L2/L3。
+    _allow_agent_safe_actions = sp.agent_safe_actions_trusted(_principal, input_data.agent_type)
 
     # 1. Register agent & session in SQLite.
     #
@@ -230,6 +233,31 @@ async def analyze(
         hostname=hostname,
         agent_version=input_data.agent_version,
     )
+    # 会话所有权校验：已存在的 session 归属其他 agent 时拒绝复用，防止 agent B
+    # 向 agent A 的会话注入 tool_call 或覆盖其 user_prompt/cwd/os_type。
+    _existing_session = repo.get_session(input_data.session_id)
+    if _existing_session:
+        _owner_type = str(_existing_session.get("agent_type") or "").strip().lower()
+        if _owner_type and _owner_type != (input_data.agent_type or "").strip().lower():
+            logger.warning(
+                "拒绝跨 agent 会话复用: session={} owner={} caller={}",
+                input_data.session_id, _owner_type, input_data.agent_type,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="该会话不属于当前 agent，拒绝跨 agent 复用 session_id",
+            )
+        _owner_id = str(_existing_session.get("agent_id") or "")
+        if _owner_id and _owner_id != agent_id:
+            # 同 agent_type 但不同主机：不覆盖原有会话归属/元数据，拒绝写入。
+            logger.warning(
+                "拒绝跨主机 agent 复用会话: session={} owner_id={} caller_id={}",
+                input_data.session_id, _owner_id, agent_id,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="该会话不属于当前 agent 实例，拒绝跨主机复用 session_id",
+            )
     repo.get_or_create_session(
         session_id=input_data.session_id,
         agent_id=agent_id,
@@ -247,7 +275,9 @@ async def analyze(
         context = await collect_async(hostname_cache)
 
     # 3. Normalize to AgentMoss format (includes DB action_history lookup)
-    moss_request = await normalizer.normalize(input_data, context)
+    moss_request = await normalizer.normalize(
+        input_data, context, allow_agent_safe_actions=_allow_agent_safe_actions,
+    )
 
     # 4. Call AgentMoss
     #
@@ -365,18 +395,15 @@ async def get_session_traces(
         )
 
     session = repo.get_session(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
-
     # 逐 agent token：只能读**自己 agent** 的会话。
-    # 此前 check_token 对全局和 agent token 一视同仁 → agent A 能读 agent B 的
-    # 全部命令原文和用户 prompt（跨 agent 数据泄露）。
+    # 无权访问与不存在统一返回 404 + 相同 detail，避免 403/404 差异造成
+    # 跨 agent 会话存在性侧信道（session existence oracle）。
     _bound = sp.bound_agent_of(getattr(request.state, "principal", "") or "")
+    _not_found = HTTPException(status_code=404, detail="Session not found")
+    if not session:
+        raise _not_found
     if _bound and (session.get("agent_type") or "").lower() != _bound.lower():
-        raise HTTPException(
-            status_code=403,
-            detail="该会话不属于当前凭证绑定的 agent",
-        )
+        raise _not_found
 
     traces_raw = repo.get_session_traces(session_id)
     traces = [ToolCallRecord(**t) for t in traces_raw]
@@ -413,6 +440,19 @@ async def query_tool_calls(
     不一致会让同一个客户端在不同实现上表现不同。
     """
     limit = min(limit, 500)
+    # 按 session_id 查询同样接入跨会话扫描检测（与 traces/sessionlog 共用策略）；
+    # 否则逐个枚举 session_id 可绕过批量访问阈值。
+    if session_id:
+        _principal = getattr(request.state, "principal", "") or (
+            "ip:" + (getattr(request.client, "host", "") or "-")
+        )
+        _n, _hit = sp.note_session_access(_principal, session_id)
+        if _hit:
+            if sp.session_sweep_action() == "deny":
+                raise HTTPException(status_code=429, detail="会话访问过于集中，疑似批量扫描")
+            logger.warning(
+                "⚠️ 疑似跨会话扫描: key=%s 窗口内访问了 %d 个不同 session", _principal, _n,
+            )
     # 逐 agent token：忽略调用方传的 agent_id，强制按凭证绑定的 agent_type
     # 过滤 —— 否则 agent A 能按 session_id/agent_id 枚举 agent B 的全部记录。
     _bound = sp.bound_agent_of(getattr(request.state, "principal", "") or "")
@@ -466,7 +506,27 @@ async def get_agents(request: Request, repo=Depends(get_repo)):
     逐 agent token 只能看到自己的那一条；全局 token 看全部。
     """
     _bound = sp.bound_agent_of(getattr(request.state, "principal", "") or "")
-    return repo.get_agents_list(_bound or None)
+    rows = repo.get_agents_list(_bound or None)
+    if not _bound:
+        return rows
+    # 逐 agent token 只绑定到 agent_type，不能暴露同类型其他主机的 hostname
+    # （#225）：按 agent_type 聚合为一条并隐藏 hostname/版本明细。
+    agg: dict[str, dict] = {}
+    for row in rows:
+        key = str(row.get("agent_type") or "")
+        item = agg.setdefault(key, {
+            "agent_type": key,
+            "hostname": "",
+            "version": "",
+            "session_count": 0,
+            "call_count": 0,
+        })
+        item["session_count"] += int(row.get("session_count") or 0)
+        item["call_count"] += int(row.get("call_count") or 0)
+        version = str(row.get("version") or "")
+        if version and not item["version"]:
+            item["version"] = version
+    return list(agg.values())
 
 
 @router.get("/timeline")

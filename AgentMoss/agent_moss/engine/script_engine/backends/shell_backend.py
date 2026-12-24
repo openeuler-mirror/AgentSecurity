@@ -390,12 +390,21 @@ def parse_if(
 
     start = m.start()
     then_body_start = m.end()
-    # then 到 else / elif / fi
-    fi_pos = content.find("fi", then_body_start)
-    if fi_pos == -1:
+    # issue #87/#150：else/fi 必须在屏蔽引号/注释后的语法文本上定位，避免
+    # `echo "else"` 等字面量误截断 then 分支；无法安全解析时返回 None（fail-closed 全文本）。
+    try:
+        syntax_content = "\n".join(case_syntax_lines(content))
+    except Exception:
         return None
+    if "\0" in syntax_content or len(syntax_content) != len(content):
+        return None
+    fi_m = re.search(r"\bfi\b", syntax_content[then_body_start:])
+    if not fi_m:
+        return None
+    fi_pos = then_body_start + fi_m.start()
     segment = content[then_body_start:fi_pos]
-    else_m = re.search(r"\belse\b", segment)
+    segment_syntax = syntax_content[then_body_start:fi_pos]
+    else_m = re.search(r"\belse\b", segment_syntax)
     if truth:
         chosen = segment if not else_m else segment[: else_m.start()]
     else:

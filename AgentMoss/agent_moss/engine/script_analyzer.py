@@ -220,7 +220,7 @@ def analyze_script_content(
         ScriptAnalysisResult: 分析结果
     """
     # 只处理 bash 类型的动作
-    if action_type.lower() != "bash":
+    if action_type.lower() not in ("bash", "executebash", "terminal-executebash"):
         return ScriptAnalysisResult()
 
     # 提取脚本路径

@@ -76,6 +76,9 @@ class ActRailReporter:
 
         try:
             path = Path(self._storage_path)
+            if path.is_symlink():
+                logger.warning("AcTrail storage path is a symlink, refusing: %s", self._storage_path)
+                return None
             if not path.exists():
                 logger.debug("AcTrail storage not found: %s", self._storage_path)
                 return None
@@ -228,6 +231,27 @@ class ActRailReporter:
             self._conn = None
 
 
+def _actrail_config_from_yaml() -> dict:
+    """读取部署配置 yaml 中的 actrail 段（issue #227）。"""
+    candidates = []
+    cfg = os.environ.get("AGENT_MOSS_CONFIG_PATH", "").strip()
+    if cfg:
+        candidates.append(Path(cfg))
+    candidates.append(Path(__file__).resolve().parents[2] / "config" / "agent_moss.yaml")
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            import yaml  # type: ignore
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            section = data.get("actrail") if isinstance(data, dict) else None
+            if isinstance(section, dict):
+                return section
+        except Exception:
+            continue
+    return {}
+
+
 def _get_reporter() -> Optional[ActRailReporter]:
     """Get or create the singleton reporter instance."""
     global _reporter
@@ -235,12 +259,19 @@ def _get_reporter() -> Optional[ActRailReporter]:
     if _reporter is not None:
         return _reporter
 
+    yaml_cfg = _actrail_config_from_yaml()
     enabled = os.environ.get("ACTRAIL_ENABLED", "").strip()
+    if not enabled:
+        enabled = "1" if yaml_cfg.get("enabled") is True else ""
     if enabled not in ("1", "true", "yes"):
         return None
 
-    storage_path = os.environ.get("ACTRAIL_STORAGE_PATH", DEFAULT_STORAGE_PATH)
-    timeout_ms = int(os.environ.get("ACTRAIL_TIMEOUT_MS", str(DEFAULT_TIMEOUT_MS)))
+    storage_path = os.environ.get(
+        "ACTRAIL_STORAGE_PATH", str(yaml_cfg.get("storage_path") or DEFAULT_STORAGE_PATH)
+    )
+    timeout_ms = int(os.environ.get(
+        "ACTRAIL_TIMEOUT_MS", str(yaml_cfg.get("timeout_ms") or DEFAULT_TIMEOUT_MS)
+    ))
 
     with _reporter_lock:
         if _reporter is None:
