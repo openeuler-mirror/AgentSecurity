@@ -27,7 +27,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_moss.profiles import get_profile
+from agent_moss import rules_loader
+from agent_moss.profiles import clear_profile_cache, get_profile
 from agent_moss.rules_loader import TRAITS_FIELDS, load_platform_traits
 
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "platform_traits_golden.json"
@@ -86,6 +87,107 @@ def test_loader_resolves_inherits(golden, field):
 def test_unknown_platform_falls_back_to_linux(golden, name):
     """未知平台 / 空名 → 回落 linux（绝不返回半截数据）。"""
     assert load_platform_traits(name)["read_only_commands"] == golden["linux"]["read_only_commands"]
+
+
+def test_inherits_cycle_falls_back_to_linux(tmp_path, monkeypatch, golden):
+    """inherits 成环必须按文档回落 linux，不能返回 None 拖垮 Profile 读取。"""
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    data = {
+        "linux": golden["linux"],
+        "windows": golden["windows"],
+        "macos": {"inherits": "harmony"},
+        "harmony": {"inherits": "macos"},
+    }
+    (rules_dir / "platform_traits.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    monkeypatch.setenv("AGENT_MOSS_RULES_ROOT", str(tmp_path))
+    rules_loader._JSON_CACHE.clear()
+
+    traits = load_platform_traits("macos")
+    assert isinstance(traits, dict)
+    assert _norm(traits["read_only_commands"]) == _norm(golden["linux"]["read_only_commands"])
+
+    clear_profile_cache()
+    try:
+        profile = get_profile("macos")
+        assert set(profile.read_only_commands) == set(golden["linux"]["read_only_commands"])
+    finally:
+        clear_profile_cache()
+
+
+def test_inherits_cycle_involving_linux_returns_empty_dict(tmp_path, monkeypatch, golden):
+    """连 linux 自身也在成环里时无可用兜底，返回空 dict 而不是 None。"""
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    data = {
+        "linux": {**golden["linux"], "inherits": "windows"},
+        "windows": {**golden["windows"], "inherits": "linux"},
+        "macos": {"inherits": "linux"},
+        "harmony": {"inherits": "linux"},
+    }
+    (rules_dir / "platform_traits.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    monkeypatch.setenv("AGENT_MOSS_RULES_ROOT", str(tmp_path))
+    rules_loader._JSON_CACHE.clear()
+
+    assert load_platform_traits("linux") == {}
+
+
+def test_self_inherits_is_treated_as_cycle(tmp_path, monkeypatch, golden):
+    """自继承也是成环：linux 自身自继承返回 {}，不是返回自身字段或半截字段。"""
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    data = {
+        "linux": {**golden["linux"], "inherits": "linux"},
+        "windows": golden["windows"],
+        "macos": {"inherits": "macos", "read_only_commands": ["only-this"]},
+        "harmony": {"inherits": "linux"},
+    }
+    (rules_dir / "platform_traits.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    monkeypatch.setenv("AGENT_MOSS_RULES_ROOT", str(tmp_path))
+    rules_loader._JSON_CACHE.clear()
+
+    assert load_platform_traits("macos") == {}
+    assert load_platform_traits("linux") == {}
+    assert load_platform_traits("harmony") == {}
+
+
+def test_self_inherits_macos_falls_back_to_linux(tmp_path, monkeypatch, golden):
+    """macos 自继承时按成环回落 linux，不能返回只含部分字段的半截数据。"""
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    data = {
+        "linux": golden["linux"],
+        "windows": golden["windows"],
+        "macos": {"inherits": "macos", "read_only_commands": ["only-this"]},
+        "harmony": {"inherits": "linux"},
+    }
+    (rules_dir / "platform_traits.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    monkeypatch.setenv("AGENT_MOSS_RULES_ROOT", str(tmp_path))
+    rules_loader._JSON_CACHE.clear()
+
+    traits = load_platform_traits("macos")
+    assert isinstance(traits, dict)
+    assert _norm(traits["read_only_commands"]) == _norm(golden["linux"]["read_only_commands"])
+    assert traits["read_only_commands"] != ["only-this"]
+
+
+def test_non_object_platform_traits_returns_empty_dict(tmp_path, monkeypatch):
+    """顶层是合法 JSON 但非对象（如数组/字符串）也按损坏处理返回 {}，不能崩。"""
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "platform_traits.json").write_text("[1]", encoding="utf-8")
+    monkeypatch.setenv("AGENT_MOSS_RULES_ROOT", str(tmp_path))
+    rules_loader._JSON_CACHE.clear()
+
+    assert load_platform_traits("linux") == {}
 
 
 def test_safe_commands_is_derived():
