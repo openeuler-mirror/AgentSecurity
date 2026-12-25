@@ -32,6 +32,11 @@ pub struct Audit<'a> {
     pub path: &'a str,
     pub status: u16,
     pub decision: &'a str,
+    pub sandbox_user: &'a str,
+    pub sandbox_runtime: &'a str,
+    pub sandbox_environment: &'a str,
+    pub identity_source: &'a str,
+    pub reason: &'a str,
 }
 
 pub fn audit(a: &Audit<'_>) {
@@ -100,7 +105,8 @@ fn format_line(a: &Audit<'_>) -> String {
         .unwrap_or(0);
     format!(
         "audit ts={ts} ingress={} protocol={} user_id={} user_name={} name={} fake_cred={} host={} \
-         method={} path={} status={} decision={}",
+         method={} path={} status={} decision={} sandbox_user={} sandbox_runtime={} \
+         sandbox_environment={} identity_source={} reason={}",
         encode(a.ingress),
         encode(a.protocol),
         encode(a.user_id),
@@ -111,7 +117,12 @@ fn format_line(a: &Audit<'_>) -> String {
         encode(a.method),
         encode(a.path),
         a.status,
-        encode(a.decision)
+        encode(a.decision),
+        encode(a.sandbox_user),
+        encode(a.sandbox_runtime),
+        encode(a.sandbox_environment),
+        encode(a.identity_source),
+        encode(a.reason),
     )
 }
 

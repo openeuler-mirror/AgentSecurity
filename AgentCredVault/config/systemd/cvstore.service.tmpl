@@ -30,13 +30,8 @@ TimeoutStopSec=15s
 RuntimeDirectory=__RUN_NAME__
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=__DATA__
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Do not sandbox this service: trust-bootstrap reads the host-local
+# /root/.agentos/deploy/config.yaml before cvstore starts.
 
 [Install]
 WantedBy=multi-user.target

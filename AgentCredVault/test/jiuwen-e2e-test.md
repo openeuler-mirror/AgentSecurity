@@ -580,6 +580,62 @@ jiuwenbox sandbox rm e2e-bwrap
    - cached mapping 不会继续错误命中。
 4. 清理测试凭据后确认两个节点列表为空。
 
+### 5.7 场景七：数据面用户隔离
+
+配置开关只有 `/etc/credsvault/cvproxyd.json` 中的单个布尔字段：
+
+```json
+{
+  "user_isolation": true
+}
+```
+
+默认/未配置为 `false`，保持旧行为；设为 `true` 时启用本地身份解析与 fakecred 归属校验，并重启 `cvproxyd`。
+
+#### 验证步骤
+
+1. **关闭隔离回归**
+   - `user_isolation=false`；
+   - 保持原有 fakecred 替换、`allowed_hosts` 和跨节点同步行为。
+2. **开启隔离**
+   - 准备两个测试用户（例如 `<user-a>`、`<user-b>`）及各自的 fakecred；
+   - 在 node1、node2 分别创建 Agent 沙箱和工具沙箱；
+   - 用户 A 的 Agent/工具沙箱访问授权 host 使用 A 的 fakecred，应正常替换为 A 的 real_cred；
+   - 用户 A 的沙箱使用用户 B 的 fakecred 访问同一授权 host，应返回 403，不能发生上游请求，审计记录：
+     ```text
+     decision=reject
+     reason=sandbox_user_mismatch
+     sandbox_user=<user-a>
+     user_name=<user-b>
+     ```
+3. **无 fakecred / 未知身份**
+   - 没有 fakecred 的普通 HTTP/HTTPS 请求保持 passthrough；
+   - peer IP 无法解析为已知沙箱时，带 fakecred 的请求在开启隔离后应被拒绝，审计记录 `reason=identity_unknown`。
+4. **允许域名组合**
+   - 用户一致但 host 不在 `allowed_hosts` 时，不替换 real_cred；
+   - 用户不一致时优先拒绝。
+5. **审计字段**
+   - 检查 `audit.log` / journal 中出现：
+     ```text
+     sandbox_user=...
+     sandbox_runtime=supervisor|runsc
+     sandbox_environment=...
+     identity_source=jiuwenbox-api|jiuwenbox-file|sandboxd-bundle|unknown|disabled
+     reason=...
+     ```
+   - 确认日志中不出现 real_cred。
+6. **生命周期与缓存**
+   - 删除沙箱后等待缓存刷新，IP 不再命中旧身份；
+   - 重启 `cvproxyd` 后重新加载本地身份；
+   - Agent 沙箱与工具沙箱不在同一节点时，两节点分别验证本地解析。
+
+#### 预期结果
+
+- 开启隔离后，只有用户本人沙箱可以使用其 fakecred；
+- 跨用户 fakecred、未知身份 fakecred 均被拒绝且不替换 real_cred；
+- 关闭隔离时行为与升级前一致；
+- 双节点 Agent/工具沙箱场景均能正确识别用户并记录审计字段。
+
 ## 6. 验收标准与证据采集
 
 每个测试场景结束时至少收集：
@@ -721,6 +777,7 @@ curl -s --unix-socket /run/credsvault/mgmt.sock \
 
 - [ ] `cvstore` / `cvproxyd` systemd unit 正常生成与启动；
 - [ ] CredVault unit 模板中的占位符（如 `__PYTHON__`、`__EXEC__`、`__CONFIG__` 等）均被正确渲染；
+- [ ] CredVault systemd unit 未启用阻止读取本地状态（如 `/root/.jiuwenbox`、`/var/lib/agentos-sandboxd`、`/root/.agentos`）的沙箱限制（`ProtectHome`、`ProtectSystem=strict` 等）；
 - [ ] `node-ca.pem` 身份协商和 handover 正常；
 - [ ] `CREDSVAULT_BWRAP` / `CREDSVAULT_GVISOR` 规则名称和跳转目标未变化；
 - [ ] `cvctl` 与 `cvproxyd` management socket API 兼容；
@@ -728,7 +785,7 @@ curl -s --unix-socket /run/credsvault/mgmt.sock \
 - [ ] Agent/tool 沙箱 fakecred 替换与透传行为正常；
 - [ ] 跨节点新增/修改/删除同步正常；
 - [ ] ADX `/api/instances` 字段（`sandbox_ip`、`node_ip`、`runtime_class`、`id`）可用；
-- [ ] jiuwenbox `/api/v1/sandboxes`、`/api/v1/policies/{id}` 字段可用；
+- [ ] jiuwenbox `/api/v1/sandboxes` 字段与本地 `/root/.jiuwenbox/policies/*_sandbox_policy.yaml` 文件可用；
 - [ ] sandboxd OCI bundle annotation（`sandbox.akernel.dev/resource-interface`、`adx.environment_id`）和路径可用；
 - [ ] A2X Registry `/api/instances` 字段可用；
 - [ ] 多用户、多节点调度和 `sandbox_ip -> user` 查询正常；

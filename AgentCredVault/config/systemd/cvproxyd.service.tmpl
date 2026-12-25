@@ -24,12 +24,8 @@ RuntimeDirectoryPreserve=yes
 LogsDirectory=credsvault
 LogsDirectoryMode=0700
 LimitNOFILE=65536
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/log/credsvault
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Do not sandbox this service: user-isolation lookups must read host-local
+# /root/.jiuwenbox and /var/lib/agentos-sandboxd state.
 
 [Install]
 WantedBy=multi-user.target
