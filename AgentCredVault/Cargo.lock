@@ -269,6 +269,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

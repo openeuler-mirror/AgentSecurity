@@ -20,8 +20,7 @@ mod jiuwenbox;
 mod sandboxd;
 
 pub const DEFAULT_JIUWENBOX_SOCKET: &str = "/run/jiuwenbox/jiuwenbox.sock";
-pub const DEFAULT_JIUWENBOX_STATE_DIR: &str = "/root/.jiuwenbox/sandboxes";
-pub const DEFAULT_JIUWENBOX_POLICY_DIR: &str = "/root/.jiuwenbox/policies";
+pub const DEFAULT_JIUWENBOX_WORKERS_DIR: &str = "/root/.jiuwenbox/workers";
 pub const DEFAULT_SANDBOXD_CONTAINERS_ROOT: &str = "/var/lib/agentos-sandboxd/root/containers";
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -146,8 +145,7 @@ fn insert_candidate(
 
 pub struct IdentityResolver {
     socket_path: PathBuf,
-    state_dir: PathBuf,
-    policy_dir: PathBuf,
+    workers_dir: PathBuf,
     sandboxd_root: PathBuf,
     cache: RwLock<HashMap<IpAddr, CachedIdentity>>,
     ttl: Duration,
@@ -157,8 +155,7 @@ impl IdentityResolver {
     pub fn new_default() -> Self {
         Self::with_paths(
             PathBuf::from(DEFAULT_JIUWENBOX_SOCKET),
-            PathBuf::from(DEFAULT_JIUWENBOX_STATE_DIR),
-            PathBuf::from(DEFAULT_JIUWENBOX_POLICY_DIR),
+            PathBuf::from(DEFAULT_JIUWENBOX_WORKERS_DIR),
             PathBuf::from(DEFAULT_SANDBOXD_CONTAINERS_ROOT),
             CACHE_TTL,
         )
@@ -166,15 +163,13 @@ impl IdentityResolver {
 
     pub(crate) fn with_paths(
         socket_path: PathBuf,
-        state_dir: PathBuf,
-        policy_dir: PathBuf,
+        workers_dir: PathBuf,
         sandboxd_root: PathBuf,
         ttl: Duration,
     ) -> Self {
         Self {
             socket_path,
-            state_dir,
-            policy_dir,
+            workers_dir,
             sandboxd_root,
             cache: RwLock::new(HashMap::new()),
             ttl,
@@ -185,8 +180,7 @@ impl IdentityResolver {
         let mut next: HashMap<IpAddr, CandidateIdentity> = HashMap::new();
         let mut ambiguous: HashSet<IpAddr> = HashSet::new();
 
-        let jwb_result =
-            jiuwenbox::load_identities(&self.socket_path, &self.state_dir, &self.policy_dir).await;
+        let jwb_result = jiuwenbox::load_identities(&self.socket_path, &self.workers_dir).await;
         let mut jwb_ok = false;
         match jwb_result {
             Ok(items) => {
@@ -388,37 +382,203 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn make_workers(root: &Path, count: usize) -> PathBuf {
+        let workers = root.join("workers");
+        for index in 0..count {
+            fs::create_dir_all(workers.join(index.to_string()).join("policies")).unwrap();
+        }
+        workers
+    }
+
+    fn write_worker_state(workers: &Path, worker_index: usize, sandbox_id: &str, ip: &str) {
+        write_file(
+            &workers
+                .join(worker_index.to_string())
+                .join("sandboxes")
+                .join(format!("{sandbox_id}.json")),
+            &format!(r#"{{"ip_address":"{ip}"}}"#),
+        );
+    }
+
+    fn write_worker_policy(workers: &Path, worker_index: usize, sandbox_id: &str, user: &str) {
+        write_file(
+            &workers
+                .join(worker_index.to_string())
+                .join("policies")
+                .join(format!("{sandbox_id}_sandbox_policy.yaml")),
+            &format!("environment:\n  JIUWENSWARM_USER_DIRECTORY: /home/agentos/users/{user}\n"),
+        );
+    }
+
+    #[test]
+    fn worker_index_matches_jiuwenbox_routing() {
+        assert_eq!(
+            jiuwenbox::worker_index_for_sandbox_id("adx-9e5e0368a7154e58ea14c12ecd97", 16),
+            Some(4)
+        );
+        assert_eq!(
+            jiuwenbox::worker_index_for_sandbox_id("adx-ff813b8a58c33564a87a4805f6f4", 16),
+            Some(11)
+        );
+        assert_eq!(
+            jiuwenbox::worker_index_for_sandbox_id("w3-custom-id", 16),
+            Some(3)
+        );
+        assert_eq!(
+            jiuwenbox::worker_index_for_sandbox_id("adx-anything", 1),
+            Some(0)
+        );
+        assert_eq!(
+            jiuwenbox::worker_index_for_sandbox_id("adx-anything", 0),
+            None
+        );
+    }
+
     #[tokio::test]
-    async fn resolver_falls_back_to_local_state_when_socket_is_missing() {
+    async fn resolver_ignores_legacy_root_policy_layout() {
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-legacy-ignored-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        // Legacy layout only; current code must not read it.
+        write_file(
+            &root.join("sandboxes").join(format!("{id}.json")),
+            r#"{"ip_address":"100.64.1.1"}"#,
+        );
+        write_file(
+            &root
+                .join("policies")
+                .join(format!("{id}_sandbox_policy.yaml")),
+            "environment:\n  JIUWENSWARM_USER_DIRECTORY: /home/agentos/users/legacy\n",
+        );
+        let resolver = IdentityResolver::with_paths(
+            root.join("missing.sock"),
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        );
+        resolver.refresh().await.unwrap();
+        assert!(resolver
+            .lookup("100.64.1.1".parse::<IpAddr>().unwrap())
+            .is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_falls_back_to_worker_state_when_socket_is_missing() {
         let root = std::env::temp_dir().join(format!(
             "credvault-identity-state-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        let state_dir = root.join("sandboxes");
-        let policy_dir = root.join("policies");
-        write_file(
-            &state_dir.join("sb-1.json"),
-            r#"{"ip_address":"100.64.1.2"}"#,
-        );
-        write_file(
-            &policy_dir.join("sb-1_sandbox_policy.yaml"),
-            "environment:\n  JIUWENSWARM_USER_DIRECTORY: /run/afs/imports/node-x/users/carol\n",
-        );
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        // sha256(id)[:8] % 4 == 0 for this id.
+        write_worker_state(&workers, 0, id, "100.64.1.2");
+        write_worker_policy(&workers, 0, id, "carol");
         let resolver = IdentityResolver::with_paths(
             root.join("missing.sock"),
-            state_dir,
-            policy_dir,
+            workers,
             root.join("containers"),
             Duration::from_secs(15),
         );
         resolver.refresh().await.unwrap();
         let identity = resolver
             .lookup("100.64.1.2".parse::<IpAddr>().unwrap())
-            .expect("identity from state fallback");
+            .expect("identity from worker state fallback");
         assert_eq!(identity.user_name, "carol");
         assert_eq!(identity.runtime, SandboxRuntime::Supervisor);
         assert_eq!(identity.source, IdentitySource::JiuwenboxFile);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_reads_worker_policy_via_jiuwenbox_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-worker-api-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        write_worker_policy(&workers, 0, id, "erin");
+        let socket_path = root.join("jiuwenbox.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = format!(r#"[{{"id":"{id}","ip_address":"100.64.3.4"}}]"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let resolver = IdentityResolver::with_paths(
+            socket_path,
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        );
+        resolver.refresh().await.unwrap();
+        let identity = resolver
+            .lookup("100.64.3.4".parse::<IpAddr>().unwrap())
+            .expect("identity from jiuwenbox API");
+        assert_eq!(identity.user_name, "erin");
+        assert_eq!(identity.runtime, SandboxRuntime::Supervisor);
+        assert_eq!(identity.source, IdentitySource::JiuwenboxApi);
+        server.await.unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_scans_workers_when_expected_policy_is_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-fallback-scan-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        // Expected worker is 0, but place the policy in worker 2 to
+        // exercise the abnormal-path traversal fallback.
+        write_worker_policy(&workers, 2, id, "frank");
+        let socket_path = root.join("jiuwenbox.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = format!(r#"[{{"id":"{id}","ip_address":"100.64.3.5"}}]"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let resolver = IdentityResolver::with_paths(
+            socket_path,
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        );
+        resolver.refresh().await.unwrap();
+        let identity = resolver
+            .lookup("100.64.3.5".parse::<IpAddr>().unwrap())
+            .expect("identity from worker scan fallback");
+        assert_eq!(identity.user_name, "frank");
+        assert_eq!(identity.source, IdentitySource::JiuwenboxApi);
+        server.await.unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -429,24 +589,14 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        let state_dir = root.join("sandboxes");
-        let policy_dir = root.join("policies");
-        for (id, user) in [("sb-a", "alice"), ("sb-b", "bob")] {
-            write_file(
-                &state_dir.join(format!("{id}.json")),
-                r#"{"ip_address":"100.64.1.9"}"#,
-            );
-            write_file(
-                &policy_dir.join(format!("{id}_sandbox_policy.yaml")),
-                &format!(
-                    "environment:\n  JIUWENSWARM_USER_DIRECTORY: /run/afs/imports/node-x/users/{user}\n"
-                ),
-            );
+        let workers = make_workers(&root, 4);
+        for (id, user) in [("w0-sb-a", "alice"), ("w0-sb-b", "bob")] {
+            write_worker_state(&workers, 0, id, "100.64.1.9");
+            write_worker_policy(&workers, 0, id, user);
         }
         let resolver = IdentityResolver::with_paths(
             root.join("missing.sock"),
-            state_dir,
-            policy_dir,
+            workers,
             root.join("containers"),
             Duration::from_secs(15),
         );
@@ -464,20 +614,13 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        let state_dir = root.join("sandboxes");
-        let policy_dir = root.join("policies");
-        write_file(
-            &state_dir.join("sb-1.json"),
-            r#"{"ip_address":"100.64.1.10"}"#,
-        );
-        write_file(
-            &policy_dir.join("sb-1_sandbox_policy.yaml"),
-            "environment:\n  JIUWENSWARM_USER_DIRECTORY: /run/afs/imports/node-x/users/carol\n",
-        );
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        write_worker_state(&workers, 0, id, "100.64.1.10");
+        write_worker_policy(&workers, 0, id, "carol");
         let resolver = IdentityResolver::with_paths(
             root.join("missing.sock"),
-            state_dir.clone(),
-            policy_dir,
+            workers.clone(),
             root.join("containers"),
             Duration::from_secs(15),
         );
@@ -492,8 +635,8 @@ mod tests {
             .expires_at;
 
         // Make jiuwenbox lookup fail while sandboxd (missing root -> empty) succeeds.
-        fs::remove_dir_all(&state_dir).unwrap();
-        fs::write(&state_dir, "not-a-directory").unwrap();
+        fs::remove_dir_all(&workers).unwrap();
+        fs::write(&workers, "not-a-directory").unwrap();
         resolver.refresh().await.unwrap();
 
         let retained_expiry = resolver

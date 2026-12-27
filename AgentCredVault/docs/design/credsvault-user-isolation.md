@@ -115,11 +115,18 @@ lookup_timeout   = 200ms
 
    找到 sandbox，读取 `id`。
 
-3. 读取该 sandbox 的本地 policy 文件：
+3. 按当前 worker 布局读取该 sandbox 的本地 policy 文件：
 
    ```text
-   /root/.jiuwenbox/policies/<sandbox_id>_sandbox_policy.yaml
+   /root/.jiuwenbox/workers/<worker-id>/policies/<sandbox_id>_sandbox_policy.yaml
    ```
+
+   查找方式与 jiuwenbox `worker_for_sandbox_id()` 一致：`sandbox_id` 为合法的
+   `w<index>-` 前缀时直接取 `index`，否则计算
+   `int.from_bytes(sha256(sandbox_id)[:8], "big") % worker_count`；`worker_count`
+   取当前 `/root/.jiuwenbox/workers/` 下的数字 worker 目录数。按计算结果直接读取
+   唯一路径，不再兼容旧根目录 `policies/` 布局；仅当直接路径读取异常时才遍历
+   `/root/.jiuwenbox/workers/*/policies/` 按完整文件名兜底查找。
 
    `cvproxyd` 只读取本机 policy 文件，不调用 policy API；因此 systemd unit
    不能启用会屏蔽 `/root` 或只读整个文件系统的沙箱限制（如 `ProtectHome`、
@@ -135,13 +142,14 @@ lookup_timeout   = 200ms
 
 回退路径：
 
-- jiuwenbox UDS API 不可用时，扫描：
+- jiuwenbox UDS API 不可用时，扫描当前 worker 布局的状态文件：
 
   ```text
-  /root/.jiuwenbox/sandboxes/*.json
+  /root/.jiuwenbox/workers/<worker-id>/sandboxes/*.json
   ```
 
-  按状态中的沙箱 IP 匹配 `peer_ip`，取 `sandbox_id`，再读取 policy 文件。
+  按状态中的沙箱 IP 匹配 `peer_ip`，取 `sandbox_id`，再按上面的哈希直定位方式读取
+  policy 文件，异常时遍历 worker policy 目录兜底。
 
 注意事项：
 
@@ -391,7 +399,7 @@ crates/cvproxyd/src/log/audit.rs         # 补充沙箱身份/拒绝原因字段
 1. **IP 解析唯一性**：同一节点上出现多个 sandbox 匹配相同 IP 时视为 ambiguous，不作为有效身份；开启隔离时带 fakecred 请求按 `identity_unknown` 拒绝；
 2. **IP 复用**：依赖短 TTL 和当前 sandbox 存在性校验，缓存不能永久保留；单源失败时旧条目只保留到原 TTL 到期；
 3. **工具沙箱 bundle 缺失**：工具沙箱刚创建时可能短暂无 OCI bundle，需要短重试和负缓存；
-4. **jiuwenbox API 不可用**：回退状态/policy 文件扫描；两者均失败视为 Unknown；在开启隔离时对 fakecred 请求 fail-closed；
+4. **jiuwenbox API 不可用**：回退扫描 `/root/.jiuwenbox/workers/<worker-id>/sandboxes/*.json`，policy 按 sandbox_id 哈希直定位并在异常时遍历 worker policy 目录兜底；不再兼容旧根目录布局；两者均失败视为 Unknown；在开启隔离时对 fakecred 请求 fail-closed；
 5. **无 fakecred 请求**：不阻断，不受身份解析失败影响；
 6. **多用户挂载**：同一工具沙箱 bundle 出现多个用户目录时视为 identity ambiguous；
 7. **权限**：`cvproxyd` 当前以 root 运行，可读取 `/root/.jiuwenbox` 与 sandboxd root 目录；systemd unit 未启用 `ProtectHome`、`ProtectSystem` 等会屏蔽这些本地路径的限制；

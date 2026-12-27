@@ -1,9 +1,10 @@
 //! Agent sandbox (jiuwenbox / supervisor) identity lookup.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use ring::digest;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -12,32 +13,35 @@ use super::{
 };
 
 const SANDBOXES_API: &str = "/api/v1/sandboxes";
+const SANDBOXES_DIR: &str = "sandboxes";
+const POLICIES_DIR: &str = "policies";
+const POLICY_SUFFIX: &str = "_sandbox_policy.yaml";
 
 pub(super) async fn load_identities(
     socket_path: &Path,
-    state_dir: &Path,
-    policy_dir: &Path,
+    workers_dir: &Path,
 ) -> Result<Vec<(IpAddr, SandboxIdentity)>> {
-    match load_from_api(socket_path, policy_dir).await {
+    match load_from_api(socket_path, workers_dir).await {
         Ok(items) => Ok(items),
         Err(api_err) => {
             eprintln!(
                 "cvproxyd: identity refresh: jiuwenbox API unavailable ({api_err:#}); \
-                 falling back to local state files"
+                 falling back to local worker state files"
             );
-            load_from_files(state_dir, policy_dir)
+            load_from_files(workers_dir)
         }
     }
 }
 
 async fn load_from_api(
     socket_path: &Path,
-    policy_dir: &Path,
+    workers_dir: &Path,
 ) -> Result<Vec<(IpAddr, SandboxIdentity)>> {
     let value = uds_get_json(socket_path, SANDBOXES_API).await?;
     let list = value
         .as_array()
         .ok_or_else(|| anyhow!("jiuwenbox /api/v1/sandboxes returned non-array"))?;
+    let workers = list_worker_dirs(workers_dir)?;
     let mut result = Vec::new();
     for item in list {
         let Some(id) = item.get("id").and_then(Value::as_str) else {
@@ -50,7 +54,7 @@ async fn load_from_api(
         else {
             continue;
         };
-        let Some(user_name) = read_policy_user(policy_dir, id) else {
+        let Some(user_name) = read_policy_user(workers_dir, &workers, id) else {
             continue;
         };
         result.push((
@@ -66,71 +70,183 @@ async fn load_from_api(
     Ok(result)
 }
 
-fn load_from_files(state_dir: &Path, policy_dir: &Path) -> Result<Vec<(IpAddr, SandboxIdentity)>> {
-    let entries = match std::fs::read_dir(state_dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", state_dir.display())),
-    };
+fn load_from_files(workers_dir: &Path) -> Result<Vec<(IpAddr, SandboxIdentity)>> {
+    let workers = list_worker_dirs(workers_dir)?;
     let mut result = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+    for (_, worker_dir) in &workers {
+        let state_dir = worker_dir.join(SANDBOXES_DIR);
+        let entries = match std::fs::read_dir(&state_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", state_dir.display())),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(ip) = value
+                .get("ip_address")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("ip").and_then(Value::as_str))
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            else {
+                continue;
+            };
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(user_name) = read_policy_user(workers_dir, &workers, stem) else {
+                continue;
+            };
+            result.push((
+                ip,
+                SandboxIdentity {
+                    user_name,
+                    runtime: SandboxRuntime::Supervisor,
+                    environment_id: None,
+                    source: IdentitySource::JiuwenboxFile,
+                },
+            ));
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        let Some(ip) = value
-            .get("ip_address")
-            .and_then(Value::as_str)
-            .or_else(|| value.get("ip").and_then(Value::as_str))
-            .and_then(|s| s.parse::<IpAddr>().ok())
-        else {
-            continue;
-        };
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(user_name) = read_policy_user(policy_dir, stem) else {
-            continue;
-        };
-        result.push((
-            ip,
-            SandboxIdentity {
-                user_name,
-                runtime: SandboxRuntime::Supervisor,
-                environment_id: None,
-                source: IdentitySource::JiuwenboxFile,
-            },
-        ));
     }
     Ok(result)
 }
 
-fn read_policy_user(policy_dir: &Path, sandbox_id: &str) -> Option<String> {
-    let path = policy_dir.join(format!("{sandbox_id}_sandbox_policy.yaml"));
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+fn list_worker_dirs(workers_dir: &Path) -> Result<Vec<(usize, PathBuf)>> {
+    let entries = match std::fs::read_dir(workers_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", workers_dir.display())),
+    };
+    let mut workers = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Ok(index) = name.parse::<usize>() else {
+            continue;
+        };
+        workers.push((index, path));
+    }
+    workers.sort_by_key(|(index, _)| *index);
+    Ok(workers)
+}
+
+fn parse_worker_prefix(sandbox_id: &str) -> Option<usize> {
+    let rest = sandbox_id.strip_prefix('w')?;
+    let (index, _) = rest.split_once('-')?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    index.parse::<usize>().ok()
+}
+
+/// Mirror jiuwenbox `worker_for_sandbox_id()` routing: a valid `w<index>-`
+/// prefix wins; every other id (including ADX custom ids) uses the first
+/// 8 bytes of SHA-256 modulo the worker count.
+pub(super) fn worker_index_for_sandbox_id(sandbox_id: &str, worker_count: usize) -> Option<usize> {
+    if worker_count == 0 {
+        return None;
+    }
+    if worker_count == 1 {
+        return Some(0);
+    }
+    if let Some(index) = parse_worker_prefix(sandbox_id) {
+        if index < worker_count {
+            return Some(index);
+        }
+    }
+    let value = digest::digest(&digest::SHA256, sandbox_id.as_bytes());
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&value.as_ref()[..8]);
+    Some((u64::from_be_bytes(prefix) % worker_count as u64) as usize)
+}
+
+fn policy_path_in_worker(workers_dir: &Path, worker_index: usize, sandbox_id: &str) -> PathBuf {
+    workers_dir
+        .join(worker_index.to_string())
+        .join(POLICIES_DIR)
+        .join(format!("{sandbox_id}{POLICY_SUFFIX}"))
+}
+
+fn read_policy_user(
+    workers_dir: &Path,
+    workers: &[(usize, PathBuf)],
+    sandbox_id: &str,
+) -> Option<String> {
+    let Some(worker_index) = worker_index_for_sandbox_id(sandbox_id, workers.len()) else {
+        eprintln!(
+            "cvproxyd: identity refresh: no jiuwenbox worker directories under {}",
+            workers_dir.display()
+        );
+        return None;
+    };
+    let direct = policy_path_in_worker(workers_dir, worker_index, sandbox_id);
+    match std::fs::read_to_string(&direct) {
+        Ok(text) => {
+            let user = extract_user_from_text(&text);
+            if user.is_none() {
+                eprintln!(
+                    "cvproxyd: identity refresh: policy {} has no usable /users/<name> path",
+                    direct.display()
+                );
+            }
+            return user;
+        }
         Err(e) => {
             eprintln!(
-                "cvproxyd: identity refresh: read policy {} failed: {e}",
-                path.display()
+                "cvproxyd: identity refresh: read policy {} failed: {e}; scanning worker policies",
+                direct.display()
             );
-            return None;
         }
-    };
-    let user = extract_user_from_text(&text);
-    if user.is_none() {
-        eprintln!(
-            "cvproxyd: identity refresh: policy {} has no usable /users/<name> path",
-            path.display()
-        );
     }
-    user
+
+    for (index, worker_dir) in workers {
+        if *index == worker_index {
+            continue;
+        }
+        let path = worker_dir
+            .join(POLICIES_DIR)
+            .join(format!("{sandbox_id}{POLICY_SUFFIX}"));
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                if let Some(user) = extract_user_from_text(&text) {
+                    eprintln!(
+                        "cvproxyd: identity refresh: policy for sandbox {sandbox_id} found in fallback worker {index} ({})",
+                        path.display()
+                    );
+                    return Some(user);
+                }
+                eprintln!(
+                    "cvproxyd: identity refresh: policy {} has no usable /users/<name> path",
+                    path.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "cvproxyd: identity refresh: read policy {} failed: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    eprintln!(
+        "cvproxyd: identity refresh: policy for sandbox {sandbox_id} not found in expected worker {worker_index} or fallback scan"
+    );
+    None
 }
 
 async fn uds_get_json(socket_path: &Path, path: &str) -> Result<Value> {

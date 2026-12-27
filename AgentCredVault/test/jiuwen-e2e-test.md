@@ -511,21 +511,26 @@ jiuwenbox sandbox rm e2e-bwrap
      http://localhost/api/v1/sandboxes
    ```
 
-   按 `ip_address == sandbox_ip` 找到 `sandbox_id`，再读取：
+   按 `ip_address == sandbox_ip` 找到 `sandbox_id`，再按 B070 worker 布局读取该节点的 policy 文件：
 
    ```text
-   /root/.jiuwenbox/policies/<sandbox_id>_sandbox_policy.yaml
+   /root/.jiuwenbox/workers/<worker-id>/policies/<sandbox_id>_sandbox_policy.yaml
    ```
+
+   其中 worker-id 与 jiuwenbox router 的 `worker_for_sandbox_id()` 一致：合法的
+   `w<index>-` 前缀直接取 index，其余 id 使用
+   `sha256(sandbox_id)[:8]` 大端整数对当前 worker 目录数取模；直接路径异常时再遍历
+   `/root/.jiuwenbox/workers/*/policies/` 按完整文件名兜底。
 
    从 `JIUWENSWARM_USER_DIRECTORY` 或 `bind_mounts[].host_path` 的 `/users/<user>` 提取用户名。
 
    **方式 C：本地 jiuwenbox 文件回退**
 
-   扫描：
+   扫描当前 worker 布局：
 
    ```text
-   /root/.jiuwenbox/sandboxes/*.json
-   /root/.jiuwenbox/policies/*_sandbox_policy.yaml
+   /root/.jiuwenbox/workers/<worker-id>/sandboxes/*.json
+   /root/.jiuwenbox/workers/<worker-id>/policies/*_sandbox_policy.yaml
    ```
 
 5. 对工具沙箱（`runtime_class=runsc`）：
@@ -620,7 +625,7 @@ jiuwenbox sandbox rm e2e-bwrap
      sandbox_user=...
      sandbox_runtime=supervisor|runsc
      sandbox_environment=...
-     identity_source=jiuwenbox-api|jiuwenbox-file|sandboxd-bundle|unknown|disabled
+     identity_source=jiuwenbox-api|jiuwenbox-file|sandboxd-bundle|unknown|disabled|not-resolved
      reason=...
      ```
    - 确认日志中不出现 real_cred。
@@ -785,7 +790,7 @@ curl -s --unix-socket /run/credsvault/mgmt.sock \
 - [ ] Agent/tool 沙箱 fakecred 替换与透传行为正常；
 - [ ] 跨节点新增/修改/删除同步正常；
 - [ ] ADX `/api/instances` 字段（`sandbox_ip`、`node_ip`、`runtime_class`、`id`）可用；
-- [ ] jiuwenbox `/api/v1/sandboxes` 字段与本地 `/root/.jiuwenbox/policies/*_sandbox_policy.yaml` 文件可用；
+- [ ] jiuwenbox `/api/v1/sandboxes` 字段与本节点 `/root/.jiuwenbox/workers/<worker-id>/policies/*_sandbox_policy.yaml` 文件可用；
 - [ ] sandboxd OCI bundle annotation（`sandbox.akernel.dev/resource-interface`、`adx.environment_id`）和路径可用；
 - [ ] A2X Registry `/api/instances` 字段可用；
 - [ ] 多用户、多节点调度和 `sandbox_ip -> user` 查询正常；
