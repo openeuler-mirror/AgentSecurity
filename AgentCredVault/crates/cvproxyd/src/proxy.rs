@@ -656,9 +656,8 @@ async fn transparent_dispatch(
     // least one candidate after all cheap checks pay for it.
     let identity_state = match identity.resolver.as_deref() {
         None => Some(SandboxIdentityState::Disabled),
-        Some(resolver) if !candidates.is_empty() => Some(SandboxIdentityState::from_lookup(
-            Some(resolver),
-            identity.peer_ip,
+        Some(resolver) if !candidates.is_empty() => Some(SandboxIdentityState::from_resolved(
+            resolver.resolve(identity.peer_ip).await,
         )),
         Some(_) => None,
     };

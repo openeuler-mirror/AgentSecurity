@@ -631,6 +631,8 @@ jiuwenbox sandbox rm e2e-bwrap
    - 确认日志中不出现 real_cred。
 6. **生命周期与缓存**
    - 删除沙箱后等待缓存刷新，IP 不再命中旧身份；
+   - 新沙箱首次请求遇到缓存未命中时，应触发受控的单点按需解析并写入缓存，不执行全量 refresh；解析失败/超时按 Unknown fail-closed；
+   - 连续未命中受 1 秒节流约束，超过总超时返回 Unknown；
    - 重启 `cvproxyd` 后重新加载本地身份；
    - Agent 沙箱与工具沙箱不在同一节点时，两节点分别验证本地解析。
 

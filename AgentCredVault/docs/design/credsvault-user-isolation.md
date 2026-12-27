@@ -130,7 +130,9 @@ lookup_timeout   = 200ms
 
    `cvproxyd` 只读取本机 policy 文件，不调用 policy API；因此 systemd unit
    不能启用会屏蔽 `/root` 或只读整个文件系统的沙箱限制（如 `ProtectHome`、
-   `ProtectSystem=strict`）。
+   `ProtectSystem=strict`）。缓存未命中的单点解析优先扫描本机 worker 状态文件
+   `workers/<worker-id>/sandboxes/*.json` 按 IP 找到 sandbox_id，避免调用
+   router 的全量 UDS 列表接口；只有本地状态目录读取异常时才回退 UDS API。
 
 4. 从 policy 提取用户名：
 
@@ -219,47 +221,66 @@ pub trait SandboxIdentityLookup: Send + Sync {
 }
 ```
 
-`lookup` 只读取内存缓存；缓存由后台刷新任务更新，不在连接路径上执行文件/API 查询。
+`lookup` 只读取内存缓存，是纯内存操作。缓存由后台刷新任务定期全量更新；连接路径缓存未命中或过期时，只执行受控的单点按需解析，不执行全量 refresh。
 
-### 3.5 缓存与刷新
+### 3.5 缓存、刷新与按需解析
 
-不建议在每条连接上同步调用 jiuwenbox API 或扫描 OCI bundle 文件。
-
-建议实现：
+实现结构：
 
 ```text
 IdentityResolver
   ├── background refresh task (every ~5s)
+  ├── refresh_lock: serialize full refresh and on-demand cache updates
+  ├── last_refresh_at: on-demand throttle timestamp
   ├── cache: HashMap<IpAddr, CachedIdentity>
   ├── cache: exact match + TTL expiry
-  └── lookup: read cache; miss returns Unknown until next refresh
+  └── resolve:
+        cache hit -> return
+        cache miss/expired:
+          1. wait for in-progress refresh (bounded timeout), recheck cache
+          2. if last refresh/on-demand resolution < 1s ago -> Unknown
+          3. single-point lookup for this peer_ip (bounded timeout)
+          4. insert resolved identity into cache with TTL; return
+          5. miss/ambiguous/timeout -> Unknown (fail-closed, no long negative cache)
 ```
 
-刷新过程：
+后台 refresh 过程：
 
 1. 调用 jiuwenbox UDS `/api/v1/sandboxes`，读取对应 policy 文件，构建 Agent 沙箱 IP → user 映射；
 2. 扫描本节点 sandboxd OCI bundle，构建工具沙箱 IP → user 映射；
 3. 合并为 `peer_ip -> SandboxIdentity`；同一 IP 出现多个候选（同源内重复、跨源冲突或与保留旧条目冲突）视为 ambiguous，不写入有效身份；
-4. 替换缓存快照；未命中/过期/ambiguous 的 IP 按 Unknown 处理；
+4. 在 `refresh_lock` 保护下替换缓存快照；未命中/过期/ambiguous 的 IP 按 Unknown 处理；
 5. 缓存条目过期或对应 sandbox 不存在时移除。
+
+按需解析要点：
+
+- 与后台 refresh 共用 `refresh_lock`，避免全量 refresh 与按需缓存写入互相覆盖；
+- 未命中时最多等待正在进行的 refresh 300ms，等待完成后先重查缓存；
+- 距离上次 refresh 或按需解析完成时间不足 1 秒时直接返回 Unknown，防止未命中请求放大；
+- 单点查询对 Agent 先扫描本机 worker 状态文件找到目标 IP 对应 sandbox_id，再哈希直读该 policy（不调用全量 UDS 列表、不读取其他沙箱 policy）；对工具沙箱扫描本机 bundle 匹配目标 IP；不执行全量 refresh；
+- 单点查询成功后将身份写入缓存并设置原有 TTL（15 秒）；
+- 单点查询无结果、ambiguous 或超时均返回 Unknown，不写入长期负缓存；用户隔离开启时按 403 fail-closed；
+- `RwLock` 只保护内存表，文件/API 查询在锁外或不持有缓存锁时执行。
 
 要求：
 
-- `RwLock`/原子快照只保护内存表，不在持锁期间执行 HTTP/文件扫描；
-- 连接路径不执行全量文件扫描；
-- 未命中的 IP 不做负缓存，等待下一次周期刷新；
+- 正常缓存命中路径只读内存，不访问接口或文件；
+- 后台 refresh 与按需解析由 `refresh_lock` 串行化，单点解析受 1 秒节流和 300ms 总超时约束；
+- 未命中的 IP 不做长期负缓存；
 - 文件/API 查询失败时，单个源失败可保留其旧缓存，但只能保留到旧条目原 TTL 到期，不能每次刷新都延长 TTL；
 - IP 复用依赖短 TTL 和当前 sandbox 存在性校验避免旧身份残留。
 
-性能依据（已做本地实测/模拟）：
+性能记录（node1 实机，16 个 worker，1 个 Agent 沙箱 + 1 个工具沙箱，单点路径连续 30 次采样，去掉两端各 25% 后 16 次用于 IQM；全量 refresh 采样 10 次）：
 
-| 方式 | 单沙箱/小规模 | 128 沙箱模拟 |
-|---|---:|---:|
-| jiuwenbox UDS API + local policy 文件 | 约 0.39 ms IQM | 约 0.66 ms IQM |
-| jiuwenbox 本地文件全量扫描 | 约 0.034 ms IQM | 约 1.45 ms IQM |
-| ADX + Registry | 约 4.6～5.9 ms | 依赖网络 |
+| 路径 | 实测结果 |
+|---|---:|
+| 缓存命中 `lookup` | 1000 次 max 0.001 ms，p95 < 0.001 ms（纯内存） |
+| Agent 单点解析（本地 worker state 扫描 + 目标 policy 哈希直读 + sandboxd 扫描） | min 0.136 ms，p50 0.190 ms，p95 0.567 ms，IQM 0.190 ms，max 1.235 ms |
+| Tool 单点解析（本地 worker state 扫描 + 目标 bundle 匹配） | min 0.121 ms，p50 0.134 ms，p95 0.225 ms，IQM 0.139 ms，max 0.228 ms |
+| 仅 sandboxd targeted scan | min 0.042 ms，p50 0.046 ms，p95 0.138 ms，IQM 0.049 ms |
+| 后台全量 refresh（jiuwenbox UDS 全量列表 + 全部 policy + 全部 bundle） | min 12.350 ms，p50 16.128 ms，p95 36.695 ms，IQM 15.539 ms |
 
-因此后台刷新 + 内存缓存方案满足性能要求，连接命中路径为纯内存查询。
+说明：单点解析正常路径不再调用 jiuwenbox router 对 16 个 worker 的全量 UDS 列表，只扫描本机 worker 状态文件定位目标 IP，并读取该 sandbox 的 policy；实测为亚毫秒级（IQM 约 0.14～0.19 ms）。后台全量 refresh 仍调用 UDS API 汇总所有 worker 并读取全部 policy/bundle，当前 1+1 沙箱环境下约 12～37 ms，随沙箱数量增长还会继续增加。缓存命中路径为纯内存 O(1)。
 
 ## 4. 数据面校验流程
 
@@ -301,7 +322,7 @@ accept transparent connection
       -> DNS 不一致：清空 candidates，不替换
 
       candidates 非空且开启了 user_isolation 时，最后才解析身份：
-        identity = identity_resolver.lookup(peer_ip)
+        identity = identity_resolver.resolve(peer_ip)  # 命中缓存直接返回；未命中按第 3.5 节受控按需解析
 
         if identity == None:  # 未知、来源均失败或 IP ambiguous
             -> reject(decision=reject, reason=identity_unknown)

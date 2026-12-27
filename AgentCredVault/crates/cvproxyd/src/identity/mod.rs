@@ -9,8 +9,10 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,8 @@ pub const DEFAULT_SANDBOXD_CONTAINERS_ROOT: &str = "/var/lib/agentos-sandboxd/ro
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(200);
+const ON_DEMAND_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const ON_DEMAND_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxRuntime {
@@ -92,6 +96,13 @@ impl SandboxIdentityState {
         }
     }
 
+    pub fn from_resolved(identity: Option<SandboxIdentity>) -> SandboxIdentityState {
+        match identity {
+            Some(identity) => SandboxIdentityState::Resolved(identity),
+            None => SandboxIdentityState::Unknown,
+        }
+    }
+
     /// Returns audit fields: sandbox_user, sandbox_runtime, sandbox_environment,
     /// identity_source.
     pub fn audit_fields(&self) -> (&str, &str, &str, &str) {
@@ -110,6 +121,16 @@ impl SandboxIdentityState {
 
 pub trait SandboxIdentityLookup: Send + Sync {
     fn lookup(&self, peer_ip: IpAddr) -> Option<SandboxIdentity>;
+
+    /// Resolve a cache miss on demand. Implementations may perform bounded
+    /// local lookups; the default keeps cache-only test doubles simple.
+    fn resolve<'a>(
+        &'a self,
+        peer_ip: IpAddr,
+    ) -> Pin<Box<dyn Future<Output = Option<SandboxIdentity>> + Send + 'a>> {
+        let identity = self.lookup(peer_ip);
+        Box::pin(std::future::ready(identity))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +170,8 @@ pub struct IdentityResolver {
     sandboxd_root: PathBuf,
     cache: RwLock<HashMap<IpAddr, CachedIdentity>>,
     ttl: Duration,
+    refresh_lock: tokio::sync::Mutex<()>,
+    last_refresh_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl IdentityResolver {
@@ -173,10 +196,35 @@ impl IdentityResolver {
             sandboxd_root,
             cache: RwLock::new(HashMap::new()),
             ttl,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            last_refresh_at: std::sync::Mutex::new(None),
         }
     }
 
+    fn mark_refresh(&self) {
+        let mut last = self
+            .last_refresh_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Some(Instant::now());
+    }
+
+    fn refresh_too_recent(&self) -> bool {
+        let last = self
+            .last_refresh_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        last.is_some_and(|at| at.elapsed() < ON_DEMAND_MIN_INTERVAL)
+    }
+
     pub async fn refresh(&self) -> Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        let result = self.refresh_locked().await;
+        self.mark_refresh();
+        result
+    }
+
+    async fn refresh_locked(&self) -> Result<()> {
         let mut next: HashMap<IpAddr, CandidateIdentity> = HashMap::new();
         let mut ambiguous: HashSet<IpAddr> = HashSet::new();
 
@@ -279,6 +327,93 @@ impl IdentityResolver {
         Ok(())
     }
 
+    async fn resolve_identity_on_miss(&self, peer_ip: IpAddr) -> Option<SandboxIdentity> {
+        if let Some(identity) = self.lookup(peer_ip) {
+            return Some(identity);
+        }
+
+        let deadline = tokio::time::Instant::now() + ON_DEMAND_TIMEOUT;
+        let _guard = match tokio::time::timeout_at(deadline, self.refresh_lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                eprintln!(
+                    "cvproxyd: identity on-demand: wait for in-progress refresh timed out for {peer_ip}"
+                );
+                return None;
+            }
+        };
+
+        if let Some(identity) = self.lookup(peer_ip) {
+            return Some(identity);
+        }
+        if self.refresh_too_recent() {
+            return None;
+        }
+
+        let identity =
+            match tokio::time::timeout_at(deadline, self.resolve_identity_locked(peer_ip)).await {
+                Ok(identity) => identity,
+                Err(_) => {
+                    eprintln!("cvproxyd: identity on-demand: lookup timed out for {peer_ip}");
+                    None
+                }
+            };
+        self.mark_refresh();
+
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        match identity {
+            Some(identity) => {
+                cache.insert(
+                    peer_ip,
+                    CachedIdentity {
+                        identity: identity.clone(),
+                        expires_at: Instant::now() + self.ttl,
+                    },
+                );
+                Some(identity)
+            }
+            None => {
+                cache.remove(&peer_ip);
+                None
+            }
+        }
+    }
+
+    async fn resolve_identity_locked(&self, peer_ip: IpAddr) -> Option<SandboxIdentity> {
+        let jwb_identity =
+            match jiuwenbox::load_identity_for_ip(&self.socket_path, &self.workers_dir, peer_ip)
+                .await
+            {
+                Ok(identity) => identity,
+                Err(e) => {
+                    eprintln!(
+                        "cvproxyd: identity on-demand: jiuwenbox lookup failed for {peer_ip}: {e:#}"
+                    );
+                    None
+                }
+            };
+        let sbox_identity = match sandboxd::load_identity_for_ip(&self.sandboxd_root, peer_ip) {
+            Ok(identity) => identity,
+            Err(e) => {
+                eprintln!(
+                    "cvproxyd: identity on-demand: sandboxd lookup failed for {peer_ip}: {e:#}"
+                );
+                None
+            }
+        };
+        match (jwb_identity, sbox_identity) {
+            (Some(_), Some(_)) => {
+                eprintln!(
+                    "cvproxyd: identity on-demand: ambiguous identity for {peer_ip} across local sources"
+                );
+                None
+            }
+            (Some(identity), None) => Some(identity),
+            (None, Some(identity)) => Some(identity),
+            (None, None) => None,
+        }
+    }
+
     pub fn spawn_refresh_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             if let Err(e) = self.refresh().await {
@@ -304,6 +439,13 @@ impl SandboxIdentityLookup for IdentityResolver {
             .get(&peer_ip)
             .filter(|cached| cached.expires_at > Instant::now())
             .map(|cached| cached.identity.clone())
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        peer_ip: IpAddr,
+    ) -> Pin<Box<dyn Future<Output = Option<SandboxIdentity>> + Send + 'a>> {
+        Box::pin(async move { self.resolve_identity_on_miss(peer_ip).await })
     }
 }
 
@@ -579,6 +721,142 @@ mod tests {
         assert_eq!(identity.user_name, "frank");
         assert_eq!(identity.source, IdentitySource::JiuwenboxApi);
         server.await.unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_resolves_cache_miss_on_demand_and_updates_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-on-demand-file-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        write_worker_state(&workers, 0, id, "100.64.3.6");
+        write_worker_policy(&workers, 0, id, "grace");
+        let resolver = IdentityResolver::with_paths(
+            root.join("missing.sock"),
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        );
+        let ip = "100.64.3.6".parse::<IpAddr>().unwrap();
+        assert!(resolver.lookup(ip).is_none());
+        let identity = resolver.resolve(ip).await.expect("on-demand identity");
+        assert_eq!(identity.user_name, "grace");
+        assert_eq!(identity.source, IdentitySource::JiuwenboxFile);
+        assert_eq!(
+            resolver.lookup(ip).expect("cached identity").user_name,
+            "grace"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_on_demand_respects_refresh_throttle() {
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-on-demand-throttle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        write_worker_state(&workers, 0, id, "100.64.3.7");
+        write_worker_policy(&workers, 0, id, "heidi");
+        let resolver = IdentityResolver::with_paths(
+            root.join("missing.sock"),
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        );
+        let ip = "100.64.3.7".parse::<IpAddr>().unwrap();
+        *resolver
+            .last_refresh_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        assert!(resolver.resolve(ip).await.is_none());
+        assert!(resolver.lookup(ip).is_none());
+
+        *resolver
+            .last_refresh_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() - ON_DEMAND_MIN_INTERVAL - Duration::from_millis(10));
+        let identity = resolver.resolve(ip).await.expect("after throttle window");
+        assert_eq!(identity.user_name, "heidi");
+        assert_eq!(identity.source, IdentitySource::JiuwenboxFile);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_on_demand_waits_for_in_progress_refresh_and_rechecks_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-on-demand-wait-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let resolver = Arc::new(IdentityResolver::with_paths(
+            root.join("missing.sock"),
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        ));
+        let ip = "100.64.3.8".parse::<IpAddr>().unwrap();
+        let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
+        let holder = {
+            let resolver = Arc::clone(&resolver);
+            tokio::spawn(async move {
+                let _guard = resolver.refresh_lock.lock().await;
+                let _ = entered.send(());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                resolver.cache.write().unwrap().insert(
+                    ip,
+                    CachedIdentity {
+                        identity: SandboxIdentity {
+                            user_name: "ivan".to_string(),
+                            runtime: SandboxRuntime::Supervisor,
+                            environment_id: None,
+                            source: IdentitySource::JiuwenboxFile,
+                        },
+                        expires_at: Instant::now() + Duration::from_secs(15),
+                    },
+                );
+            })
+        };
+        wait_for_entry.await.unwrap();
+        let identity = resolver
+            .resolve(ip)
+            .await
+            .expect("cache updated while waiting for refresh");
+        assert_eq!(identity.user_name, "ivan");
+        holder.await.unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resolver_on_demand_rejects_ambiguous_fallback_policies() {
+        let root = std::env::temp_dir().join(format!(
+            "credvault-identity-on-demand-ambiguous-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let workers = make_workers(&root, 4);
+        let id = "adx-9e5e0368a7154e58ea14c12ecd97";
+        write_worker_state(&workers, 0, id, "100.64.3.9");
+        // Expected worker is 0; two conflicting fallback copies make it ambiguous.
+        write_worker_policy(&workers, 1, id, "judy");
+        write_worker_policy(&workers, 2, id, "mallory");
+        let resolver = IdentityResolver::with_paths(
+            root.join("missing.sock"),
+            workers,
+            root.join("containers"),
+            Duration::from_secs(15),
+        );
+        let ip = "100.64.3.9".parse::<IpAddr>().unwrap();
+        assert!(resolver.resolve(ip).await.is_none());
+        assert!(resolver.lookup(ip).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
