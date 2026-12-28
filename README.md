@@ -18,17 +18,21 @@ AgentSecurity 是面向 AI Agent 的开源安全能力集合，提供认知安�
 AgentSecurity/
 ├── AgentMoss/              # 通用安全分析服务（共享核心）
 ├── AgentGate/              # 轻量采集网关（Python-only，shared + v1）
-├── profiles/               # 发布配置（各交付版本的启用范围与包含项）
-├── scripts/                # 交付树构建脚本
-├── docs/development/       # 模块地图、修改指南、发布配置说明
+├── release/                # 各项目发布编排目录（当前：agentmoss-agentgate）
+│   └── agentmoss-agentgate/
+│       ├── profiles/       # AgentMoss/AgentGate 发布配置
+│       ├── scripts/        # AgentMoss/AgentGate 交付树构建脚本
+│       └── docs/development/ # 模块地图、修改指南、发布配置说明
 ├── AgentCredVault/         # Agent 工具凭据保险箱
 ├── AgentToolDynSandbox/    # Agent 工具动态沙箱
 ├── AgentPlugins/           # Agent 安全技能插件
 └── README.md
 ```
 
+> `release/` 下按项目/发布单元独立分目录（当前为 `agentmoss-agentgate/`）；后续其他组件有独立发布时使用 `release/<project>/`，不与 AgentMoss/AgentGate 混用。
+
 ## 开发与交付
 
-- [模块地图](docs/development/MODULE_MAP.md)：各目录职责与版本差异层。
-- [修改指南](docs/development/CHANGE_GUIDE.md)：改通用核心 / Agent 规则 / 场景规则 / 指定版本分别改哪里。
-- [发布配置说明](docs/development/RELEASE_PROFILES.md)：如何用 `profiles/` 与 `overlays/` 生成不同版本交付树。
+- [模块地图](release/agentmoss-agentgate/docs/development/MODULE_MAP.md)：各目录职责与版本差异层。
+- [修改指南](release/agentmoss-agentgate/docs/development/CHANGE_GUIDE.md)：改通用核心 / Agent 规则 / 场景规则 / 指定版本分别改哪里。
+- [发布配置说明](release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md)：如何用 `release/agentmoss-agentgate/profiles/` 与 `overlays/` 生成不同版本交付树。

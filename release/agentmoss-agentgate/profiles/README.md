@@ -2,7 +2,7 @@
 
 本目录描述**同一份共享核心如何产出不同交付版本**。
 
-- `profiles/*.yaml`：只放配置，不放代码。配置每个版本启用的 `agents` / `scenarios`、
+- `profiles/*.yaml`（openEuler 仓位于 `release/agentmoss-agentgate/profiles/*.yaml`）：只放配置，不放代码。配置每个版本启用的 `agents` / `scenarios`、
   是否包含 AgentGate、包含哪些覆盖层（overlay）以及需要排除的核心文件。
 - `overlays/<name>/`：需要叠加到某个发布配置上的差异内容。当前唯一覆盖层是
   `overlays/customer-bank/`（客户 bank 规则与客户专属测试，不进入公开仓库；
@@ -23,10 +23,11 @@
 
 ```bash
 # 生成某个 profile 的交付树（默认输出到临时目录）
-python3 scripts/build_profile.py --repo . \
+# openEuler 源码仓；基线仓去掉 release/agentmoss-agentgate/ 前缀
+python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
   --profile customer-bank-agent-server --overlay-root /path/to/overlays \
   --output /tmp/agentmoss-staging
 ```
 
 `build_profile.py` 会复制对应组件、应用排除清单、叠加 overlay，并按 profile
-生成 `agent_moss/edition_scope.json`。详细说明见 `docs/development/RELEASE_PROFILES.md`。
+生成 `agent_moss/edition_scope.json`。详细说明见 `docs/development/RELEASE_PROFILES.md`（openEuler 仓：`release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md`）。

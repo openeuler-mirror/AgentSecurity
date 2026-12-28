@@ -11,8 +11,7 @@ on:
     paths:
       - 'AgentMoss/**'
       - 'AgentGate/**'
-      - 'profiles/**'
-      - 'scripts/**'
+      - 'release/agentmoss-agentgate/**'
       - 'ci/run_tests.sh'
       - '.gitcode/workflows/pr-unit-tests.yml'
   pull_request_comment:

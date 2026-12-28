@@ -11,7 +11,7 @@ AgentMoss 可以按 Agent 或部署场景加载附加规则。控制台的「场
 
 ## 各版本的规则范围
 
-规则范围由发布配置（`profiles/*.yaml`）生成到 `agent_moss/edition_scope.json`，不同版本不同：
+规则范围由发布配置（`profiles/*.yaml`；openEuler 仓为 `release/agentmoss-agentgate/profiles/*.yaml`）生成到 `agent_moss/edition_scope.json`，不同版本不同：
 
 | profile | agents | scenarios | 说明 |
 |---|---|---|---|

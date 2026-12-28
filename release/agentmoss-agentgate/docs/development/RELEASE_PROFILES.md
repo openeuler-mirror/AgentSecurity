@@ -1,11 +1,17 @@
 # 发布配置（Profiles）与覆盖层（Overlays）
 
+
+> **路径约定**：基线仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
+> openEuler 源码仓统一收拢在 `release/agentmoss-agentgate/` 下
+> （`release/agentmoss-agentgate/profiles/`、`release/agentmoss-agentgate/scripts/build_profile.py`、
+> `release/agentmoss-agentgate/docs/development/`）。后续新增其他项目发布时使用 `release/<project>/`，互不混用。
+
 ## 1. 模型
 
 - **核心**：`AgentMoss/`、`AgentGate/` 各一份；
-- **profile**：`profiles/<name>.yaml`，只放配置，描述某个交付版本；
+- **profile**：`release/agentmoss-agentgate/profiles/<name>.yaml`（基线仓：`profiles/<name>.yaml`），只放配置，描述某个交付版本；
 - **overlay**：`overlays/<name>/`，叠加到交付树的差异内容，按需引用；
-- **构建**：`scripts/build_profile.py` 复制组件、应用排除项、叠加 overlay，并生成
+- **构建**：`release/agentmoss-agentgate/scripts/build_profile.py`（基线仓：`scripts/build_profile.py`）复制组件、应用排除项、叠加 overlay，并生成
   `agent_moss/edition_scope.json`。
 
 ## 2. 现有 profile
@@ -46,8 +52,8 @@ packaging:
 ## 4. 构建与验证
 
 ```bash
-# 1. 生成交付树
-python3 scripts/build_profile.py --repo . \
+# 1. 生成交付树（openEuler 源码仓；基线仓去掉 release/agentmoss-agentgate/ 前缀）
+python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
   --profile customer-bank-agent-server \
   --overlay-root /path/to/overlays \
   --output /tmp/agentmoss-staging

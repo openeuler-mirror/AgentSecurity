@@ -3,10 +3,10 @@
 AgentMoss 是一个**可被任意 AI Agent 调用的独立通用安全分析服务**。基于 OS Profile 机制，自动适配 Linux/Windows 的 syscall 检测模式，提供三层防御安全分析（特征匹配 → 逻辑规则 → LLM 语义分析）。
 
 > **结构说明**：本仓库是共享核心 + 发布配置结构。核心包含通用 Agent 定制规则与场景定制规则；
-> 不同交付版本通过 `../profiles/*.yaml` 选择启用的 `agents` / `scenarios` 并生成 `edition_scope.json`。
-> openEuler 社区版默认启用 `xiaoo`（见 `../profiles/host-xiaoo.yaml`）。
-> 开发与修改位置见 [模块地图](../docs/development/MODULE_MAP.md)、
-> [修改指南](../docs/development/CHANGE_GUIDE.md)、[发布配置说明](../docs/development/RELEASE_PROFILES.md)。
+> 不同交付版本通过 `../release/agentmoss-agentgate/profiles/*.yaml` 选择启用的 `agents` / `scenarios` 并生成 `edition_scope.json`。
+> openEuler 社区版默认启用 `xiaoo`（见 `../release/agentmoss-agentgate/profiles/host-xiaoo.yaml`）。
+> 开发与修改位置见 [模块地图](../release/agentmoss-agentgate/docs/development/MODULE_MAP.md)、
+> [修改指南](../release/agentmoss-agentgate/docs/development/CHANGE_GUIDE.md)、[发布配置说明](../release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md)。
 
 > v2 更新：新增 OS Profile 系统（Linux/Windows 自适应）、两级快速放行白名单、rm 命令分级检测、脚本内容预扫描、LLM 结果缓存、Provider 自动识别与 Header 注入、fail-closed 安全原则。
 >
@@ -27,9 +27,9 @@ AgentMoss 是一个**可被任意 AI Agent 调用的独立通用安全分析服�
 - [配置](#配置)
 - [项目结构](#项目结构)
 - [测试](#测试)
-- [开发与模块说明](../docs/development/MODULE_MAP.md)
-- [修改指南](../docs/development/CHANGE_GUIDE.md)
-- [发布配置说明](../docs/development/RELEASE_PROFILES.md)
+- [开发与模块说明](../release/agentmoss-agentgate/docs/development/MODULE_MAP.md)
+- [修改指南](../release/agentmoss-agentgate/docs/development/CHANGE_GUIDE.md)
+- [发布配置说明](../release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md)
 - [控制台定制范围](docs/Console定制范围.md)
 - [启动命令与环境变量](docs/启动命令与环境变量.md)
 - [L3 Prompt 预算配置](docs/deploy/ENV_VARS.md)
@@ -300,7 +300,7 @@ const result = await resp.json();
 - Agent 定制：`agent_moss/agents/<agent_id>/rules.json`（如 `xiaoo`、`clawpartner`）；
 - 场景定制：`agent_moss/scenarios/<scenario_id>/rules.json`（如 `bank`、`cloud`、`endpoint`）。
 
-运行时由 `agent_moss/edition_scope.json` 控制启用范围；交付版本通过 `../profiles/*.yaml`
+运行时由 `agent_moss/edition_scope.json` 控制启用范围；交付版本通过 `../release/agentmoss-agentgate/profiles/*.yaml`
 选择启用的 `agents` / `scenarios` 并生成该文件：
 
 | profile | 启用范围 | 说明 |
@@ -310,7 +310,7 @@ const result = await resp.json();
 | `customer-bank-agent-windows` | `agents=[]`、`scenarios=["endpoint"]` | 客户 Windows 侧：不启用定制 Agent / 场景规则（`endpoint` 为 Windows 侧场景） |
 | `customer-bank-agent-server` | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 客户服务器侧：bank 场景 + clawpartner 定制 Agent（`cloud` 为服务器侧场景） |
 
-新增或修改规则时，请直接修改核心对应目录（见 [修改指南](../docs/development/CHANGE_GUIDE.md)），
+新增或修改规则时，请直接修改核心对应目录（见 [修改指南](../release/agentmoss-agentgate/docs/development/CHANGE_GUIDE.md)），
 不要为单个版本复制规则文件。
 
 ## LLM 配置

@@ -1,5 +1,11 @@
 # 模块地图（AgentMoss / AgentGate）
 
+
+> **路径约定**：基线仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
+> openEuler 源码仓统一收拢在 `release/agentmoss-agentgate/` 下
+> （`release/agentmoss-agentgate/profiles/`、`release/agentmoss-agentgate/scripts/build_profile.py`、
+> `release/agentmoss-agentgate/docs/development/`）。后续新增其他项目发布时使用 `release/<project>/`，互不混用。
+
 本文说明各目录的职责与归属，回答两个问题：**某类内容应该放在哪里**、**修改后受哪个版本影响**。
 
 ## 1. 仓库与组件
@@ -8,10 +14,10 @@
 |---|---|---|
 | `AgentMoss/` | 安全分析引擎与服务 | 共享核心，包含规则、检出引擎、HTTP 服务、Console、CLI、测试与交付配置 |
 | `AgentGate/` | 薄采集网关（shared + v1） | Python-only，负责采集 Agent 工具调用上下文并转发 AgentMoss；不含 v3 / TS |
-| `profiles/` | 发布配置 | 只放 YAML 配置，描述每个交付版本的范围、组件与叠加层。注意：仓库根 `profiles/` 是**发布配置**，`agent_moss/profiles/` 是**操作系统 Profile**（Linux/Windows/macOS），二者不要混淆 |
+| `release/agentmoss-agentgate/profiles/`（基线仓：`profiles/`） | 发布配置 | 只放 YAML 配置，描述每个交付版本的范围、组件与叠加层。注意：发布配置目录是**发布配置**，`agent_moss/profiles/` 是**操作系统 Profile**（Linux/Windows/macOS），二者不要混淆 |
 | `overlays/` | 版本覆盖层 | 需要叠加到特定交付版本的规则/测试；客户专属内容（如 `customer-bank`）不入公开仓 |
-| `scripts/build_profile.py` | 交付树构建脚本 | 复制核心、应用排除项、叠加 overlay、生成 `edition_scope.json` |
-| `docs/development/` | 开发与发布指导 | 本文、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md` |
+| `release/agentmoss-agentgate/scripts/build_profile.py`（基线仓：`scripts/build_profile.py`） | 交付树构建脚本 | 复制核心、应用排除项、叠加 overlay、生成 `edition_scope.json` |
+| `release/agentmoss-agentgate/docs/development/`（基线仓：`docs/development/`） | 开发与发布指导 | 本文、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md` |
 
 ## 2. AgentMoss 目录职责
 
