@@ -9,10 +9,14 @@
 
 用法（在 openEuler 仓或基线仓根目录执行）：
 
-    python3 scripts/build_profile.py --repo ~/gitcode/AgentSecurity \\
-        --profile customer-bank-agent-server \\
-        --overlay-root ~/gitcode/AgentMoss/overlays \\
+    # openEuler 源码仓：发布资产统一收拢在 release/agentmoss-agentgate/ 下
+    python3 release/agentmoss-agentgate/scripts/build_profile.py --repo ~/gitcode/AgentSecurity \
+        --profile customer-bank-agent-server \
+        --overlay-root ~/gitcode/AgentMoss/overlays \
         --output /tmp/agentmoss-staging
+
+    # 基线仓：路径去掉 release/agentmoss-agentgate/ 前缀
+    python3 scripts/build_profile.py --repo . --profile host-xiaoo --output /tmp/agentmoss-staging
 
 输出目录结构：
 
@@ -220,9 +224,13 @@ def load_profile(repo: Path, name_or_path: str) -> tuple[dict, str]:
     if candidate.is_file():
         path = candidate
     else:
-        path = repo / "profiles" / f"{name_or_path}.yaml"
-        if not path.is_file():
-            path = repo / "profiles" / name_or_path
+        candidates = [
+            repo / "profiles" / f"{name_or_path}.yaml",
+            repo / "release" / "agentmoss-agentgate" / "profiles" / f"{name_or_path}.yaml",
+            repo / "profiles" / name_or_path,
+            repo / "release" / "agentmoss-agentgate" / "profiles" / name_or_path,
+        ]
+        path = next((c for c in candidates if c.is_file()), candidates[0])
     if not path.is_file():
         raise SystemExit(f"找不到 profile：{name_or_path}")
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}

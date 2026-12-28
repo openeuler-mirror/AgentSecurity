@@ -1,5 +1,11 @@
 # 修改指南：改什么、改哪里
 
+
+> **路径约定**：基线仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
+> openEuler 源码仓统一收拢在 `release/agentmoss-agentgate/` 下
+> （`release/agentmoss-agentgate/profiles/`、`release/agentmoss-agentgate/scripts/build_profile.py`、
+> `release/agentmoss-agentgate/docs/development/`）。后续新增其他项目发布时使用 `release/<project>/`，互不混用。
+
 先判断改动属于哪一类，再按对应位置修改；不要为了某个版本复制一套核心代码。
 
 | 我要修改 | 修改位置 | 配套动作 |
@@ -25,8 +31,8 @@ AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH="$PWD" python3 -m pytest tests -q
 # 基线 TS 全量
 cd ts && AGENT_MOSS_DISABLE_LLM=1 npx vitest run
 
-# 按 profile 生成交付树
-python3 scripts/build_profile.py --repo . \
+# 按 profile 生成交付树（openEuler 源码仓；基线仓去掉 release/agentmoss-agentgate/ 前缀）
+python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
   --profile customer-bank-agent-server --overlay-root /path/to/overlays \
   --output /tmp/agentmoss-staging
 
