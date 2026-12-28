@@ -1,6 +1,7 @@
 # Claude / agent local state
 .claude
 .agents
+/AGENTS.md
 
 # Rust build output
 /target/

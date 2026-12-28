@@ -19,6 +19,7 @@ pub mod admin;
 pub mod capture;
 pub mod config;
 pub mod credential;
+pub mod identity;
 pub mod ingress;
 pub mod log;
 pub mod proxy;

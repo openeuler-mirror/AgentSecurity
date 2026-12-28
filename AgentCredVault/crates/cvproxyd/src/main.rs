@@ -14,6 +14,7 @@ use cvproxyd::admin;
 use cvproxyd::capture::{self, Iptables};
 use cvproxyd::config::{self, CaptureMode, Settings};
 use cvproxyd::credential::{self, Ctx, Runtime, StoreClient};
+use cvproxyd::identity::{IdentityResolver, SandboxIdentityLookup};
 use cvproxyd::ingress;
 use cvproxyd::log;
 use cvproxyd::proxy;
@@ -184,6 +185,15 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
     let rt = Runtime::build(credentials, settings.upstream_ca.clone()).context("build runtime")?;
     let shared = credential::shared(rt);
 
+    let identity: Option<Arc<dyn SandboxIdentityLookup>> = if settings.user_isolation {
+        let resolver = Arc::new(IdentityResolver::new_default());
+        resolver.clone().spawn_refresh_loop();
+        eprintln!("cvproxyd: data-plane user isolation enabled");
+        Some(resolver)
+    } else {
+        None
+    };
+
     spawn_store_heartbeat(store.clone());
 
     let refresh_gate = credential::RefreshGate::new();
@@ -271,7 +281,12 @@ async fn run_daemon(args: RunArgs) -> Result<()> {
         "cvproxyd: transparent capture {listen}; store {}",
         settings.store_socket.display()
     );
-    let plane = Arc::new(proxy::DataPlane::new(shared, Some(mitm), "transparent"));
+    let plane = Arc::new(proxy::DataPlane::new(
+        shared,
+        Some(mitm),
+        "transparent",
+        identity,
+    ));
     tokio::spawn(async move { ingress::run_transparent(transparent_listener, plane).await });
 
     shutdown_signal().await;

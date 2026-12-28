@@ -31,6 +31,7 @@ use crate::credential::{
     contains_anchor, matches_any, strip_one_trailing_dot, BoxError, CredentialType, Entry,
     HostPattern, ResBody, Runtime, Shared, DISCOVERY_ANCHORS,
 };
+use crate::identity::{SandboxIdentityLookup, SandboxIdentityState};
 use crate::log::{self, Audit};
 use crate::trust::Mitm;
 
@@ -114,8 +115,7 @@ impl Target {
                     }
                     Ok(Target::Ip(ip))
                 } else {
-                    let pattern =
-                        HostPattern::parse(sni).map_err(|_| "invalid SNI hostname")?;
+                    let pattern = HostPattern::parse(sni).map_err(|_| "invalid SNI hostname")?;
                     Ok(Target::Dns(pattern.host))
                 }
             }
@@ -199,6 +199,16 @@ pub struct Transparent {
     /// is not part of the credential snapshot.
     pub mitm: Option<Arc<Mitm>>,
     pub ingress: &'static str,
+    /// Optional local sandbox identity resolver. Lookup is deferred until a
+    /// registered fakecred survives the cheap checks.
+    pub identity_resolver: Option<Arc<dyn SandboxIdentityLookup>>,
+    pub peer_ip: IpAddr,
+}
+
+#[derive(Clone)]
+struct IdentityContext {
+    resolver: Option<Arc<dyn SandboxIdentityLookup>>,
+    peer_ip: IpAddr,
 }
 
 /// Per-connection data-plane context, assembled once by the composition root.
@@ -210,14 +220,21 @@ pub struct DataPlane {
     shared: Shared,
     mitm: Option<Arc<Mitm>>,
     ingress: &'static str,
+    identity_resolver: Option<Arc<dyn SandboxIdentityLookup>>,
 }
 
 impl DataPlane {
-    pub fn new(shared: Shared, mitm: Option<Arc<Mitm>>, ingress: &'static str) -> DataPlane {
+    pub fn new(
+        shared: Shared,
+        mitm: Option<Arc<Mitm>>,
+        ingress: &'static str,
+        identity_resolver: Option<Arc<dyn SandboxIdentityLookup>>,
+    ) -> DataPlane {
         DataPlane {
             shared,
             mitm,
             ingress,
+            identity_resolver,
         }
     }
 
@@ -238,6 +255,8 @@ impl DataPlane {
                 shared: self.shared.clone(),
                 mitm: self.mitm.clone(),
                 ingress: self.ingress,
+                identity_resolver: self.identity_resolver.clone(),
+                peer_ip: peer.ip(),
             },
             protocol,
         )
@@ -313,7 +332,13 @@ where
         shared,
         mitm: _,
         ingress,
+        identity_resolver,
+        peer_ip,
     } = conn;
+    let identity = IdentityContext {
+        resolver: identity_resolver,
+        peer_ip,
+    };
     serve_h1(
         TokioIo::new(stream),
         orig,
@@ -321,6 +346,7 @@ where
         ingress,
         Protocol::Http,
         TargetSource::Request,
+        identity,
     )
     .await;
 }
@@ -370,12 +396,14 @@ async fn serve_h1<S>(
     ingress: &'static str,
     protocol: Protocol,
     source: TargetSource,
+    identity: IdentityContext,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let svc = service_fn(move |req| {
         let shared = shared.clone();
         let source = source.clone();
+        let identity = identity.clone();
         async move {
             let target = match source {
                 TargetSource::Fixed(target) => Ok(target),
@@ -389,7 +417,7 @@ async fn serve_h1<S>(
                 }
             };
             let rt = crate::credential::snapshot(&shared).await;
-            handle_transparent_request(req, rt, target, orig, ingress, protocol).await
+            handle_transparent_request(req, rt, target, orig, ingress, protocol, identity).await
         }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -409,7 +437,13 @@ where
         shared,
         mitm,
         ingress,
+        identity_resolver,
+        peer_ip,
     } = conn;
+    let identity = IdentityContext {
+        resolver: identity_resolver,
+        peer_ip,
+    };
     let Some(mitm) = mitm else {
         eprintln!("{ingress}: no MITM CA; closing");
         return;
@@ -447,6 +481,7 @@ where
         ingress,
         Protocol::Tls,
         TargetSource::Fixed(target),
+        identity,
     )
     .await;
 }
@@ -458,10 +493,15 @@ async fn handle_transparent_request(
     orig: SocketAddr,
     ingress: &'static str,
     protocol: Protocol,
+    identity: IdentityContext,
 ) -> Result<Response<ResBody>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    match transparent_dispatch(req, &rt, &target, orig, method, path, ingress, protocol).await {
+    match transparent_dispatch(
+        req, &rt, &target, orig, method, path, ingress, protocol, identity,
+    )
+    .await
+    {
         Ok(resp) => Ok(resp),
         Err(ProxyError::Reject(code, msg)) => Ok(text_response(code, msg)),
         Err(ProxyError::Internal(e)) => {
@@ -481,6 +521,7 @@ async fn transparent_dispatch(
     path: String,
     ingress: &'static str,
     protocol: Protocol,
+    identity: IdentityContext,
 ) -> Result<Response<ResBody>, ProxyError> {
     // The inner Host must agree with the handshake target. HTTP/1.0 may omit
     // it. Exactly one Host is accepted; duplicates are a smuggling shape.
@@ -571,6 +612,11 @@ async fn transparent_dispatch(
                         path: &path,
                         status: StatusCode::FORBIDDEN.as_u16(),
                         decision: "reject",
+                        sandbox_user: "-",
+                        sandbox_runtime: "-",
+                        sandbox_environment: "-",
+                        identity_source: "not-resolved",
+                        reason: "credential_protocol_mismatch",
                     });
                     return Err(ProxyError::Reject(
                         StatusCode::FORBIDDEN,
@@ -606,6 +652,28 @@ async fn transparent_dispatch(
         eprintln!("{ingress}: warning: substituting credentials over plaintext HTTP");
     }
 
+    // Identity lookup is intentionally last: only requests that still have at
+    // least one candidate after all cheap checks pay for it.
+    let identity_state = match identity.resolver.as_deref() {
+        None => Some(SandboxIdentityState::Disabled),
+        Some(resolver) if !candidates.is_empty() => Some(SandboxIdentityState::from_resolved(
+            resolver.resolve(identity.peer_ip).await,
+        )),
+        Some(_) => None,
+    };
+    if let Some(identity) = identity_state.as_ref() {
+        enforce_user_isolation(
+            ingress,
+            protocol,
+            &method,
+            &path,
+            target,
+            orig,
+            identity,
+            &candidates,
+        )?;
+    }
+
     let substitutions: Vec<Substitution> = candidates
         .into_iter()
         .map(|entry| Substitution {
@@ -627,8 +695,71 @@ async fn transparent_dispatch(
         &substitutions,
         ingress,
         protocol,
+        identity_state.as_ref(),
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enforce_user_isolation(
+    ingress: &'static str,
+    protocol: Protocol,
+    method: &Method,
+    path: &str,
+    target: &Target,
+    orig: SocketAddr,
+    identity: &SandboxIdentityState,
+    candidates: &[Arc<Entry>],
+) -> Result<(), ProxyError> {
+    for entry in candidates {
+        let (reason, message) = match identity {
+            SandboxIdentityState::Disabled => return Ok(()),
+            SandboxIdentityState::Unknown => ("identity_unknown", "sandbox identity is unknown"),
+            SandboxIdentityState::Resolved(sandbox) => {
+                if entry.user_name.is_empty() {
+                    ("credential_user_missing", "credential owner is missing")
+                } else if sandbox.user_name != entry.user_name {
+                    ("sandbox_user_mismatch", "sandbox user mismatch")
+                } else {
+                    continue;
+                }
+            }
+        };
+        let host_label = format!("{}:{}", target.host(), orig.port());
+        let (sandbox_user, sandbox_runtime, sandbox_environment, identity_source) =
+            identity.audit_fields();
+        eprintln!(
+            "{ingress}: reject credential {} for {}: {reason}",
+            entry.name, host_label
+        );
+        log::audit(&Audit {
+            ingress,
+            protocol: protocol.as_str(),
+            user_id: &entry.user_id,
+            user_name: &entry.user_name,
+            name: &entry.name,
+            fake_cred: &entry.fake_cred,
+            host: &host_label,
+            method: method.as_str(),
+            path,
+            status: StatusCode::FORBIDDEN.as_u16(),
+            decision: "reject",
+            sandbox_user,
+            sandbox_runtime,
+            sandbox_environment,
+            identity_source,
+            reason,
+        });
+        return Err(ProxyError::Reject(StatusCode::FORBIDDEN, message));
+    }
+    Ok(())
+}
+
+fn audit_identity_fields(identity: Option<&SandboxIdentityState>) -> (&str, &str, &str, &str) {
+    match identity {
+        Some(identity) => identity.audit_fields(),
+        None => ("-", "-", "-", "not-resolved"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,6 +773,7 @@ async fn forward_transparent(
     rewrite: &[Substitution],
     ingress: &'static str,
     protocol: Protocol,
+    identity: Option<&SandboxIdentityState>,
 ) -> Result<Response<ResBody>, ProxyError> {
     let headers = rewrite_headers(&req, rewrite)?;
     reject_anchor_left(ingress, &headers, rewrite)?;
@@ -660,6 +792,8 @@ async fn forward_transparent(
     let user_names = audit_users(rewrite, |s| &s.user_name);
     let body = req.into_body().map_err(BoxError::from).boxed();
     let host_label = format!("{}:{}", target.host(), orig.port());
+    let (sandbox_user, sandbox_runtime, sandbox_environment, identity_source) =
+        audit_identity_fields(identity);
     let upstream = match send_origin(
         rt,
         orig,
@@ -688,6 +822,11 @@ async fn forward_transparent(
                 path,
                 status: StatusCode::BAD_GATEWAY.as_u16(),
                 decision: "error",
+                sandbox_user,
+                sandbox_runtime,
+                sandbox_environment,
+                identity_source,
+                reason: "upstream_error",
             });
             return Err(e.into());
         }
@@ -718,6 +857,11 @@ async fn forward_transparent(
         } else {
             "substitute"
         },
+        sandbox_user,
+        sandbox_runtime,
+        sandbox_environment,
+        identity_source,
+        reason: "-",
     });
 
     Ok(response)
@@ -1249,6 +1393,8 @@ mod tests {
                 shared,
                 mitm: None,
                 ingress: "test",
+                identity_resolver: None,
+                peer_ip: orig("127.0.0.1", 80).ip(),
             },
         ));
 
@@ -1332,6 +1478,8 @@ mod tests {
                 shared,
                 mitm: None,
                 ingress: "test",
+                identity_resolver: None,
+                peer_ip: orig("127.0.0.1", 80).ip(),
             },
         ));
 
@@ -1365,7 +1513,12 @@ mod tests {
 
         let fake = "fcred-0123456789abcdef0123456789abcdef";
         let runtime = crate::credential::Runtime::build(
-            credential_set(CredentialType::Https, fake, "real-https-secret", &["127.0.0.1"]),
+            credential_set(
+                CredentialType::Https,
+                fake,
+                "real-https-secret",
+                &["127.0.0.1"],
+            ),
             None,
         )
         .unwrap();
@@ -1378,6 +1531,8 @@ mod tests {
                 shared,
                 mitm: None,
                 ingress: "test",
+                identity_resolver: None,
+                peer_ip: orig("127.0.0.1", 80).ip(),
             },
         ));
 
@@ -1467,5 +1622,154 @@ mod tests {
             "{err:#}"
         );
         server.abort();
+    }
+
+    struct StaticIdentityLookup(Option<crate::identity::SandboxIdentity>);
+
+    impl SandboxIdentityLookup for StaticIdentityLookup {
+        fn lookup(&self, _peer_ip: IpAddr) -> Option<crate::identity::SandboxIdentity> {
+            self.0.clone()
+        }
+    }
+
+    fn identity_resolver_for(
+        identity: SandboxIdentityState,
+    ) -> Option<Arc<dyn SandboxIdentityLookup>> {
+        match identity {
+            SandboxIdentityState::Disabled => None,
+            SandboxIdentityState::Unknown => Some(Arc::new(StaticIdentityLookup(None))),
+            SandboxIdentityState::Resolved(identity) => {
+                Some(Arc::new(StaticIdentityLookup(Some(identity))))
+            }
+        }
+    }
+
+    fn resolved_identity(user: &str) -> SandboxIdentityState {
+        SandboxIdentityState::Resolved(crate::identity::SandboxIdentity {
+            user_name: user.to_string(),
+            runtime: crate::identity::SandboxRuntime::Supervisor,
+            environment_id: Some("adx-test".to_string()),
+            source: crate::identity::IdentitySource::JiuwenboxApi,
+        })
+    }
+
+    async fn send_plain_http_with_identity(fake: &str, identity: SandboxIdentityState) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = crate::credential::Runtime::build(
+            credential_set(CredentialType::Http, fake, "real-secret", &["127.0.0.1"]),
+            None,
+        )
+        .unwrap();
+        let shared = crate::credential::shared(runtime);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let proxy = tokio::spawn(serve_http(
+            server,
+            orig("127.0.0.1", 80),
+            Transparent {
+                shared,
+                mitm: None,
+                ingress: "test",
+                identity_resolver: identity_resolver_for(identity),
+                peer_ip: orig("127.0.0.1", 80).ip(),
+            },
+        ));
+        client
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\nAuthorization: Bearer {fake}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("proxy response timed out")
+            .unwrap();
+        proxy.await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn user_isolation_rejects_mismatched_sandbox_user() {
+        let fake = "fcred-0123456789abcdef0123456789abcdef";
+        let response = send_plain_http_with_identity(fake, resolved_identity("bob")).await;
+        assert!(response.contains("403"), "{response}");
+        assert!(response.contains("sandbox user mismatch"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn user_isolation_rejects_unknown_sandbox_identity() {
+        let fake = "fcred-0123456789abcdef0123456789abcdef";
+        let response = send_plain_http_with_identity(fake, SandboxIdentityState::Unknown).await;
+        assert!(response.contains("403"), "{response}");
+        assert!(
+            response.contains("sandbox identity is unknown"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_isolation_allows_matching_sandbox_user() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let fake = "fcred-0123456789abcdef0123456789abcdef";
+        let real = "real-http-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+            request
+        });
+
+        let runtime = crate::credential::Runtime::build(
+            credential_set(CredentialType::Http, fake, real, &["127.0.0.1"]),
+            None,
+        )
+        .unwrap();
+        let shared = crate::credential::shared(runtime);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let proxy = tokio::spawn(serve_http(
+            server,
+            addr,
+            Transparent {
+                shared,
+                mitm: None,
+                ingress: "test",
+                identity_resolver: identity_resolver_for(resolved_identity("alice")),
+                peer_ip: orig("127.0.0.1", 80).ip(),
+            },
+        ));
+        client
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {fake}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("proxy response timed out")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains("200 OK"), "{response}");
+        let on_wire = upstream.await.unwrap();
+        assert!(on_wire.contains(real), "{on_wire}");
+        proxy.await.unwrap();
     }
 }

@@ -74,6 +74,9 @@ pub struct FileConfig {
     /// Missing files are skipped with a warning; cvstore remains the source of
     /// truth after the import.
     pub bootstrap_credentials_file: Option<PathBuf>,
+    /// Enable data-plane user isolation. Only one boolean knob is exposed;
+    /// resolver paths/intervals are implementation details.
+    pub user_isolation: Option<bool>,
 }
 
 /// Fully resolved bootstrap settings, with defaults already applied.
@@ -91,6 +94,7 @@ pub struct Settings {
     pub listen_transparent: SocketAddr,
     pub capture: Option<CaptureConfig>,
     pub bootstrap_credentials_file: Option<PathBuf>,
+    pub user_isolation: bool,
 }
 
 impl Settings {
@@ -148,6 +152,7 @@ impl Settings {
             listen_transparent,
             capture,
             bootstrap_credentials_file: file.bootstrap_credentials_file,
+            user_isolation: file.user_isolation.unwrap_or(false),
         })
     }
 }
@@ -234,6 +239,22 @@ mod tests {
     fn credential_refresh_defaults_to_ten_seconds() {
         let settings = Settings::resolve(FileConfig::default()).expect("resolve");
         assert_eq!(settings.credential_refresh_ms, 10_000);
+        assert!(!settings.user_isolation);
+    }
+
+    #[test]
+    fn user_isolation_is_parsed_as_single_boolean() {
+        let file: FileConfig = serde_json::from_str(r#"{"user_isolation": true}"#).expect("parse");
+        let settings = Settings::resolve(file).expect("resolve");
+        assert!(settings.user_isolation);
+
+        let file: FileConfig = serde_json::from_str(r#"{"user_isolation": false}"#).expect("parse");
+        let settings = Settings::resolve(file).expect("resolve");
+        assert!(!settings.user_isolation);
+
+        let err = serde_json::from_str::<FileConfig>(r#"{"user_isolation": "yes"}"#)
+            .expect_err("non-boolean user_isolation must be rejected");
+        assert!(err.to_string().contains("invalid type"));
     }
 
     #[test]
@@ -268,10 +289,7 @@ mod tests {
     #[test]
     fn socket_paths_with_dot_components_are_rejected() {
         for (store, mgmt) in [
-            (
-                "/run/credsvault/store.sock",
-                "/run/./credsvault/mgmt.sock",
-            ),
+            ("/run/credsvault/store.sock", "/run/./credsvault/mgmt.sock"),
             (
                 "/run/credsvault/store.sock",
                 "/run/../run/credsvault/store.sock",

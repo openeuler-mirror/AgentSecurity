@@ -6,6 +6,7 @@
   "ca_cert_file": "__CONFIG__/tls/ca.crt",
   "ca_key_file": "__CONFIG__/tls/ca.key",
   "bootstrap_credentials_file": "__CONFIG__/credentials.seed.json",
+  "user_isolation": false,
   "capture": {
     "rules": [
       {
