@@ -11,6 +11,8 @@
 - **核心**：`AgentMoss/`、`AgentGate/` 各一份；
 - **profile**：`release/agentmoss-agentgate/profiles/<name>.yaml`（基线仓：`profiles/<name>.yaml`），只放配置，描述某个交付版本；
 - **overlay**：`overlays/<name>/`，叠加到交付树的差异内容，按需引用；
+- **overlay 模板**：`release/agentmoss-agentgate/overlays/_template/`（只读模板，复制到私有 overlay 根目录后改名使用）；
+- **多场景开发**：见 [SCENARIO_DEVELOPMENT.md](SCENARIO_DEVELOPMENT.md) 与 [AGENT_GUIDE.md](AGENT_GUIDE.md)；
 - **构建**：`release/agentmoss-agentgate/scripts/build_profile.py`（基线仓：`scripts/build_profile.py`）复制组件、应用排除项、叠加 overlay，并生成
   `agent_moss/edition_scope.json`。
 

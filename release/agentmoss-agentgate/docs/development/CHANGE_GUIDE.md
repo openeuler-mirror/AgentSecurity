@@ -6,6 +6,9 @@
 > （`release/agentmoss-agentgate/profiles/`、`release/agentmoss-agentgate/scripts/build_profile.py`、
 > `release/agentmoss-agentgate/docs/development/`）。后续新增其他项目发布时使用 `release/<project>/`，互不混用。
 
+> 场景开发前先读：[场景开发指南](SCENARIO_DEVELOPMENT.md)、[Agent 快速开发手册](AGENT_GUIDE.md)。
+> 多客户/新场景开发遵循“通用核心 / 通用 Agent·场景规则 / 私有 overlay / profile”四层分离。
+
 先判断改动属于哪一类，再按对应位置修改；不要为了某个版本复制一套核心代码。
 
 | 我要修改 | 修改位置 | 配套动作 |
@@ -16,7 +19,7 @@
 | 客户专属 bank 策略 | `overlays/customer-bank/agent_moss/scenarios/bank/rules.json` | 同步 `overlays/customer-bank/tests/`；**禁止改核心通用 bank 规则来凑客户口径** |
 | 某版本启用的 Agent / 场景或打包内容 | `profiles/<profile>.yaml` | 修改 `edition_scope` / `exclude` / `overlays` / `agent_gate.include`；跑 `build_profile.py` 验证输出 |
 | 新增版本（profile） | `profiles/<name>.yaml` | 更新 `profiles/README.md` 与 `RELEASE_PROFILES.md`；验证 `edition_scope.json` 与产物 |
-| 新增客户覆盖层 | `overlays/<name>/` | 在 profile 的 `overlays` 中引用；保持核心通用规则干净 |
+| 新增客户覆盖层 | 私有 `overlays/<name>/`（模板：`release/agentmoss-agentgate/overlays/_template/`） | 在 profile 的 `overlays` 中引用；保持核心通用规则干净；不要提交私有 overlay 到公开仓 |
 | 第三方 Agent 集成件 | `integrations/<name>/` | 保留许可证/NOTICE；按需在 profile 中控制是否排除 |
 | 性能套件 | `perf-kit/` | 更新说明；不影响核心判定 |
 | AgentGate | 基线 `AgentGate` 仓；openEuler 仓 `AgentGate/` 为投影（清单 `projection/openeuler-agentgate.yaml`，v1 打包覆盖在 `overlays/openeuler-agentgate/`） | 修改后同步投影并跑 AgentGate 测试 |

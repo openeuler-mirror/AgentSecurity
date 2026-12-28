@@ -22,7 +22,8 @@ AgentSecurity/
 │   └── agentmoss-agentgate/
 │       ├── profiles/       # AgentMoss/AgentGate 发布配置
 │       ├── scripts/        # AgentMoss/AgentGate 交付树构建脚本
-│       └── docs/development/ # 模块地图、修改指南、发布配置说明
+│       ├── docs/development/ # 模块地图、修改指南、发布配置说明、场景/Agent 开发手册
+│       └── overlays/_template/ # 私有 overlay 模板（公开仓不含真实客户 overlay）
 ├── AgentCredVault/         # Agent 工具凭据保险箱
 ├── AgentToolDynSandbox/    # Agent 工具动态沙箱
 ├── AgentPlugins/           # Agent 安全技能插件
@@ -31,8 +32,32 @@ AgentSecurity/
 
 > `release/` 下按项目/发布单元独立分目录（当前为 `agentmoss-agentgate/`）；后续其他组件有独立发布时使用 `release/<project>/`，不与 AgentMoss/AgentGate 混用。
 
-## 开发与交付
+## 开发与交付（按项目）
 
+> AI Coding Agent 请先读根目录 [`AGENTS.md`](AGENTS.md)。
+
+### AgentMoss / AgentGate
+
+- [Agent 快速开发手册](release/agentmoss-agentgate/docs/development/AGENT_GUIDE.md)：给 AI Agent 的任务路由、编辑边界、必跑命令。
+- [场景开发指南](release/agentmoss-agentgate/docs/development/SCENARIO_DEVELOPMENT.md)：openEuler/xiaoo、已有客户、新客户场景如何区分和开发。
 - [模块地图](release/agentmoss-agentgate/docs/development/MODULE_MAP.md)：各目录职责与版本差异层。
 - [修改指南](release/agentmoss-agentgate/docs/development/CHANGE_GUIDE.md)：改通用核心 / Agent 规则 / 场景规则 / 指定版本分别改哪里。
 - [发布配置说明](release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md)：如何用 `release/agentmoss-agentgate/profiles/` 与 `overlays/` 生成不同版本交付树。
+
+### AgentCredVault
+
+- [组件 README](AgentCredVault/README.md)
+- [配置说明](AgentCredVault/docs/configuration.md)
+- [凭据管理](AgentCredVault/docs/credential-management.md)
+- [systemd 部署](AgentCredVault/docs/systemd-deployment.md)
+
+### AgentToolDynSandbox
+
+- [组件 README](AgentToolDynSandbox/README.md)
+- [使用指南](AgentToolDynSandbox/docs/usage-guide.md)
+- [设计说明](AgentToolDynSandbox/docs/dyn-sandbox-design.md)
+
+### AgentPlugins
+
+- [agent-guardian SKILL](AgentPlugins/skills/agent-guardian/SKILL.md)
+- [xiaoo-guardian SKILL](AgentPlugins/skills/xiaoo-guardian/SKILL.md)

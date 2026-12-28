@@ -2,6 +2,8 @@
 
 本目录描述**同一份共享核心如何产出不同交付版本**。
 
+> 场景划分、现有 Agent/Scenario 归属与新客户接入步骤：见 [场景开发指南](../docs/development/SCENARIO_DEVELOPMENT.md) 和 [Agent 快速开发手册](../docs/development/AGENT_GUIDE.md)。
+
 - `profiles/*.yaml`（openEuler 仓位于 `release/agentmoss-agentgate/profiles/*.yaml`）：只放配置，不放代码。配置每个版本启用的 `agents` / `scenarios`、
   是否包含 AgentGate、包含哪些覆盖层（overlay）以及需要排除的核心文件。
 - `overlays/<name>/`：需要叠加到某个发布配置上的差异内容。当前唯一覆盖层是

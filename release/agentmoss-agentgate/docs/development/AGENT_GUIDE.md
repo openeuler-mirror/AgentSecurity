@@ -1,0 +1,93 @@
+# Agent 快速开发手册（AgentMoss / AgentGate）
+
+> **给 AI Coding Agent 的入口文档**：先读本文件，再按任务路由读对应文件。
+> 人类完整版见 [SCENARIO_DEVELOPMENT.md](SCENARIO_DEVELOPMENT.md)。
+
+## 0. 先判断任务属于哪个项目
+
+| 任务涉及 | 首先读 | 工作目录 |
+|---|---|---|
+| `AgentMoss` / `AgentGate` | 本文件 + `SCENARIO_DEVELOPMENT.md` + `MODULE_MAP.md` + `CHANGE_GUIDE.md` | `AgentMoss/`、`AgentGate/`、`release/agentmoss-agentgate/` |
+| `AgentCredVault` | `AgentCredVault/README.md`、`AgentCredVault/docs/` | `AgentCredVault/` |
+| `AgentToolDynSandbox` | `AgentToolDynSandbox/README.md`、`AgentToolDynSandbox/docs/usage-guide.md` | `AgentToolDynSandbox/` |
+| `AgentPlugins` | `AgentPlugins/skills/*/SKILL.md` | `AgentPlugins/` |
+
+不要在 AgentMoss/AgentGate 的文档中查找其他组件的开发规则；根 README 已按项目拆分入口。
+
+## 1. 路径与角色
+
+```text
+# openEuler 源码仓（本仓）
+AgentMoss/agent_moss/                         # 通用共享核心（Python-only 投影）
+AgentMoss/agent_moss/agents/<agent_id>/       # 通用 Agent 规则（公开核心）
+AgentMoss/agent_moss/scenarios/<scenario_id>/ # 通用场景规则（公开核心）
+AgentMoss/tests/                              # 核心测试 / JSON 用例
+AgentGate/agent_gate/                         # AgentGate shared + 薄 v1
+release/agentmoss-agentgate/profiles/         # 发布配置（按项目收拢）
+release/agentmoss-agentgate/scripts/build_profile.py  # 交付树构建脚本
+release/agentmoss-agentgate/overlays/_template/       # 私有 overlay 模板（只读模板）
+release/agentmoss-agentgate/docs/development/         # 开发文档
+# 基线仓（不是本仓）：profiles/、scripts/build_profile.py、docs/development/ 在根目录；
+# TS 双端实现、完整规则与内部文档只在基线仓维护。
+```
+
+## 2. 场景路由（最重要）
+
+| 场景 | profile | 编辑位置 | 私有 overlay | 禁止 |
+|---|---|---|---|---|
+| openEuler / xiaoo | `host-xiaoo.yaml` | `AgentMoss/agent_moss/agents/xiaoo/rules.json`；公共核心改动 `AgentMoss/agent_moss/` | 无 | 不要把客户规则写进 xiaoo/核心 |
+| 已有客户（boostkit） | `customer-bank-sandbox.yaml` / `customer-bank-agent-server.yaml` / `customer-bank-agent-windows.yaml` | 客户策略/测试只在私有外部 `overlays/customer-bank/`；公共核心改动才进 `AgentMoss/` | `overlays/customer-bank/`（公开仓没有） | 不提交客户 overlay/测试/名称；不把 policy 写进核心 `scenarios/bank/rules.json` |
+| 新客户 / 新场景 | 新建 `<neutral-name>-*.yaml` | 先用 `release/agentmoss-agentgate/overlays/_template/` 复制到私有 overlay；通用规则才进核心 `scenarios/<id>/` / `agents/<id>/` | 私有 `overlays/<name>/` | 不用客户名/团队名；不直接复制客户 overlay 到公开仓；不把客户私有规则写进核心 |
+
+**场景 ID 选择**：
+- 业务语义同 `bank` / `cloud` / `endpoint` → 复用对应 scenario_id，把客户差异放私有 overlay 的 `agent_moss/scenarios/<id>/rules.json`。
+- 全新语义 → 新建中性 `<new_id>`：通用规则进 `scenarios/<new_id>/rules.json` 与 `tests/cases/scenario/<new_id>/`；仅该客户使用的规则放私有 overlay。
+- Agent 规则：公开通用 Agent 放 `agents/<agent_id>/rules.json`；仅单客户 Agent 放私有 overlay 的 `agent_moss/agents/<agent_id>/rules.json`，并在 profile 的 `edition_scope.agents` 中启用。
+
+## 3. 修改路由（精确到文件）
+
+- **通用引擎/API/Console/CLI** → `AgentMoss/agent_moss/`；不要只改某个 profile/overlay 的副本。
+- **通用危险命令/敏感路径/L1-L3 规则** → 基线规则单一事实源与双端同步；本仓公开投影内只按基线同步流程改，补核心测试。
+- **AgentGate 通用能力** → `AgentGate/agent_gate/shared/` 或 `AgentGate/agent_gate/v1/`；不要复制 AgentMoss 判定逻辑。
+- **某 Agent 规则** → `AgentMoss/agent_moss/agents/<agent_id>/rules.json`（公开通用）或私有 overlay（客户专属），测试同步放 `AgentMoss/tests/cases/agent/` 或 overlay `tests/`。
+- **某场景规则** → `AgentMoss/agent_moss/scenarios/<scenario_id>/rules.json`（通用）或私有 overlay（客户差异）；测试放 `AgentMoss/tests/cases/scenario/<scenario_id>/` 或 overlay `tests/`。
+- **版本启用范围/打包** → `release/agentmoss-agentgate/profiles/<profile>.yaml`；修改 `edition_scope` / `excludes` / `overlays` / `agent_gate.include`；更新 `profiles/README.md`、`RELEASE_PROFILES.md`。
+- **新客户 profile**：确认是否可公开；当前公开仓 profile 目录是投影目标，客户敏感 profile 应先与维护者确认私有交付方式，使用中性名称。
+
+## 4. 必跑命令
+
+```bash
+# 从 openEuler 仓根目录构建：社区版（无 overlay）
+python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
+  --profile host-xiaoo --output /tmp/stage-host-xiaoo
+
+# 从 openEuler 仓根目录构建：客户版（私有 overlay 在仓库外）
+python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
+  --profile customer-bank-agent-server \
+  --overlay-root /path/to/private/overlays --output /tmp/stage-customer
+
+# 构建后确认 edition_scope
+cat /tmp/stage-customer/AgentMoss/agent_moss/edition_scope.json
+
+# 核心测试（在 openEuler 仓根目录）
+cd AgentMoss && AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH=. python3 -m pytest tests -q
+cd ../AgentGate && PYTHONPATH=".:../AgentMoss" AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest agent_gate/tests -q
+```
+
+## 5. 停止并询问人的条件
+
+遇到以下情况不要自行决定，先向维护者/用户确认：
+
+1. 需要把客户名称、客户私有策略、私有 overlay 或客户 profile 放入公开 openEuler 仓；
+2. 要修改通用核心默认判定行为、放宽/收紧安全规则，或会改变所有 profile 的行为；
+3. 要新增/改名 `scenario_id`、`agent_id` 或客户 profile 的公开命名；
+4. 要从 openEuler 仓反向修改基线专属文件（TODO：按回合流程处理）；
+5. 涉及 `AgentMoss/` 与 `AgentGate/` 之外组件（AgentCredVault/AgentToolDynSandbox/AgentPlugins）的发布配置。
+
+## 6. 提交前检查清单
+
+- [ ] 是否放在正确层级：核心 / 通用 Agent/场景规则 / 私有 overlay / profile？
+- [ ] 客户专属内容是否留在私有 overlay，没有进入公开核心/公开测试/公开 profile？
+- [ ] 是否补了对应测试（含 Allow/Deny 对照；客户测试在 overlay）？
+- [ ] 是否跑过 `build_profile.py` 并检查 `edition_scope.json` / `profile.json`？
+- [ ] 是否更新了相关文档（`SCENARIO_DEVELOPMENT.md`、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md`、`profiles/README.md`）？
