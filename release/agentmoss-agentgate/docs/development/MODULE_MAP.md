@@ -1,7 +1,7 @@
 # 模块地图（AgentMoss / AgentGate）
 
 
-> **路径约定**：基线仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
+> **路径约定**：主仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
 > openEuler 源码仓统一收拢在 `release/agentmoss-agentgate/` 下
 > （`release/agentmoss-agentgate/profiles/`、`release/agentmoss-agentgate/scripts/build_profile.py`、
 > `release/agentmoss-agentgate/docs/development/`）。后续新增其他项目发布时使用 `release/<project>/`，互不混用。
@@ -14,10 +14,10 @@
 |---|---|---|
 | `AgentMoss/` | 安全分析引擎与服务 | 共享核心，包含规则、检出引擎、HTTP 服务、Console、CLI、测试与交付配置 |
 | `AgentGate/` | 薄采集网关（shared + v1） | Python-only，负责采集 Agent 工具调用上下文并转发 AgentMoss；不含 v3 / TS |
-| `release/agentmoss-agentgate/profiles/`（基线仓：`profiles/`） | 发布配置 | 只放 YAML 配置，描述每个交付版本的范围、组件与叠加层。注意：发布配置目录是**发布配置**，`agent_moss/profiles/` 是**操作系统 Profile**（Linux/Windows/macOS），二者不要混淆 |
+| `release/agentmoss-agentgate/profiles/`（主仓：`profiles/`） | 发布配置 | 只放 YAML 配置，描述每个交付版本的范围、组件与叠加层。注意：发布配置目录是**发布配置**，`agent_moss/profiles/` 是**操作系统 Profile**（Linux/Windows/macOS），二者不要混淆 |
 | `overlays/` | 版本覆盖层 | 需要叠加到特定交付版本的规则/测试；客户专属内容（如 `customer-bank`）不入公开仓 |
-| `release/agentmoss-agentgate/scripts/build_profile.py`（基线仓：`scripts/build_profile.py`） | 交付树构建脚本 | 复制核心、应用排除项、叠加 overlay、生成 `edition_scope.json` |
-| `release/agentmoss-agentgate/docs/development/`（基线仓：`docs/development/`） | 开发与发布指导 | 本文、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md`、`SCENARIO_DEVELOPMENT.md`、`AGENT_GUIDE.md` |
+| `release/agentmoss-agentgate/scripts/build_profile.py`（主仓：`scripts/build_profile.py`） | 交付树构建脚本 | 复制核心、应用排除项、叠加 overlay、生成 `edition_scope.json` |
+| `release/agentmoss-agentgate/docs/development/`（主仓：`docs/development/`） | 开发与发布指导 | 本文、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md`、`DELIVERY_LINE_DEVELOPMENT.md`、`AGENT_GUIDE.md` |
 | `release/agentmoss-agentgate/overlays/_template/` | 私有 overlay 模板 | 复制到私有 overlay 根目录后改名使用；不是公开真实 overlay |
 
 ## 2. AgentMoss 目录职责
@@ -49,8 +49,8 @@
 - **差异用配置表达**：`profiles/*.yaml` 控制启用范围、包含组件、排除项与 overlay；
 - **客户专属内容隔离**：客户 bank 策略与客户专属用例放私有 `overlays/customer-bank/`，
   不放进核心通用 `agent_moss/scenarios/bank/rules.json`，也不进入公开 openEuler 仓；
-- **多场景开发**：先读 `SCENARIO_DEVELOPMENT.md` 与 `AGENT_GUIDE.md` 的场景归属表，再决定改核心、通用规则、私有 overlay 还是 profile；
-- **不在场景仓复制第二份核心**：场景仓（openEuler `AgentSecurity`）由基线投影，
+- **多交付线开发**：先读 `DELIVERY_LINE_DEVELOPMENT.md` 与 `AGENT_GUIDE.md` 的交付线归属表，再决定改核心、通用规则、私有 overlay 还是 profile；
+- **不在发行源码仓复制第二份核心**：发行源码仓（openEuler `AgentSecurity`）由主仓投影，
   通过同一份核心和 profile 构建各版本。
 
 ## 4. AgentGate 目录职责

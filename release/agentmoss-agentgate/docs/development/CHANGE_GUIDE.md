@@ -1,12 +1,12 @@
 # 修改指南：改什么、改哪里
 
 
-> **路径约定**：基线仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
+> **路径约定**：主仓的发布资产位于仓库根 `profiles/`、`scripts/build_profile.py`、`docs/development/`；
 > openEuler 源码仓统一收拢在 `release/agentmoss-agentgate/` 下
 > （`release/agentmoss-agentgate/profiles/`、`release/agentmoss-agentgate/scripts/build_profile.py`、
 > `release/agentmoss-agentgate/docs/development/`）。后续新增其他项目发布时使用 `release/<project>/`，互不混用。
 
-> 场景开发前先读：[场景开发指南](SCENARIO_DEVELOPMENT.md)、[Agent 快速开发手册](AGENT_GUIDE.md)。
+> 场景开发前先读：[交付线开发指南](DELIVERY_LINE_DEVELOPMENT.md)、[Agent 快速开发手册](AGENT_GUIDE.md)。
 > 多客户/新场景开发遵循“通用核心 / 通用 Agent·场景规则 / 私有 overlay / profile”四层分离。
 
 先判断改动属于哪一类，再按对应位置修改；不要为了某个版本复制一套核心代码。
@@ -22,8 +22,8 @@
 | 新增客户覆盖层 | 私有 `overlays/<name>/`（模板：`release/agentmoss-agentgate/overlays/_template/`） | 在 profile 的 `overlays` 中引用；保持核心通用规则干净；不要提交私有 overlay 到公开仓 |
 | 第三方 Agent 集成件 | `integrations/<name>/` | 保留许可证/NOTICE；按需在 profile 中控制是否排除 |
 | 性能套件 | `perf-kit/` | 更新说明；不影响核心判定 |
-| AgentGate | 基线 `AgentGate` 仓；openEuler 仓 `AgentGate/` 为投影（清单 `projection/openeuler-agentgate.yaml`，v1 打包覆盖在 `overlays/openeuler-agentgate/`） | 修改后同步投影并跑 AgentGate 测试 |
-| 版本号 / openEuler 制品 | 基线版本文件 → openEuler 源码仓版本文件 → 制品仓 spec/changelog | 沿用现有版本同步与制品提交流程 |
+| AgentGate | 主仓 `AgentGate`；openEuler 仓 `AgentGate/` 为投影（清单 `projection/openeuler-agentgate.yaml`，v1 打包覆盖在 `overlays/openeuler-agentgate/`） | 修改后同步投影并跑 AgentGate 测试 |
+| 版本号 / openEuler 制品 | 主仓版本文件 → openEuler 源码仓版本文件 → 制品仓 spec/changelog | 沿用现有版本同步与制品提交流程 |
 
 ## 常用验证命令
 
@@ -34,7 +34,7 @@ AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH="$PWD" python3 -m pytest tests -q
 # 基线 TS 全量
 cd ts && AGENT_MOSS_DISABLE_LLM=1 npx vitest run
 
-# 按 profile 生成交付树（openEuler 源码仓；基线仓去掉 release/agentmoss-agentgate/ 前缀）
+# 按 profile 生成交付树（openEuler 源码仓；主仓去掉 release/agentmoss-agentgate/ 前缀）
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
   --profile customer-bank-agent-server --overlay-root /path/to/overlays \
   --output /tmp/agentmoss-staging

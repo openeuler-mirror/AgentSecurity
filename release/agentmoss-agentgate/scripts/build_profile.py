@@ -7,7 +7,7 @@
   叠加哪些 overlay、交付形态）；
 - overlays/<name>/：需要叠加到该版本的差异内容（例如客户 bank 策略与客户专属测试）。
 
-用法（在 openEuler 仓或基线仓根目录执行）：
+用法（在 openEuler 发行源码仓或主仓根目录执行）：
 
     # openEuler 源码仓：发布资产统一收拢在 release/agentmoss-agentgate/ 下
     python3 release/agentmoss-agentgate/scripts/build_profile.py --repo ~/gitcode/AgentSecurity \
@@ -15,7 +15,7 @@
         --overlay-root ~/gitcode/AgentMoss/overlays \
         --output /tmp/agentmoss-staging
 
-    # 基线仓：路径去掉 release/agentmoss-agentgate/ 前缀
+    # 主仓（原基线仓）：路径去掉 release/agentmoss-agentgate/ 前缀
     python3 scripts/build_profile.py --repo . --profile host-xiaoo --output /tmp/agentmoss-staging
 
 输出目录结构：
@@ -61,7 +61,7 @@ SKIP_DIRS = {
 SKIP_FILES = {".DS_Store", ".coverage"}
 SKIP_SUFFIXES = (".pyc", ".pyo")
 
-# 基线仓根目录 -> 交付树：只复制这些顶层条目（docs 单独取 docs/delivery）
+# 主仓根目录 -> 交付树：只复制这些顶层条目（docs 单独取 docs/delivery）
 BASELINE_DELIVERY_ENTRIES = [
     "agent_moss",
     "config",
@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--overlay-root",
         default=None,
-        help="overlay 根目录（默认 <repo>/overlays；openEuler 仓可从基线仓传入）",
+        help="overlay 根目录（默认 <repo>/overlays；openEuler 发行源码仓可从主仓传入）",
     )
     args = ap.parse_args(argv)
 

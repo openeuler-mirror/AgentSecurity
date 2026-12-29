@@ -22,7 +22,7 @@ AgentSecurity/
 │   └── agentmoss-agentgate/
 │       ├── profiles/       # AgentMoss/AgentGate 发布配置
 │       ├── scripts/        # AgentMoss/AgentGate 交付树构建脚本
-│       ├── docs/development/ # 模块地图、修改指南、发布配置说明、场景/Agent 开发手册
+│       ├── docs/development/ # 模块地图、修改指南、发布配置说明、交付线/Agent 开发手册
 │       └── overlays/_template/ # 私有 overlay 模板（公开仓不含真实客户 overlay）
 ├── AgentCredVault/         # Agent 工具凭据保险箱
 ├── AgentToolDynSandbox/    # Agent 工具动态沙箱
@@ -39,7 +39,7 @@ AgentSecurity/
 ### AgentMoss / AgentGate
 
 - [Agent 快速开发手册](release/agentmoss-agentgate/docs/development/AGENT_GUIDE.md)：给 AI Agent 的任务路由、编辑边界、必跑命令。
-- [场景开发指南](release/agentmoss-agentgate/docs/development/SCENARIO_DEVELOPMENT.md)：openEuler/xiaoo、已有客户、新客户场景如何区分和开发。
+- [交付线开发指南](release/agentmoss-agentgate/docs/development/DELIVERY_LINE_DEVELOPMENT.md)：社区交付线（community）、客户专属交付线（customer）、新客户如何区分和开发。
 - [模块地图](release/agentmoss-agentgate/docs/development/MODULE_MAP.md)：各目录职责与版本差异层。
 - [修改指南](release/agentmoss-agentgate/docs/development/CHANGE_GUIDE.md)：改通用核心 / Agent 规则 / 场景规则 / 指定版本分别改哪里。
 - [发布配置说明](release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md)：如何用 `release/agentmoss-agentgate/profiles/` 与 `overlays/` 生成不同版本交付树。

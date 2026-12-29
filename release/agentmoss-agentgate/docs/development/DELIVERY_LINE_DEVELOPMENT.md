@@ -1,22 +1,30 @@
-# 场景开发指南（AgentMoss / AgentGate）
+# 交付线开发指南（AgentMoss / AgentGate）
 
-> 适用对象：在 openEuler 源码仓开发 `AgentMoss/`、`AgentGate/` 通用能力或场景差异的开发人员。
+> 适用对象：在 openEuler 发行源码仓开发 `AgentMoss/`、`AgentGate/` 通用能力或交付线差异的开发人员。
 > 配套文档：[模块地图](MODULE_MAP.md)、[修改指南](CHANGE_GUIDE.md)、[发布配置说明](RELEASE_PROFILES.md)、[Agent 快速开发手册](AGENT_GUIDE.md)。
+>
+> **称谓约定**：
+> - 原“基线仓”统一称 **主仓 / 主源码仓**（AgentMoss / AgentGate 私有源码事实源，代码/脚本中技术字段 `baseline` 暂不强制改名）；
+> - 原“场景仓”统一称 **发行源码仓**（本文指 openEuler `AgentSecurity`）；
+> - 原“制品仓”统一称 **发行制品仓**（spec / tarball）；
+> - **场景（scenario）**只用于 AgentMoss 的 `scenarios/<id>` / `AGENT_MOSS_SCENARIO` 等业务场景规则；
+> - 本文用 **交付线（delivery line）**表示跨场景的发布口径：`community`（社区）与 `customer`（客户专属）。
 
 ## 1. 先看结论：三层分离
 
 | 层级 | 放什么 | 当前位置 | 谁改 |
 |---|---|---|---|
 | 通用共享核心 | 引擎、HTTP 服务、Console、CLI、通用 L1/L2/L3 规则、AgentGate shared/v1 | `AgentMoss/agent_moss/`、`AgentGate/agent_gate/` | 任何通用能力开发；改核心后必须跑完整测试 |
-| 通用 Agent / 场景规则 | 可公开的 Agent 定制规则、通用场景规则 | `AgentMoss/agent_moss/agents/<agent_id>/rules.json`、`AgentMoss/agent_moss/scenarios/<scenario_id>/rules.json` | 场景/通用规则开发；不得写入客户专属 policy |
-| 发布差异层 | 某版本启用范围、排除项、客户专属策略与实际交付差异 | `release/agentmoss-agentgate/profiles/*.yaml` 与仓库外的私有 `overlays/<name>/` | 发布/场景负责人；客户专属内容只能放 overlay |
+| 通用 Agent / 场景规则 | 可公开的 Agent 定制规则、通用场景规则 | `AgentMoss/agent_moss/agents/<agent_id>/rules.json`、`AgentMoss/agent_moss/scenarios/<scenario_id>/rules.json` | 通用规则开发；不得写入客户专属 policy |
+| 发布差异层 | 某版本启用范围、排除项、客户专属策略与实际交付差异 | `release/agentmoss-agentgate/profiles/*.yaml` 与仓库外的私有 `overlays/<name>/` | 发布/交付线负责人；客户专属内容只能放 overlay |
 
-> 一个规则该放哪里：**通用行为 → 核心规则；业务场景差异 → 场景通用规则；单个客户差异 → overlay；某版本包含哪些内容 → profile**。
+> 一个规则该放哪里：**通用行为 → 核心规则；业务场景差异 → 通用场景规则；单个客户差异 → overlay；某版本包含哪些内容 → profile**。
 
 ## 2. 三类开发者如何定位
 
-### 2.1 openEuler / xiaoo 场景
+### 2.1 社区交付线 `community`（原 openEuler + xiaoO 定制）
 
+- **交付线**：`community`（社区版；当前 openEuler SP5 制品对应此线的 AgentMoss 交付）
 - **profile**：`release/agentmoss-agentgate/profiles/host-xiaoo.yaml`
 - **运行时范围**：`agent_moss/edition_scope.json` = `{"agents":["xiaoo"],"scenarios":[]}`
 - **主要开发位置**：
@@ -31,7 +39,7 @@
   ```
 - **注意**：`host-xiaoo` 不带 overlay，公开仓可直接构建。改通用核心规则会影响所有 profile，必须跑全量测试。
 
-### 2.2 已有客户场景（boostkit / customer-bank）
+### 2.2 客户专属交付线 `customer`（当前 profile：`customer-bank-*`）
 
 - **profiles**：
   - `release/agentmoss-agentgate/profiles/customer-bank-sandbox.yaml`
@@ -54,7 +62,7 @@
   - 启用范围/排除项/是否包含 AgentGate → `release/agentmoss-agentgate/profiles/customer-bank-*.yaml`
   - 公共规则或引擎缺陷 → 核心 `AgentMoss/agent_moss/`，补公共测试后再验证客户 overlay 回归
 
-### 2.3 新客户 / 新场景（例如另一家客户的沙箱/服务器侧）
+### 2.3 新客户 / 新业务场景（例如另一家客户的沙箱/服务器侧）
 
 按以下顺序先做决策，不要直接复制客户隐私内容到公开核心：
 
@@ -98,14 +106,14 @@
 | `host-xiaoo` | Profile | `release/agentmoss-agentgate/profiles/host-xiaoo.yaml` | 公开社区版配置 | `agents=[xiaoo]`，无 overlay |
 | `customer-bank-*` | Profiles | `release/agentmoss-agentgate/profiles/customer-bank-*.yaml` | 客户版本配置；引用私有 `customer-bank` overlay（公开仓无 overlay） | 修改前确认客户交付范围 |
 | `customer-bank` | Overlay | **私有 overlay 根目录**的 `overlays/customer-bank/`（不在公开仓） | 客户专属策略/规则/测试唯一来源 | 通过 `build_profile.py --overlay-root` 传入 |
-| `release/agentmoss-agentgate/overlays/_template/` | 模板 | 公开仓模板目录 | 只读模板，复制到私有 overlay 根目录后改名使用 | 不是可构建的真实 overlay |
+| `release/agentmoss-agentgate/overlays/_template/` | 模板 | 公开仓模板目录 | 只读模板，复制到私有 overlay 根目录后改名使用 | 不是可构建的真实 overlay；无客户/场景标识 |
 
 ## 4. 开发边界与流程
 
 ### 4.1 两种开发来源
 
-- **内部场景开发（含私有 overlay）**：改基线仓 `AgentMoss` / `AgentGate` 的通用核心与私有 overlay，按项目发布流程同步/回合到 openEuler 仓；不要把客户私有规则直接提交到公开 openEuler 仓。
-- **外部 openEuler 社区开发**：向 openEuler `AgentSecurity` 提交 PR（如新增/修复 `AgentMoss/` 或 `AgentGate/` 通用能力）；合并后维护者按同步流程回合基线。公开 PR 不得包含客户私有 overlay/客户名称/客户专属测试。
+- **内部交付线开发（含私有 overlay）**：改主仓 `AgentMoss` / `AgentGate` 的通用核心与私有 overlay，按项目发布流程同步/回合到 openEuler 发行源码仓；不要把客户私有规则直接提交到公开 openEuler 仓。
+- **社区/外部开发**：向 openEuler 发行源码仓 `AgentSecurity` 提交 PR（如新增/修复 `AgentMoss/` 或 `AgentGate/` 通用能力）；合并后维护者按同步流程回合主仓。公开 PR 不得包含客户私有 overlay/客户名称/客户专属测试。
 
 ### 4.2 修改位置速查
 
@@ -114,7 +122,7 @@
 | 通用判定/引擎/API/Console/CLI | `AgentMoss/agent_moss/...`（同步基线/TS 流程） | 不要只改某个 profile/overlay 里的副本 |
 | AgentGate 通用能力 | `AgentGate/agent_gate/shared/` 或 `v1/` | 不要在 AgentGate 里复制 AgentMoss 判定逻辑 |
 | xiaoo 社区 Agent 规则 | `AgentMoss/agent_moss/agents/xiaoo/rules.json` | 不要写客户专属规则 |
-| 通用场景规则 | `AgentMoss/agent_moss/scenarios/<id>/rules.json` + 核心测试 | 不要把客户 policy 写进核心场景文件 |
+| 通用业务场景规则 | `AgentMoss/agent_moss/scenarios/<id>/rules.json` + 核心测试 | 不要把客户 policy 写进核心场景文件 |
 | 单个客户策略/规则/测试 | 私有 `overlays/<name>/...` | 不要提交到公开 openEuler 仓 |
 | 版本启用范围/打包 | `release/agentmoss-agentgate/profiles/<profile>.yaml` | 不要在核心硬编码 `if customer` 分支 |
 
@@ -122,5 +130,5 @@
 
 1. 通用核心改动：Python 测试 +（在基线/双端流程中）TS 测试与 parity；
 2. profile 改动：`build_profile.py` 构建指定 profile，检查输出 `AgentMoss/agent_moss/edition_scope.json`、`profile.json`；
-3. 客户/新场景：私有 overlay 测试 + `build_profile.py --overlay-root` 构建后的交付树测试；
+3. 客户专属 / 新交付配置：私有 overlay 测试 + `build_profile.py --overlay-root` 构建后的交付树测试；
 4. 公开仓提交前确认：无客户名称/团队名/私有 overlay 内容、无 `profiles` 私有路径泄露。
