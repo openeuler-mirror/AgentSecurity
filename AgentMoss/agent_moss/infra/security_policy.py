@@ -234,8 +234,6 @@ def _reject_symlink_chain(path: Path) -> None:
             continue
         if stat.S_ISLNK(st.st_mode):
             raise OSError(f"拒绝符号链接路径分量: {cur}")
-        if cur == path:
-            return
         parent = cur.parent
         if parent == cur:
             return

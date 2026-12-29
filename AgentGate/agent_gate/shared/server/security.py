@@ -225,8 +225,6 @@ def _reject_symlink_chain(path: Path) -> None:
             continue
         if stat.S_ISLNK(st.st_mode):
             raise OSError(f"拒绝符号链接路径分量: {cur}")
-        if cur == path:
-            return
         parent = cur.parent
         if parent == cur:
             return
@@ -417,6 +415,9 @@ def _ensure_auto_token() -> str:
     """
     path = auth_token_path()
     try:
+        # ensure_private_dir() 会捕获 OSError 并只返回 False，提前显式检查
+        # 祖先 symlink 以保留具体错误原因给 auth_config_error()。
+        _reject_symlink_chain(path.parent)
         if not ensure_private_dir(path.parent):
             raise RuntimeError(f"无法创建/收紧 token 目录（权限或属主异常）: {path.parent}")
 
