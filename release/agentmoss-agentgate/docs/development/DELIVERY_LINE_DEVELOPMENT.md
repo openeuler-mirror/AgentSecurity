@@ -39,8 +39,9 @@
   ```
 - **注意**：`host-xiaoo` 不带 overlay，公开仓可直接构建。改通用核心规则会影响所有 profile，必须跑全量测试。
 
-### 2.2 客户专属交付线 `customer`（当前 profile：`customer-bank-*`）
+### 2.2 客户专属交付线 `customer`（当前 `customer-01`，历史 profile 名：`customer-bank-*`）
 
+- **客户代号**：`customer-01`（当前 profile 沿用历史名称 `customer-bank-*`；新客户从 `customer-02` 开始按顺序编号）
 - **profiles**：
   - `release/agentmoss-agentgate/profiles/customer-bank-sandbox.yaml`
   - `release/agentmoss-agentgate/profiles/customer-bank-agent-windows.yaml`
@@ -94,11 +95,11 @@
    ```
    客户专属测试放私有 overlay 的 `tests/`，不要放进公开核心测试。
 
-### 2.4 多客户专属交付线如何开发和管理（如客户 B / `<customer-code>`）
+### 2.4 多客户专属交付线如何开发和管理（如 `customer-02` / `<customer-code>`）
 
 新增一个客户专属交付线时，**不要新建 `release/<project>/`**；只要仍属于 AgentMoss + AgentGate 产品，统一挂在 `release/agentmoss-agentgate/` 这个项目发布单元下，用私有交付配置和私有 overlay 区分不同客户。
 
-**管理原则**：一个客户 = 一个私有代号 `<customer-code>` + 一组私有 profile + 一个私有 overlay；公开仓只保留中性模板和社区 profile，不出现客户实名/团队名/客户私有配置。
+**管理原则**：一个客户 = 一个按顺序分配的私有中性编号 `<customer-code>`（`customer-01`、`customer-02`、`customer-03`…）+ 一组私有 profile + 一个私有 overlay；公开仓只保留中性模板和社区 profile，不出现客户实名/团队名/客户私有配置。
 
 推荐私有交付目录（放在私有工作区，不在公开 openEuler 仓）：
 
@@ -106,11 +107,11 @@
 private-delivery/
 ├── registry.yaml                         # 私有台账（客户代号、负责人、版本、交付形态）
 ├── profiles/
-│   ├── customer-b-sandbox.yaml
-│   ├── customer-b-agent-windows.yaml
-│   └── customer-b-agent-server.yaml
+│   ├── customer-02-sandbox.yaml
+│   ├── customer-02-agent-windows.yaml
+│   └── customer-02-agent-server.yaml
 └── overlays/
-    └── customer-b/
+    └── customer-02/
         ├── agent_moss/
         │   ├── scenarios/<scenario_id>/rules.json   # 客户 policy/差异
         │   └── agents/<agent_id>/rules.json         # 仅该客户 Agent（按需）
@@ -120,7 +121,7 @@ private-delivery/
 
 开发步骤：
 
-1. **分配私有客户代号**：复制模板 `release/agentmoss-agentgate/overlays/_template/registry.example.yaml` 到私有交付目录 `registry.yaml`，登记 `<customer-code>`（例如 `customer-b`，禁止直接使用客户实名/团队名）；公开文档只写 `<customer-code>`。
+1. **分配私有客户代号**：复制模板 `release/agentmoss-agentgate/overlays/_template/registry.example.yaml` 到私有交付目录 `registry.yaml`，按顺序登记 `<customer-code>`（已在用的 `customer-01` 对应当前 `customer-bank-*` profile/私有 `customer-bank` overlay；新客户从 `customer-02` 开始，禁止使用客户实名/首字母/团队名）；公开文档只写 `<customer-code>`。
 2. **准备私有 overlay**：复制 `release/agentmoss-agentgate/overlays/_template/` 到 `private-delivery/overlays/<customer-code>/`，改名占位符；只放该客户的 policy/差异规则/测试，不复制整套核心。
 3. **选择业务场景 / Agent ID**：
    - 复用既有 `bank` / `cloud` / `endpoint`（推荐先复用）→ 在 overlay 中提供该客户的 `scenarios/<id>/rules.json`，`edition_scope.scenarios` 指向同一 ID；
@@ -130,10 +131,10 @@ private-delivery/
 5. **构建与验证**：从发行源码仓根目录执行，`--profile` 和 `--overlay-root` 指向私有目录：
    ```bash
    python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
-     --profile /path/to/private-delivery/profiles/customer-b-agent-server.yaml \
+     --profile /path/to/private-delivery/profiles/customer-02-agent-server.yaml \
      --overlay-root /path/to/private-delivery/overlays \
-     --output /tmp/stage-customer-b-agent-server
-   cat /tmp/stage-customer-b-agent-server/AgentMoss/agent_moss/edition_scope.json
+     --output /tmp/stage-customer-02-agent-server
+   cat /tmp/stage-customer-02-agent-server/AgentMoss/agent_moss/edition_scope.json
    # 核心回归 + 私有 overlay 测试（客户测试单独在私有目录执行）
    cd AgentMoss && AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH=. python3 -m pytest tests -q
    cd ../AgentGate && PYTHONPATH=".:../AgentMoss" AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest agent_gate/tests -q
@@ -152,8 +153,8 @@ private-delivery/
 | `cloud` | Scenario | `AgentMoss/agent_moss/scenarios/cloud/rules.json` | 通用服务器侧场景占位；客户差异进 overlay | 当前核心为空配置 |
 | `endpoint` | Scenario | `AgentMoss/agent_moss/scenarios/endpoint/rules.json` | 通用 Windows/终端侧场景占位；客户差异进 overlay | Windows 侧 profile 使用 |
 | `host-xiaoo` | Profile | `release/agentmoss-agentgate/profiles/host-xiaoo.yaml` | 公开社区版配置 | `agents=[xiaoo]`，无 overlay |
-| `customer-bank-*` | Profiles | `release/agentmoss-agentgate/profiles/customer-bank-*.yaml` | 客户版本配置；引用私有 `customer-bank` overlay（公开仓无 overlay） | 修改前确认客户交付范围 |
-| `customer-bank` | Overlay | **私有 overlay 根目录**的 `overlays/customer-bank/`（不在公开仓） | 客户专属策略/规则/测试唯一来源 | 通过 `build_profile.py --overlay-root` 传入 |
+| `customer-bank-*`（`customer-01` 历史名） | Profiles | `release/agentmoss-agentgate/profiles/customer-bank-*.yaml` | 对应当前 `customer-01` 客户；引用私有 `customer-bank` overlay（公开仓无 overlay） | 修改前确认客户交付范围；新客户从 `customer-02` 起用 `customer-02-*` 命名 |
+| `customer-bank`（`customer-01` 历史名） | Overlay | **私有 overlay 根目录**的 `overlays/customer-bank/`（不在公开仓） | 当前 `customer-01` 客户专属策略/规则/测试唯一来源 | 通过 `build_profile.py --overlay-root` 传入 |
 | `release/agentmoss-agentgate/overlays/_template/` | 模板 | 公开仓模板目录 | 只读模板，复制到私有 overlay 根目录后改名使用 | 不是可构建的真实 overlay；无客户/场景标识 |
 
 ## 4. 开发边界与流程

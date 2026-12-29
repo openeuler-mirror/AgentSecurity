@@ -19,6 +19,8 @@
 | `customer-bank-agent-windows.yaml` | 客户 Windows 侧 | `agents=[]`、`scenarios=["endpoint"]` | 是 | 无 | QwenPaw 二开 agent；完整能力，不启用定制 Agent / 场景规则；`endpoint` 为 Windows 侧场景，接入件 `qwenpaw-plugin` |
 | `customer-bank-agent-server.yaml` | 客户服务器侧 | `agents=["clawpartner"]`、`scenarios=["bank","cloud"]` | 是 | `customer-bank` | 启用 bank 场景 + clawpartner 定制 Agent；`cloud` 为服务器侧场景；含 AgentGate |
 
+> 客户交付线代号：当前 `customer-bank-*` 对应当前 `customer-01`（历史兼容名）；新客户从 `customer-02` 起按顺序使用 `customer-02-*` profile 与私有 `overlays/customer-02/`。
+>
 > 场景 id 含义：`bank` = 沙箱/客户 bank 定制场景；`cloud` = 客户服务器侧；`endpoint` = 客户 Windows 侧。
 
 ## 模板

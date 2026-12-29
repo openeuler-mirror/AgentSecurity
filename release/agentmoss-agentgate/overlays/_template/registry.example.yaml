@@ -1,12 +1,36 @@
 # 私有客户交付线台账模板（复制到私有交付目录，例如 private-delivery/registry.yaml）
 # 仅私有侧维护：不要提交到公开 openEuler 仓，不要写客户真实名称/团队名。
 customers:
-  - code: customer-b                 # 私有代号；public 文档只用 <customer-code>
+  - code: customer-01                # 当前已有客户；历史 profile 名 customer-bank-*
     profiles:
-      - customer-b-sandbox
-      - customer-b-agent-windows
-      - customer-b-agent-server
-    overlay: overlays/customer-b
+      - customer-bank-sandbox
+      - customer-bank-agent-windows
+      - customer-bank-agent-server
+    overlay: overlays/customer-bank
+    scenarios:
+      - bank
+      - cloud
+      - endpoint
+    agents:
+      - clawpartner
+    delivery_forms:
+      - sandbox
+      - windows
+      - server
+    packaging_profiles:
+      - l1-only
+      - agent-windows
+      - agent-server
+    baseline_versions:
+      agent_moss: 0.17.62
+      agent_gate: 0.9.35
+    owner: <private-owner>
+  - code: customer-02                # 新客户示例；public 文档只用 <customer-code>
+    profiles:
+      - customer-02-sandbox
+      - customer-02-agent-windows
+      - customer-02-agent-server
+    overlay: overlays/customer-02
     scenarios:
       - bank
     agents: []

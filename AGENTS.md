@@ -18,7 +18,7 @@
 | 交付线 / 场景 | profile | 允许编辑 | 私有 overlay |
 |---|---|---|---|
 | 社区 `community`（openEuler / xiaoo） | `release/agentmoss-agentgate/profiles/host-xiaoo.yaml` | `AgentMoss/agent_moss/agents/xiaoo/rules.json`；通用核心 `AgentMoss/agent_moss/`、`AgentGate/agent_gate/` | 无 |
-| 客户专属 `customer`（当前 customer-bank） | `release/agentmoss-agentgate/profiles/customer-bank-*.yaml` | 客户策略/规则/测试只在仓库外私有 `overlays/customer-bank/`；通用核心改 `AgentMoss/agent_moss/` 或 `AgentGate/agent_gate/` | 私有 `overlays/customer-bank/`（公开仓没有） |
+| 客户专属 `customer`（当前 `customer-01`，历史 profile 名 `customer-bank-*`） | `release/agentmoss-agentgate/profiles/customer-bank-*.yaml` | 客户策略/规则/测试只在仓库外私有 `overlays/customer-bank/`；通用核心改 `AgentMoss/agent_moss/` 或 `AgentGate/agent_gate/` | 私有 `overlays/customer-bank/`（公开仓没有） |
 | 新客户 / 新业务场景 | 新建中性命名的 profile | 从 `release/agentmoss-agentgate/overlays/_template/` 复制到私有 overlay；通用规则才进核心 `scenarios/<id>/` / `agents/<id>/` | 私有 `overlays/<name>/` |
 
 **禁止**：
