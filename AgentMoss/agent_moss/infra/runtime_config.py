@@ -2183,12 +2183,20 @@ def add_scenario_rule(scenario_id: str, category: str, rule: dict) -> dict:
 
 
 def delete_scenario_rule(scenario_id: str, category: str, rule_fp: dict) -> dict:
-    """删除某场景某条规则。"""
+    """删除某场景某条规则（活跃 builtin 规则不可删除，与 agent 规则一致）。"""
     runtime = load_runtime_config()
     scen = runtime.get("scenario_rules", {}).get(scenario_id, {})
     cat = scen.get(category, {})
     target_fp = _rule_fingerprint(rule_fp)
-    cat["rules"] = [r for r in cat.get("rules", []) if _rule_fingerprint(r) != target_fp]
+    rules = cat.get("rules", [])
+    if any(
+        _rule_fingerprint(r) == target_fp
+        and r.get("builtin", True)
+        and not r.get("source_removed", False)
+        for r in rules
+    ):
+        return runtime
+    cat["rules"] = [r for r in rules if _rule_fingerprint(r) != target_fp]
     save_runtime_config(runtime)
     return runtime
 
