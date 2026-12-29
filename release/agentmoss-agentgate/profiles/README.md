@@ -21,6 +21,11 @@
 
 > 场景 id 含义：`bank` = 沙箱/客户 bank 定制场景；`cloud` = 客户服务器侧；`endpoint` = 客户 Windows 侧。
 
+## 模板
+
+- `profiles/_template/customer-profile.yaml`：**客户专属 profile 模板**；复制到私有交付目录并改名使用，客户专属 profile 不要提交到公开仓。
+- 社区 profile：`host-xiaoo.yaml`（`community` 交付线）。
+
 ## 使用
 
 ```bash

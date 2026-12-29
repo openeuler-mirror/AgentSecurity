@@ -1,0 +1,15 @@
+# 客户专属交付线 profile 模板（占位内容）
+# 请不要把客户实名/团队名写进本文件或公开仓；复制到私有交付目录后改为 <customer-code>。
+# 使用方式见 docs/development/DELIVERY_LINE_DEVELOPMENT.md §2.4。
+name: <customer-code>-<delivery-form>
+description: <customer-code> <delivery-form> 客户专属交付配置
+edition_scope:
+  agents: []
+  scenarios: ["<scenario-id>"]
+agent_moss:
+  excludes: []
+  overlays: ["<customer-code>"]
+agent_gate:
+  include: false
+packaging:
+  profile: <packaging-profile>

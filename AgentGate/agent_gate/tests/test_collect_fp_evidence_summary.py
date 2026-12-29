@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def _load_collector():
-    # 兼容基线仓与场景仓布局：从当前文件向上查找仓根 scripts/collect_fp_evidence.py。
+    # 兼容主仓与发行源码仓布局：从当前文件向上查找仓根 scripts/collect_fp_evidence.py。
     here = Path(__file__).resolve()
     for parent in here.parents:
         candidate = parent / "scripts" / "collect_fp_evidence.py"

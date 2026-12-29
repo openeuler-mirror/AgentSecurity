@@ -332,7 +332,7 @@ def test_bank_policy_allows_policy_violation_and_keeps_ask():
         pytest.skip("当前场景未内置 bank（openEuler 裁剪）")
     policy = getattr(ext, "policy", None)
     if not policy or "policy_violation" not in (policy.disabled_risk_types or []):
-        pytest.skip("核心 bank 规则未禁用 policy_violation；场景仓投影后执行")
+        pytest.skip("核心 bank 规则未禁用 policy_violation；发行源码仓投影后执行")
 
     out = _apply_customer_policy(
         _judgment(

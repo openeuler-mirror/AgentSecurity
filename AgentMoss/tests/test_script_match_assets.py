@@ -42,7 +42,7 @@ def test_rules_txt_matches_engine(tmp_path):
     dst = tmp_path / "script_match"
     shutil.copytree(src, dst)
 
-    # 场景仓里测试目录会被复制到临时目录，提取器的 parents[3] 找不到场景根，
+    # 发行源码仓里测试目录会被复制到临时目录，提取器的 parents[3] 找不到场景根，
     # 会回退到 ~/gitcode/AgentMoss（基线）——必须显式指向当前仓根。
     env = dict(os.environ, AGENT_MOSS_ROOT=str(Path(__file__).resolve().parents[1]))
     proc = subprocess.run(

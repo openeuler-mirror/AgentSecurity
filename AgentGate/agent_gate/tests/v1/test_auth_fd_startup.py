@@ -31,7 +31,7 @@ except OSError:
 """
     if empty_fd:
         script += "fd = os.open(os.devnull, os.O_RDONLY)\nos.dup2(fd, 3)\n"
-    # 基线 CLI 的 main() 读 sys.argv（场景仓同步后与基线一致）。
+    # 基线 CLI 的 main() 读 sys.argv（发行源码仓同步后与基线一致）。
     script += (
         "import sys\n"
         "sys.argv = ['agent_gate', 'server', '--host', '127.0.0.1', '--port', '0']\n"

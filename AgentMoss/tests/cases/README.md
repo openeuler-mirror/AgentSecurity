@@ -480,7 +480,7 @@ for f in sorted(glob.glob("tests/cases/l*/**/*.json", recursive=True)):
 
 ### 6.4 关于计数口径（1470 vs Python 报告数值）
 
-`tests/cases/` 的 1470 个 JSON 是引擎规则用例的单一事实源（基线仓的 Python / TS 双端递归读同一批文件）。`pytest` 报告的总 passed 数 > 1470，是因为还包含**额外的手写单测**（不读 JSON，直接测引擎子模块）。判断规则覆盖看 JSON 用例 + 双端同步校验测试，不看 passed 总数。详见顶部"关于测试数字"节。
+`tests/cases/` 的 1470 个 JSON 是引擎规则用例的单一事实源（主仓的 Python / TS 双端递归读同一批文件）。`pytest` 报告的总 passed 数 > 1470，是因为还包含**额外的手写单测**（不读 JSON，直接测引擎子模块）。判断规则覆盖看 JSON 用例 + 双端同步校验测试，不看 passed 总数。详见顶部"关于测试数字"节。
 
 > **平台覆盖说明**：Linux 之外的规则由 `tests/cases/os/<平台>/` 的 220 个用例覆盖
 > （`os/windows` 161 + `os/macos` 36 + `os/harmony` 23，子目录名即 `input.os_type`；

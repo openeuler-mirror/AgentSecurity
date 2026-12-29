@@ -15,7 +15,7 @@
         --overlay-root ~/gitcode/AgentMoss/overlays \
         --output /tmp/agentmoss-staging
 
-    # 主仓（原基线仓）：路径去掉 release/agentmoss-agentgate/ 前缀
+    # 主仓：路径去掉 release/agentmoss-agentgate/ 前缀
     python3 scripts/build_profile.py --repo . --profile host-xiaoo --output /tmp/agentmoss-staging
 
 输出目录结构：

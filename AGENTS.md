@@ -13,7 +13,7 @@
 
 ## 2. AgentMoss / AgentGate 交付线识别（编辑前必须确认）
 
-> **称谓**：主仓 = 原基线仓（AgentMoss/AgentGate 私有主仓）；发行源码仓 = 本仓（openEuler `AgentSecurity`）；场景 = AgentMoss `scenarios/<id>` 业务场景；交付线 = `community`（社区）/ `customer`（客户专属）。
+> **称谓**：主仓 = AgentMoss/AgentGate 私有主源码仓；发行源码仓 = 本仓（openEuler `AgentSecurity`）；业务场景 = AgentMoss `scenarios/<id>`；交付线 = `community`（社区）/ `customer`（客户专属）。
 
 | 交付线 / 场景 | profile | 允许编辑 | 私有 overlay |
 |---|---|---|---|

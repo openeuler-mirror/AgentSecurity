@@ -23,7 +23,7 @@
 | 第三方 Agent 集成件 | `integrations/<name>/` | 保留许可证/NOTICE；按需在 profile 中控制是否排除 |
 | 性能套件 | `perf-kit/` | 更新说明；不影响核心判定 |
 | AgentGate | 主仓 `AgentGate`；openEuler 仓 `AgentGate/` 为投影（清单 `projection/openeuler-agentgate.yaml`，v1 打包覆盖在 `overlays/openeuler-agentgate/`） | 修改后同步投影并跑 AgentGate 测试 |
-| 版本号 / openEuler 制品 | 主仓版本文件 → openEuler 源码仓版本文件 → 制品仓 spec/changelog | 沿用现有版本同步与制品提交流程 |
+| 版本号 / openEuler 制品 | 主仓版本文件 → 发行源码仓版本文件 → 发行制品仓 spec/changelog | 沿用现有版本同步与制品提交流程 |
 
 ## 常用验证命令
 

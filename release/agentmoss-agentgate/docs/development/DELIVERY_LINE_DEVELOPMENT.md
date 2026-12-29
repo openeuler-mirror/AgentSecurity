@@ -4,11 +4,11 @@
 > 配套文档：[模块地图](MODULE_MAP.md)、[修改指南](CHANGE_GUIDE.md)、[发布配置说明](RELEASE_PROFILES.md)、[Agent 快速开发手册](AGENT_GUIDE.md)。
 >
 > **称谓约定**：
-> - 原“基线仓”统一称 **主仓 / 主源码仓**（AgentMoss / AgentGate 私有源码事实源，代码/脚本中技术字段 `baseline` 暂不强制改名）；
-> - 原“场景仓”统一称 **发行源码仓**（本文指 openEuler `AgentSecurity`）；
-> - 原“制品仓”统一称 **发行制品仓**（spec / tarball）；
-> - **场景（scenario）**只用于 AgentMoss 的 `scenarios/<id>` / `AGENT_MOSS_SCENARIO` 等业务场景规则；
-> - 本文用 **交付线（delivery line）**表示跨场景的发布口径：`community`（社区）与 `customer`（客户专属）。
+> - **主仓 / 主源码仓**：AgentMoss / AgentGate 私有源码事实源（代码/脚本中技术字段 `baseline` 暂不强制改名）；
+> - **发行源码仓**：本文指 openEuler `AgentSecurity`；
+> - **发行制品仓**：spec / tarball / RPM 打包仓；
+> - **业务场景（scenario）**：只用于 AgentMoss 的 `scenarios/<id>` / `AGENT_MOSS_SCENARIO` 等场景规则；
+> - **交付线（delivery line）**：跨业务场景的发布口径，`community`（社区）与 `customer`（客户专属）。
 
 ## 1. 先看结论：三层分离
 
@@ -20,9 +20,9 @@
 
 > 一个规则该放哪里：**通用行为 → 核心规则；业务场景差异 → 通用场景规则；单个客户差异 → overlay；某版本包含哪些内容 → profile**。
 
-## 2. 三类开发者如何定位
+## 2. 不同交付线/角色如何定位
 
-### 2.1 社区交付线 `community`（原 openEuler + xiaoO 定制）
+### 2.1 社区交付线 `community`（openEuler 社区 + xiaoO 定制）
 
 - **交付线**：`community`（社区版；当前 openEuler SP5 制品对应此线的 AgentMoss 交付）
 - **profile**：`release/agentmoss-agentgate/profiles/host-xiaoo.yaml`
@@ -93,6 +93,54 @@
    cd ../AgentGate && PYTHONPATH=".:../AgentMoss" AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest agent_gate/tests -q
    ```
    客户专属测试放私有 overlay 的 `tests/`，不要放进公开核心测试。
+
+### 2.4 多客户专属交付线如何开发和管理（如客户 B / `<customer-code>`）
+
+新增一个客户专属交付线时，**不要新建 `release/<project>/`**；只要仍属于 AgentMoss + AgentGate 产品，统一挂在 `release/agentmoss-agentgate/` 这个项目发布单元下，用私有交付配置和私有 overlay 区分不同客户。
+
+**管理原则**：一个客户 = 一个私有代号 `<customer-code>` + 一组私有 profile + 一个私有 overlay；公开仓只保留中性模板和社区 profile，不出现客户实名/团队名/客户私有配置。
+
+推荐私有交付目录（放在私有工作区，不在公开 openEuler 仓）：
+
+```text
+private-delivery/
+├── registry.yaml                         # 私有台账（客户代号、负责人、版本、交付形态）
+├── profiles/
+│   ├── customer-b-sandbox.yaml
+│   ├── customer-b-agent-windows.yaml
+│   └── customer-b-agent-server.yaml
+└── overlays/
+    └── customer-b/
+        ├── agent_moss/
+        │   ├── scenarios/<scenario_id>/rules.json   # 客户 policy/差异
+        │   └── agents/<agent_id>/rules.json         # 仅该客户 Agent（按需）
+        └── tests/
+            └── cases/scenario/<scenario_id>/        # 客户专属测试
+```
+
+开发步骤：
+
+1. **分配私有客户代号**：复制模板 `release/agentmoss-agentgate/overlays/_template/registry.example.yaml` 到私有交付目录 `registry.yaml`，登记 `<customer-code>`（例如 `customer-b`，禁止直接使用客户实名/团队名）；公开文档只写 `<customer-code>`。
+2. **准备私有 overlay**：复制 `release/agentmoss-agentgate/overlays/_template/` 到 `private-delivery/overlays/<customer-code>/`，改名占位符；只放该客户的 policy/差异规则/测试，不复制整套核心。
+3. **选择业务场景 / Agent ID**：
+   - 复用既有 `bank` / `cloud` / `endpoint`（推荐先复用）→ 在 overlay 中提供该客户的 `scenarios/<id>/rules.json`，`edition_scope.scenarios` 指向同一 ID；
+   - 新业务语义 → 通用可复用能力放公开核心 `scenarios/<new_id>/` + 公开测试；仅单客户使用的规则放私有 overlay，profile 的 `edition_scope` 中启用对应 ID；
+   - 客户专属 Agent → agent 规则放私有 overlay `agents/<agent_id>/rules.json`，profile 的 `edition_scope.agents` 中启用。
+4. **准备私有 profile**：复制 `profiles/_template/customer-profile.yaml` 到 `private-delivery/profiles/<customer-code>-<delivery-form>.yaml`，填写 `edition_scope`、`excludes`、`overlays: ["<customer-code>"]`、`agent_gate.include`、`packaging.profile`。**客户专属 profile 不发到公开仓**，避免把客户交付结构带入公开仓库。
+5. **构建与验证**：从发行源码仓根目录执行，`--profile` 和 `--overlay-root` 指向私有目录：
+   ```bash
+   python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
+     --profile /path/to/private-delivery/profiles/customer-b-agent-server.yaml \
+     --overlay-root /path/to/private-delivery/overlays \
+     --output /tmp/stage-customer-b-agent-server
+   cat /tmp/stage-customer-b-agent-server/AgentMoss/agent_moss/edition_scope.json
+   # 核心回归 + 私有 overlay 测试（客户测试单独在私有目录执行）
+   cd AgentMoss && AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH=. python3 -m pytest tests -q
+   cd ../AgentGate && PYTHONPATH=".:../AgentMoss" AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest agent_gate/tests -q
+   ```
+6. **持续管理**：每个客户独立私有 profile/overlay/测试目录；升级到新 AgentMoss/AgentGate 版本时按“主仓发版 → 发行源码仓同步 → 私有 profile/overlay 回归”的顺序验证，不把客户私有内容回合到公开核心。
+
+> 多客户互不干扰：每个构建只选择一个客户 overlay；如果同一部署确实需要多个客户策略共存，应为不同业务语义分配不同的中性 `scenario_id`，不要在同一场景里叠加不同客户 policy。
 
 ## 3. 现有 Agent / Scenario / Profile 归属表
 

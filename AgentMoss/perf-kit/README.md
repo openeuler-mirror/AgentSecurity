@@ -124,10 +124,10 @@ python3 freeze_expected.py --data-dir /tmp/perf-kit-data
 
 | 文件 | 对应版本 | 用途 |
 |---|---|---|
-| `cases/expected.json` | boostkit HEAD（含 2026-12 误报修复） | `run_perf.sh` 默认；下一版交付 |
+| `cases/expected.json` | customer HEAD（含 2026-12 误报修复） | `run_perf.sh` 默认；下一版交付 |
 | `cases/expected_delivery_0.17.51.json` | 行内已部署的 `v0.17.51` wheel | 现场复测当前版本时用 `--expected` 指它 |
 
-两份基线有 31 条判定/风险类型不同，都是 0.17.51 已存在、boostkit 已修复的 Deny 误报
+两份基线有 31 条判定/风险类型不同，都是 0.17.51 已存在、customer 已修复的 Deny 误报
 （如 `cat /etc/os-release`、`env | grep -iv`、只读探测等）。**不要混用**：装哪个版本就用哪份基线。
 
 - 冻结时会打印 `source_expected` 与当前版本不一致的条目；

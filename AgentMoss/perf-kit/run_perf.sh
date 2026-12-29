@@ -107,7 +107,7 @@ if [ ! -f "$HERE/cases/perf_cases_core.jsonl" ]; then
   "$PY" "$HERE/gen_perf_cases.py"
 fi
 
-# 2) 选择与当前安装版本匹配的基线：boostkit 修复版 vs 行内 0.17.51
+# 2) 选择与当前安装版本匹配的基线：customer 修复版 vs 行内 0.17.51
 #    （用修复版才有的 _mask_interp_heredoc 做标记；两者版本号相同，不能只看版本号）
 if [ -z "${EXPECTED:-}" ]; then
   if "$PY" -c "import agent_moss.engine.heuristic as h,sys; sys.exit(0 if hasattr(h,'_mask_interp_heredoc') else 1)" 2>/dev/null; then

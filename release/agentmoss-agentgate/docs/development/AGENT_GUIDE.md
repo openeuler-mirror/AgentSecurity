@@ -2,7 +2,7 @@
 
 > **给 AI Coding Agent 的入口文档**：先读本文件，再按任务路由读对应文件。
 > 人类完整版见 [DELIVERY_LINE_DEVELOPMENT.md](DELIVERY_LINE_DEVELOPMENT.md)。
-> 称谓：主仓 = 原基线仓；发行源码仓 = 本 openEuler `AgentSecurity` 仓；场景 = AgentMoss `scenarios/<id>` 业务场景；交付线 = `community` / `customer`。
+> 称谓：主仓 = AgentMoss/AgentGate 私有源码事实源；发行源码仓 = 本 openEuler `AgentSecurity` 仓；业务场景 = AgentMoss `scenarios/<id>`；交付线 = `community` / `customer`。
 
 ## 0. 先判断任务属于哪个项目
 
@@ -28,7 +28,7 @@ release/agentmoss-agentgate/profiles/         # 发布配置（按项目收拢�
 release/agentmoss-agentgate/scripts/build_profile.py  # 交付树构建脚本
 release/agentmoss-agentgate/overlays/_template/       # 私有 overlay 模板（只读模板）
 release/agentmoss-agentgate/docs/development/         # 开发文档
-# 主仓（原基线仓，不是本仓）：profiles/、scripts/build_profile.py、docs/development/ 在根目录；
+# 主仓（不是本仓）：profiles/、scripts/build_profile.py、docs/development/ 在根目录；
 # TS 双端实现、完整规则与内部文档只在主仓维护。
 ```
 
@@ -44,6 +44,13 @@ release/agentmoss-agentgate/docs/development/         # 开发文档
 - 业务语义同 `bank` / `cloud` / `endpoint` → 复用对应 scenario_id，把客户差异放私有 overlay 的 `agent_moss/scenarios/<id>/rules.json`。
 - 全新语义 → 新建中性 `<new_id>`：通用规则进 `scenarios/<new_id>/rules.json` 与 `tests/cases/scenario/<new_id>/`；仅该客户使用的规则放私有 overlay。
 - Agent 规则：公开通用 Agent 放 `agents/<agent_id>/rules.json`；仅单客户 Agent 放私有 overlay 的 `agent_moss/agents/<agent_id>/rules.json`，并在 profile 的 `edition_scope.agents` 中启用。
+
+## 2.1 新增客户专属交付线（如 `<customer-code>`）
+
+1. 在私有交付目录创建 `overlays/<customer-code>/`（从 `release/agentmoss-agentgate/overlays/_template/` 复制）和私有 `profiles/<customer-code>-<form>.yaml`（从 `release/agentmoss-agentgate/profiles/_template/customer-profile.yaml` 复制）。
+2. 客户专属 profile **不要放公开仓**；`--profile` 传私有 YAML 路径，`--overlay-root` 传私有 overlays 父目录。
+3. 客户差异只放私有 overlay（policy/额外规则/客户测试）；通用能力才进核心；复用 `bank`/`cloud`/`endpoint` 或新建中性 `<scenario_id>`。
+4. 构建验证命令见 `DELIVERY_LINE_DEVELOPMENT.md` §2.4，重点检查 staging 的 `edition_scope.json` 是否只启用该客户需要的 `agents`/`scenarios`。
 
 ## 3. 修改路由（精确到文件）
 
