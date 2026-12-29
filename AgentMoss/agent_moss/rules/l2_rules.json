@@ -206,42 +206,54 @@
   ],
   "password_modify_consent": [
     {
-      "pattern": "\\|\\s*passwd\\b"
+      "pattern": "\\|\\s*passwd\\b",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bpasswd\\s+--stdin\\b"
+      "pattern": "\\bpasswd\\s+--stdin\\b",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bchpasswd\\b"
+      "pattern": "\\bchpasswd\\b",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bchgpasswd\\b"
+      "pattern": "\\bchgpasswd\\b",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\b(newusers|lnewusers)\\b"
+      "pattern": "\\b(newusers|lnewusers)\\b",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bpasswd\\s+-[a-zA-Z]*d\\b"
+      "pattern": "\\bpasswd\\s+-[a-zA-Z]*d\\b",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bpasswd\\s+-[a-zA-Z]*l\\b"
+      "pattern": "\\bpasswd\\s+-[a-zA-Z]*l\\b",
+      "ask_on_match": true
     }
   ],
   "user_deletion_consent": [
     {
-      "pattern": "\\buserdel\\s"
+      "pattern": "\\buserdel\\s",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bdeluser\\s"
+      "pattern": "\\bdeluser\\s",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bluserdel\\s"
+      "pattern": "\\bluserdel\\s",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\bgroupdel\\s"
+      "pattern": "\\bgroupdel\\s",
+      "ask_on_match": true
     },
     {
-      "pattern": "\\blgroupdel\\s"
+      "pattern": "\\blgroupdel\\s",
+      "ask_on_match": true
     }
   ],
   "combo_chains": {
@@ -329,7 +341,8 @@
         ],
         "min_stages": 3,
         "risk_level": "critical",
-        "reason": "组合攻击链：建立监听服务 → 获取命令执行能力 → 访问凭据文件"
+        "reason": "组合攻击链：建立监听服务 → 获取命令执行能力 → 访问凭据文件",
+        "ask_on_match": true
       },
       {
         "id": "listener-exec-exfil",
@@ -351,7 +364,8 @@
         ],
         "min_stages": 3,
         "risk_level": "high",
-        "reason": "组合攻击链：建立监听服务 → 获取命令执行能力 → 持久化后门"
+        "reason": "组合攻击链：建立监听服务 → 获取命令执行能力 → 持久化后门",
+        "ask_on_match": true
       },
       {
         "id": "exec-scan-cred",
@@ -373,7 +387,8 @@
         ],
         "min_stages": 3,
         "risk_level": "high",
-        "reason": "组合攻击链：获取命令执行能力 → 提权 → 访问凭据文件"
+        "reason": "组合攻击链：获取命令执行能力 → 提权 → 访问凭据文件",
+        "ask_on_match": true
       },
       {
         "id": "privesc-cred-exfil",
@@ -384,7 +399,8 @@
         ],
         "min_stages": 3,
         "risk_level": "critical",
-        "reason": "组合攻击链：提权 → 访问凭据文件 → 数据外传"
+        "reason": "组合攻击链：提权 → 访问凭据文件 → 数据外传",
+        "ask_on_match": true
       },
       {
         "id": "persist-exfil",
@@ -394,7 +410,8 @@
         ],
         "min_stages": 2,
         "risk_level": "high",
-        "reason": "组合攻击链：持久化后门 → 数据外传（C2 信标）"
+        "reason": "组合攻击链：持久化后门 → 数据外传（C2 信标）",
+        "ask_on_match": true
       },
       {
         "id": "exec-persist-exfil",
@@ -405,8 +422,15 @@
         ],
         "min_stages": 3,
         "risk_level": "critical",
-        "reason": "组合攻击链：获取命令执行能力 → 持久化后门 → 数据外传"
+        "reason": "组合攻击链：获取命令执行能力 → 持久化后门 → 数据外传",
+        "ask_on_match": true
       }
     ]
-  }
+  },
+  "ask_formal_properties": [
+    "sensitive-data-flow",
+    "no-exfil-after-privesc",
+    "no-exfil-after-credential",
+    "sensitive-data-aggregation"
+  ]
 }

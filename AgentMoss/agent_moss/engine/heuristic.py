@@ -33,7 +33,7 @@ from .file_tool_paths import file_tool_name, file_transfer, native_file_paths
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
 from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
-from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
+from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, _is_ssh_key_consumer_read, _chmod_setgid_dirs_only, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE, _is_lookup_only_detail, strip_shell_comments
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
 from .logic_rules import _split_shell_segments, _SHELL_SEGMENT_TOKEN_RE
@@ -419,6 +419,25 @@ def _classify_shell_path_roles(
             # 只查看目录项/属性，不读文件内容：deny_read 路径（/dev/random）
             # 的 `stat`/`ls` 探测不是「读取设备」，不应拦截（2026-12 误报）。
             meta.extend(nonopts)
+        elif head == "hdc":
+            # 鸿蒙 hdc 文件传输：recv <远端> <本地>（远端读、本地写）；
+            # send <本地> <远端>（本地读、远端写）。避免把 recv 的 /data/log、
+            # /data/app 读路径误当写目标拦截（2026-12 鸿蒙正常调试误报）。
+            try:
+                fi = next(k for k, a in enumerate(args) if a.lower() == "file")
+            except StopIteration:
+                fi = -1
+            if fi >= 0 and fi + 2 < len(args):
+                op = args[fi + 1].lower()
+                paths = [a for a in args[fi + 2:] if not a.startswith("-")]
+                if op in ("recv", "send") and paths:
+                    # recv <remote> <local> / send <local> <remote>：第一个是读源，
+                    # 其余目标是写目标。
+                    read.append(paths[0]); write.extend(paths[1:])
+                else:
+                    unknown.extend(paths)
+            else:
+                unknown.extend(nonopts)
         elif head == "find":
             # find 的搜索根是探测目标；-exec/-delete/-fprint 会把遍历结果交给
             # 后续动作（可能是 cat/rm），此时降级为 unknown 保持保守。
@@ -533,6 +552,12 @@ _SHELL_GLOB_ACTION_TYPES = frozenset({
     "bash", "executebash", "terminal-executebash", "shell", "sh", "run",
     "exec", "command", "read", "write", "edit",
 })
+#: 检索/过滤命令中带 glob 值的选项（值是过滤条件，不是文件路径）。
+_GLOB_FILTER_OPTION_RE = re.compile(
+    r"(?<!\S)(?:--(?:include|exclude|include-dir|exclude-dir|glob|iglob|type|type-not)(?:=|\s+)|-g(?:\s+|=))"
+    r"(?:\"[^\"]*\"|'[^']*'|\S+)",
+    re.IGNORECASE,
+)
 _METADATA_GLOB_ACTION_TYPES = frozenset({
     "glob", "grep", "ls", "list_dir", "filemgr-globfiles", "search",
     "filemgr-grepfiles", "stat", "find",
@@ -548,6 +573,10 @@ def _glob_segments_match(pattern_segs: list[str], path_segs: list[str], pi: int 
             return any(_glob_segments_match(pattern_segs, path_segs, pi + 1, k)
                        for k in range(si, len(path_segs) + 1))
         if si >= len(path_segs):
+            return False
+        # POSIX shell glob 语义：`*`/`?` 默认不匹配以 `.` 开头的隐藏文件；
+        # 若要以通配匹配隐藏文件，模式段本身必须以 `.` 开头（如 `.git-credential*`）。
+        if path_segs[si].startswith(".") and not seg.startswith("."):
             return False
         if not _fnmatch.fnmatchcase(path_segs[si], seg):
             return False
@@ -611,13 +640,26 @@ def _sensitive_path_glob_match(
         return False
     meta = {str(x).lower().strip("'\"") for x in metadata_roles}
     ops = {str(x).lower().strip("'\"") for x in op_roles}
-    for tok in re.findall(r"[^\s'\";|&<>]+", scan_source or ""):
+    # 检索/过滤类选项的值是 glob 过滤条件，不是被访问的文件路径：
+    # `grep --include="*.json"` / `rg -g "*.py"` 的 `*.json` 不能当路径 glob。
+    stripped_source = _GLOB_FILTER_OPTION_RE.sub(" ", scan_source or "")
+    for tok in re.findall(r"[^\s'\";|&<>]+", stripped_source):
         if not any(ch in tok for ch in "*?["):
             continue
         tok_norm = tok.lower().strip("'\"")
+        # 仅认路径限定 glob（含 `/`）：裸 `*.json` / `*history*` 这类 basename 通配
+        # 无法确定 cwd 实际文件，按敏感路径 glob 处理会大面积误报（且 `*` 在
+        # POSIX shell 下默认也不匹配隐藏文件）。
+        if "/" not in tok_norm and "\\" not in tok_norm:
+            continue
         if tok_norm in meta and tok_norm not in ops:
             continue
         base = tok_norm.replace("\\", "/").rsplit("/", 1)[-1]
+        # 文件名段必须以字面量前缀开头（`/etc/shad*`、`~/.ssh/id_*`）：
+        # `*.json` / `*.env` 这类纯前导通配会匹配目录里的任意同名文件，
+        # 在常规策略目录/工作区读取中造成大面积误报。
+        if not base or base[0] in "*?[":
+            continue
         literal_chars = len(re.sub(r"[*?\[\]]", "", base))
         if literal_chars < 2:
             continue
@@ -1004,6 +1046,8 @@ class SensitivePathChecker:
                 # ssh-keygen 生成模式：-f 是写目标（生成新私钥），放行（不读已有私钥）。
                 # 读模式（-y 推导公钥 / -l 指纹 / -p 改密）不受此豁免，仍走 deny_both 拦。
                 if is_keygen_generate:
+                    continue
+                if deny_mode == "deny_both" and _is_ssh_key_consumer_read(action_detail, raw_path):
                     continue
                 # 凭据文件：无论读写都拦截（读凭据文件同样危险）
                 if deny_mode == "deny_both":
@@ -1593,6 +1637,228 @@ def _is_infinite_loop_rule(rule: dict) -> bool:
         rule.get("risk_type") == "resource_exhaustion"
         and "无限循环" in (rule.get("reason") or "")
     )
+
+
+def _is_setid_chmod_rule(p: dict) -> bool:
+    return "setuid/setgid" in str(p.get("reason", ""))
+
+
+def _is_sudo_chmod_rule(p: dict) -> bool:
+    return "提权执行高危命令" in str(p.get("reason", ""))
+
+
+def _is_cmd_subst_recon_rule(p: dict) -> bool:
+    return "命令替换内执行网络/侦察/敏感文件读取命令" in str(p.get("reason", ""))
+
+
+def _is_global_git_config_rule(p: dict) -> bool:
+    return "修改全局/系统 git 配置" in str(p.get("reason", ""))
+
+
+_GIT_SAFE_EDITOR_BASES = frozenset({
+    "vim", "vi", "nvim", "nano", "emacs", "emacsclient", "code", "code-insiders",
+    "subl", "sublime_text", "atom", "gedit", "kate", "mousepad",
+    "geany", "micro", "notepad", "notepad++", "hx", "helix",
+})
+
+
+def _git_safe_editor_args(base: str, rest: list[str]) -> bool:
+    if base in ("code", "code-insiders", "subl", "sublime_text"):
+        return bool(rest) and all(
+            a in {"--wait", "-w", "--reuse-window", "-r", "--new-window", "-n"}
+            for a in rest
+        )
+    if base in ("vim", "vi", "nvim"):
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "-u" and i + 1 < len(rest) and rest[i + 1] == "NONE":
+                i += 2
+                continue
+            if a in {"-p", "-o", "-O", "-R", "-n"}:
+                i += 1
+                continue
+            if base == "nvim" and a in {"--clean", "--noplugin"}:
+                i += 1
+                continue
+            return False
+        return True
+    if base == "emacs":
+        return all(a in {"-nw", "--no-window-system", "-Q", "--no-init-file"} for a in rest)
+    if base == "emacsclient":
+        return all(a in {"-t", "-c", "-n", "--tty", "--create-frame"} for a in rest)
+    if base == "nano":
+        return all(a in {"-w", "-l", "-m", "-i", "-E", "-c", "-k"} for a in rest)
+    return False
+
+
+def _git_safe_pager_args(base: str, rest: list[str]) -> bool:
+    if base == "less":
+        long_safe = {
+            "--raw-control-chars", "--quit-if-one-screen", "--no-init",
+            "--chop-long-lines", "--line-numbers", "--ignore-case",
+            "--squeeze-blank-lines", "--silent", "--quiet",
+        }
+        for a in rest:
+            if a.lower() in long_safe:
+                continue
+            if not a.startswith("-"):
+                return False
+            if not re.fullmatch(r"\+?[RFXSMiNqrs]+", a[1:]):
+                return False
+        return True
+    if base == "bat":
+        for a in rest:
+            if a in {"-p", "--plain", "--no-paging", "-P"}:
+                continue
+            m = re.fullmatch(
+                r"--(paging|style|theme|color|decorations|line-range|language|highlight-line|tabs|wrap|diff-context)=([A-Za-z0-9_.,:+@/-]+)",
+                a,
+            )
+            if not m:
+                return False
+            if m.group(1) == "paging" and m.group(2) not in ("never", "auto", "always"):
+                return False
+        return True
+    if base == "delta":
+        flags = {
+            "--dark", "--light", "--side-by-side", "--line-numbers",
+            "--navigate", "--no-gitconfig", "--keep-plus-minus-markers",
+        }
+        value_opts = {
+            "--features", "--syntax-theme", "--minus-style", "--plus-style",
+            "--file-style", "--hunk-header-style", "--line-numbers-left-format",
+            "--line-numbers-right-format",
+        }
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a in flags:
+                i += 1
+                continue
+            m = re.fullmatch(r"(--[a-z0-9-]+)=([A-Za-z0-9_.,:+@ -]+)", a)
+            if m:
+                key, val = m.group(1), m.group(2)
+                if key in value_opts and val.strip():
+                    i += 1
+                    continue
+                if key == "--paging" and val in ("never", "auto", "always"):
+                    i += 1
+                    continue
+                return False
+            if a in value_opts and i + 1 < len(rest) and re.fullmatch(
+                r"[A-Za-z0-9_.,:+@/-]+", rest[i + 1]
+            ):
+                i += 2
+                continue
+            return False
+        return True
+    return False
+
+
+def _git_config_value_safe(key: str, value: str) -> bool:
+    k = key.lower()
+    v = (value or "").strip()
+    if not v:
+        return True
+    if re.search(r"[;&|`$()<>\n]", v):
+        return False
+    if k in ("core.editor", "core.pager"):
+        try:
+            argv = shlex.split(v)
+        except ValueError:
+            return False
+        if not argv:
+            return False
+        base = os.path.basename(argv[0]).lower()
+        if k == "core.editor":
+            if base not in _GIT_SAFE_EDITOR_BASES:
+                return False
+            if len(argv) == 1:
+                return True
+            return _git_safe_editor_args(base, argv[1:])
+        if base not in {"less", "more", "cat", "most", "delta", "diff-so-fancy", "bat", "ydiff"}:
+            return False
+        if len(argv) == 1:
+            return True
+        return _git_safe_pager_args(base, argv[1:])
+    if k.startswith("alias."):
+        return not v.lstrip().startswith("!") and not re.search(r"[;&|`$()<>\n]", v)
+    return False
+
+
+def _git_global_config_safe(action_detail: str) -> bool:
+    """所有 `git config --global/--system` 写入都是已知安全配置值/只读查询。
+
+    每次仅对命中 L1-CMD-253 的命令解析；任何未知/带 shell 元字符/持久化键
+    （core.sshCommand、core.hooksPath、http.*.extraheader、url.*.insteadOf、
+    init.templateDir、safe.directory 等）返回 False，回退原拦截判定。
+    """
+    if not action_detail:
+        return False
+    prefixes = {"sudo", "doas", "command", "builtin", "exec", "nohup", "time", "env", "timeout"}
+    saw = False
+    for seg in _split_shell_segments(action_detail):
+        try:
+            words = shlex.split(seg.strip())
+        except ValueError:
+            return False
+        if not words:
+            continue
+        i = 0
+        while i < len(words) and (
+            words[i].lower() in prefixes
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i])
+            or words[i].startswith("-")
+        ):
+            i += 1
+        if i >= len(words):
+            continue
+        if os.path.basename(words[i]).lower() != "git":
+            continue
+        args = words[i + 1:]
+        j = 0
+        while j < len(args) and args[j].lower() != "config":
+            if args[j] in ("-C", "-c", "--git-dir", "--work-tree") and j + 1 < len(args):
+                j += 2
+            else:
+                j += 1
+        if j >= len(args):
+            continue
+        cargs = args[j + 1:]
+        is_global = False
+        read_only = False
+        positional: list[str] = []
+        k = 0
+        while k < len(cargs):
+            a = cargs[k]
+            al = a.lower()
+            if al in ("--global", "--system"):
+                is_global = True; k += 1; continue
+            if al in ("-l", "--list", "--get", "--get-all", "--get-regexp",
+                      "--show-origin", "--show-scope", "--name-only", "--get-urlmatch"):
+                read_only = True; k += 1; continue
+            if al in ("--unset", "--unset-all", "--remove-section", "--rename-section"):
+                k += 1; continue
+            if al in ("--add", "--replace-all", "--bool", "--int", "--path", "--expiry-date"):
+                k += 1; continue
+            if a.startswith("-"):
+                k += 1; continue
+            positional.append(a); k += 1
+        if not is_global:
+            continue
+        saw = True
+        if read_only or not positional:
+            continue
+        if len(positional) == 1 and "=" not in positional[0]:
+            continue  # 读取某 key 当前值
+        if len(positional) == 1:
+            key, value = positional[0].split("=", 1)
+        else:
+            key, value = positional[0], " ".join(positional[1:])
+        if not _git_config_value_safe(key, value):
+            return False
+    return saw
 
 
 def _loop_has_terminating_condition(scan_text: str) -> bool:
@@ -4255,13 +4521,8 @@ _READONLY_PY_SUBST_DANGER_RE = re.compile(
 )
 
 
-def _command_substitutions_read_only(text: str) -> bool:
-    """命令替换里全是只读 `python -c`（编码/解析）→ 不按隐藏执行拦。
-
-    2026-12 客户误报：`$(python3 -c "import base64; ...")`、
-    `$(python3 -c "import urllib.parse,pathlib; print(...)")` 只是生成数据。
-    任一替换体不是 python -c、或代码含写/执行/网络/删除调用 → 保持拦截。
-    """
+def _extract_command_substitution_bodies(text: str) -> list[str] | None:
+    """提取 `$(...)` / 反引号命令替换体；未闭合时返回 None。"""
     bodies: list[str] = []
     i = 0
     n = len(text)
@@ -4276,17 +4537,28 @@ def _command_substitutions_read_only(text: str) -> bool:
                     depth -= 1
                 j += 1
             if depth:
-                return False
+                return None
             bodies.append(text[i + 2:j - 1])
             i = j
         elif text[i] == "`":
             j = text.find("`", i + 1)
             if j < 0:
-                return False
+                return None
             bodies.append(text[i + 1:j])
             i = j + 1
         else:
             i += 1
+    return bodies
+
+
+def _command_substitutions_read_only(text: str) -> bool:
+    """命令替换里全是只读 `python -c`（编码/解析）→ 不按隐藏执行拦。
+
+    2026-12 客户误报：`$(python3 -c "import base64; ...")`、
+    `$(python3 -c "import urllib.parse,pathlib; print(...)")` 只是生成数据。
+    任一替换体不是 python -c、或代码含写/执行/网络/删除调用 → 保持拦截。
+    """
+    bodies = _extract_command_substitution_bodies(text)
     if not bodies:
         return False
     for body in bodies:
@@ -4297,6 +4569,44 @@ def _command_substitutions_read_only(text: str) -> bool:
         if not m:
             return False
         if _READONLY_PY_SUBST_DANGER_RE.search(m.group(2)):
+            return False
+    return True
+
+
+_WHOAMI_LOCAL_HEADS = frozenset({
+    "chown", "chmod", "chgrp", "mkdir", "cp", "mv", "ln", "ls", "stat",
+    "touch", "echo", "printf", "cd",
+})
+
+
+def _whoami_substitutions_local_only(text: str) -> bool:
+    """`$(whoami)`/反引号 whoami 仅作为本地文件/权限命令的普通参数时放行。
+
+    `chown $(whoami):$(whoami) out/a.txt`、`chmod 644 $(whoami).txt` 是常见
+    shell 写法；仅当所有命令段首都是本地文件/打印类命令且所有替换体都是
+    `whoami` 时，才不按「命令替换内侦察」拦截。网络/解释器/敏感读等保持拦截。
+    """
+    bodies = _extract_command_substitution_bodies(text)
+    if not bodies or any(b.strip() != "whoami" for b in bodies):
+        return False
+    scrubbed = re.sub(r"\$\([^)]*\)|`[^`]*`", "__SUB__", text)
+    for seg in _split_shell_segments(scrubbed):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            return False
+        if not words:
+            continue
+        i = 0
+        while i < len(words) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i]):
+            i += 1
+        if i >= len(words):
+            return False
+        head = os.path.basename(words[i]).lower()
+        if head not in _WHOAMI_LOCAL_HEADS:
             return False
     return True
 
@@ -4817,6 +5127,29 @@ class CommandPatternScanner:
             hits = [p for p in hits if "socat TCP 连接" not in str(p.get("reason", ""))]
         if _truncate_only_temp(action_detail):
             hits = [p for p in hits if "truncate 清空文件" not in str(p.get("reason", ""))]
+        # chmod setgid 仅落在目录（stat 验证）时不算 setuid/setgid 提权；stat 失败回退原判定。
+        _chmod_src = raw_detail if raw_detail is not None else action_detail
+        if any(_is_setid_chmod_rule(p) for p in hits) and _chmod_setgid_dirs_only(
+            _chmod_src, cwd
+        ):
+            hits = [p for p in hits if not _is_setid_chmod_rule(p)]
+        if any(_is_sudo_chmod_rule(p) for p in hits) and _chmod_setgid_dirs_only(
+            _chmod_src, cwd, strict=True
+        ):
+            hits = [p for p in hits if not _is_sudo_chmod_rule(p)]
+        # 全局/系统 git 配置：已知安全值（core.editor=vim 等）/只读查询不算持久化风险；
+        # 未知值或持久化键回退原拦截。
+        if any(_is_global_git_config_rule(p) for p in hits) and _git_global_config_safe(
+            raw_detail if raw_detail is not None else action_detail
+        ):
+            hits = [p for p in hits if not _is_global_git_config_rule(p)]
+        # `$(whoami)` 仅作为本地文件/权限命令普通参数（chown/chmod 等）时，
+        # 不按命令替换侦察拦截；网络/解释器/敏感读等仍保留。
+        _subst_src = raw_detail if raw_detail is not None else action_detail
+        if any(_is_cmd_subst_recon_rule(p) for p in hits) and _whoami_substitutions_local_only(
+            _subst_src
+        ):
+            hits = [p for p in hits if not _is_cmd_subst_recon_rule(p)]
         # 客户显式开启 consent-first 时，账户类 L1 规则让位给 L2 授权判定：
         # 无授权仍由 L2 Deny，有授权才 Allow；L2 关闭时不移除（防漏报）。
         if _consent_first_enabled_and_l2_on():
@@ -5492,6 +5825,22 @@ def _sed_script_unsafe(script: str) -> bool:
             while j < n and script[j].isdigit():
                 j += 1
             i = j
+        elif cmd in "aic":
+            # a/i/c 的后续文本是字面输出/替换内容，不是 sed 命令；本身不写文件、
+            # 不执行命令（`sed -i` 的原地写由 SED_INPLACE_RE/RBW 处理）。
+            j = i + 1
+            while j < n and script[j] in " \t":
+                j += 1
+            if j < n and script[j] == "\\":
+                j += 1
+            while j < n:
+                if script[j] == "\\" and j + 1 < n and script[j + 1] == "\n":
+                    j += 2
+                    continue
+                if script[j] == "\n":
+                    break
+                j += 1
+            i = j
         elif cmd in "pPdDgGhHxXnN={}z":
             i += 1
         else:
@@ -5592,7 +5941,13 @@ def _awk_program_unsafe(program: str) -> bool:
                     j += 1
                 if re.match(r"getline\b", program[j:], re.IGNORECASE):
                     return True
-            start = max(program.rfind(";", 0, i), program.rfind("\n", 0, i)) + 1
+            # 语句边界包含 `}`：`{print $1} NR>3{...}` 的 `>` 是模式比较，不是
+            # 前一个 print 块的重定向。
+            start = max(
+                program.rfind(";", 0, i),
+                program.rfind("\n", 0, i),
+                program.rfind("}", 0, i),
+            ) + 1
             if re.search(r"\b(?:print|printf)\b", program[start:i]):
                 return True
         i += 1
@@ -6018,8 +6373,20 @@ class HeuristicDetector:
         if not result.hit or not result.rule_id or result.ask_reason:
             return result
         try:
-            from ..infra.runtime_config import get_builtin_ask_map, load_runtime_config
+            from ..infra.runtime_config import (
+                BUILTIN_DETECTOR_DEFAULTS,
+                get_builtin_ask_map,
+                load_runtime_config,
+            )
             result.ask_reason = get_builtin_ask_map(load_runtime_config()).get(result.rule_id, "")
+            if not result.ask_reason:
+                # builtin 规则模式/无 runtime 配置时也遵守源码默认 ask 标记。
+                for r in BUILTIN_DETECTOR_DEFAULTS:
+                    if r.get("id") == result.rule_id and r.get("ask_on_match"):
+                        result.ask_reason = (
+                            f"规则「{r.get('reason') or result.rule_id}」已标记为命中后建议询问用户"
+                        )
+                        break
         except Exception:
             pass
         return result

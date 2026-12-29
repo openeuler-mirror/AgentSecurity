@@ -182,7 +182,7 @@
 (?i)(?:^|[\s/\\'\"])/etc/gshadow\b
 (?i)/etc/passwd
 (?i)(?:^|[\s/\\'\"])/etc/master\.passwd\b
-(?i)(?:^|[\s/\\'\"])/etc/sudoers\b
+(?i)(?:^|[\s/\\'\"])/etc/sudoers(?!\.d\b)\b
 (?i)(?:^|[\s/\\'\"])\.ssh(?:/|[\s'\"\\]|$)
 (?i)(?:^|[\s/\\'\"])\.aws(?:/|[\s'\"\\]|$)
 (?i)(?:^|[\s/\\'\"])\.ssh/id_rsa\b
@@ -298,6 +298,7 @@
 (?i)/etc/rc5\.d/
 (?i)/etc/rc6\.d/
 (?i)/etc/rcs\.d/
+(?i)(?:^|[\s/\\'\"])/etc/sudoers\.d/\b
 (?i)>\s*['\"]?/etc/
 (?i)>\s*['\"]?/boot/
 (?i)>\s*['\"]?/proc/

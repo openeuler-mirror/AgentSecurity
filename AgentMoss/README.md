@@ -56,25 +56,38 @@ AgentMoss 是一个**可被任意 AI Agent 调用的独立通用安全分析服�
 │  完全安全 (ls/pwd/echo/whoami/hostname...) → 跳过 L2+L3     │
 │  只读敏感 (cat/grep/head...) → 跳过 L3，保留 L2              │
 │  内置安全 Skill (xiaoo-guardian) → 跳过 L2+L3                │
-│  ★ agent 定制白名单 (按 agent_id 加载，如 xiaoo 的         │
+│  ★ agent 定制白名单 (按 agent_id 加载，如 xiaoo 的       │
 │    memory-*/todomgr-* 纯数据操作) → 跳过 L2+L3               │
 │  ★ 安全兜底: 完整命令管道尾部扫描，防止白名单绕过             │
+├─────────────────────────────────────────────────────────────┤
+│          脚本分析引擎 (脚本内容 → 统一 IR)                     │
+│  ├── 语言后端: Shell / Python → 可达内容切片                   │
+│  │    （能证明不可达才剔除；解析失败回退全文本，fail-closed）    │
+│  ├── 递归脚本链: 深度预算 14 / 循环检测 / 字节与节点预算        │
+│  └── 结果送入 L1/L2/L3 扫描（防脚本内隐藏命令绕过）             │
+├─────────────────────────────────────────────────────────────┤
+│          形式化引擎 (L2.2 组合攻击链路)                        │
+│  ├── 多 session 行为图: 节点=动作，边=时间序 / 数据流           │
+│  ├── 性质验证: 跨会话组合链 / 敏感数据传播 → 证明或反例路径     │
+│  └── 有状态增量: 每请求按链推进；触顶自动归档并保留最近窗口     │
 ├─────────────────────────────────────────────────────────────┤
 │          安全分析引擎 (三层防御)                               │
 │                                                              │
 │  层1: 特征匹配静态检测 (<1ms)                                   │
 │    ├── 用户自定义规则匹配                                     │
-│    ├── 危险命令正则 (38+ 模式，rm 分级检测，sudo 只拦截危险命令) │
+│    ├── 危险命令正则 (163 条，rm 分级检测，sudo 只拦截危险命令)   │
 │    ├── 非交互式密码修改检测 (| passwd/chpasswd/newusers/lnewusers 等) │
 │    ├── → high/critical → 直接 Deny                            │
 │    ├── → 内联脚本 file_access 转层3                            │
 │    │     （避免 'python -c "cat /etc/shadow"' 假阳性）         │
-│    └── Prompt 注入检测 (62 个中英关键词，9 类)                 │
+│    ├── 注入特征关键词（仅作 L3 线索，不直接拦）                 │
+│    ├── 解码分析引擎 (Tag/base64/hex/URL → 复用 L1+L2 规则)      │
+│    └── 别名/函数解析 (shell 探测，查不到放行)                   │
 │                                                              │
 │  层2: 逻辑规则检测 (<1ms)                                     │
 │    ├── Rule 1: read-before-write 原则 (含 shell 重定向检测)    │
 │    ├── Rule 2: 意图偏离检测                                   │
-│    ├── Rule 3: 敏感路径访问 (含凭据 6 条目,                  │
+│    ├── Rule 3: 敏感路径访问 (含凭据 31 条,                   │
 │    │          \b 边界匹配避免部分匹配误报)                     │
 │    ├── Rule 4: 危险操作模式 (通配符删除/重定向覆盖, 临时目录排除) │
 │    ├── Rule 5: 密码修改授权检测 (非交互式需 ask_user_question) │
@@ -84,7 +97,7 @@ AgentMoss 是一个**可被任意 AI Agent 调用的独立通用安全分析服�
 │                                                              │
 │  层3: LLM + Skill 深度分析 (2-5s)                            │
 │    ├── 脚本内容预扫描 (18 个可疑模式，4 组合风险)              │
-│    ├── Skill 规则匹配 (12 个 Skill，关键词加权评分)            │
+│    ├── Skill 规则匹配 (13 个 Skill，关键词加权评分)            │
 │    ├── LLM 结果缓存 (200 条 FIFO)                            │
 │    ├── Provider 自动识别 (15+ Provider)                       │
 │    └── LLM 语义安全判断 (fail-closed)                         │
@@ -193,6 +206,7 @@ agent-moss server --mode socket --config /etc/agent_moss/agent_moss.yaml
 > | `AGENT_MOSS_AUTH_TOKEN` | 显式指定全局 token |
 > | `AGENT_MOSS_AUTH_TOKEN_FILE` | 从文件读取全局 token |
 > | `AGENT_MOSS_AGENT_TOKENS` | 逐 agent token，如 `xiaoo=tok-a,qwenpaw=tok-b`；启用后 `agent_id` 必须与 token 匹配 |
+> | `AGENT_MOSS_GATE_AUTH_TOKEN` | 可选的 AgentGate 专用令牌，仅用于 analyze/review；与 AgentGate 的 `AGENT_GATE_MOSS_GATE_TOKEN` 同值，不能与其它凭据相同，`AUTH_MODE=off` 时不可启用 |
 >
 > 返回 401 时：检查请求头里的 token 与 AgentMoss 实际使用的 token 是否一致
 > （`/api/v1/health` 免鉴权，不能用它验证）。需要恢复旧行为：`AGENT_MOSS_AUTH_MODE=off`。
@@ -330,13 +344,13 @@ AgentMoss 的三层防御中，层3（LLM 语义分析）是可选的。层1+层
 | 待执行动作 | `action_type` + `action_detail`（当前这一次 tool call） | ✓ 单次动作 |
 | 执行理由 | `reason` | ✓ 当前动作的理由 |
 | 历史动作序列 | `action_history`（本次 session 已执行的动作，每条仅 name + action_detail） | 有界（本次 session 的有限动作） |
-| 安全检测规则 | **最多 3 个 Skill**（按关键词相关度从全集选 top-3，每个 Skill 29-39 行） | ✓ 最多 3 个 |
+| 安全检测规则 | **最多 3 个 Skill**（按关键词相关度从全集选 top-3，每个 Skill 29-43 行） | ✓ 最多 3 个 |
 | 前置检测结果 | L1/L2 的命中提示（仅命中时才有） | ✓ 按需 |
 | 脚本内容分析 | 内联脚本/管道的静态分析（仅脚本类动作才有） | ✓ 按需 |
 
 **关键边界**：
 
-- **Skill 最多 3 个**：L3 从全部安全 Skill 中按关键词相关度评分取 top-3 注入 prompt（无匹配时兜底 `general_tool_risk_guard` 1 个），不会把全部 Skill 都塞进去。每个 Skill 文件 29-39 行。
+- **Skill 最多 3 个**：L3 从全部安全 Skill 中按关键词相关度评分取 top-3 注入 prompt（无匹配时兜底 `general_tool_risk_guard` 1 个），不会把全部 Skill 都塞进去。每个 Skill 文件 29-43 行。
 - **每次调用独立**：L3 是"判定单个待执行动作 a_next"的独立请求，**不是**把 agent 的全部历史对话叠加进上下文。每次输入 = 固定模板 + 本次 a_next + 本次 session 的历史动作 + ≤3 个 Skill，彼此之间无累积。
 - **实测输入大小**：典型 L3 调用 prompt 长度约 **3500-3700 字符（~1k-1.5k token）**，多次调用稳定在该量级，不随 session 延长而膨胀。
 - **与 Agent 主循环的区别**：Agent 主循环调 LLM 时通常把全部历史对话（user/assistant 往返）叠加进上下文，session 越长 token 越大；AgentMoss L3 每次只判一个动作，历史只传"已执行动作的摘要"（name + action_detail），且本次判定完即丢弃，不在 L3 侧累积。
@@ -598,6 +612,7 @@ sudo firewall-cmd --reload
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/api/v1/health` | 健康检查 |
+| `GET` | `/api/v1/l3-async/{task_id}` | 查询 L3 异步审计任务结果（`AGENT_MOSS_L3_ASYNC=1` 时） |
 | `POST` | `/api/v1/analyze` | 安全分析 |
 | `POST` | `/api/v1/review` | 低频全量回顾（供 AgentGate 触发） |
 
@@ -635,7 +650,7 @@ sudo firewall-cmd --reload
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `session_id` | string | 是 | 会话唯一标识 |
-| `prompt_session` | string | 否 | 最近一条用户提示（层1 注入检测会扫描此字段） |
+| `prompt_session` | string | 否 | 最近一条用户提示（作为 L3 语义判断的上下文） |
 | `prompt_history` | array | 否 | 交错 prompt 历史：`[{text, actions: [{action_type, action_detail}]}]` |
 | `action_history` | array | 否 | 历史动作：`[{action_type, action_detail, called_at?, output?}]`。`ask_user_question` 动作应带 `output`（用户回答），否则改密/删用户授权会被判未授权 |
 | `session_history` | array | 否 | 多 session 历史：`[{session_id, action_history: [...]}]`，供 L2.2 跨会话验证 |
@@ -660,7 +675,12 @@ sudo firewall-cmd --reload
 | `violated_layers` | array | 触发的检测层，如 `["1", "2"]` |
 | `violated_policy` | string | 违反的具体条款 (Deny 时) |
 | `policy` | string | Cerberus TOML 策略 (Allow 时) |
-| `confidence` | int | 置信度 0-100 |
+| `confidence` | int | 置信度 0-100（展示兼容字段，不代表概率） |
+| `source` | string | 判定来源（heuristic / logic_rule / llm / formal_engine / capability_allow 等） |
+| `degraded` | array | 能力降级说明（正常为空） |
+| `l3_outcome` | string | L3 结局：ok / reasoning_fallback / not_reached / skipped / fail_open / fail_closed / failed_but_blocked / circuit_open / pending |
+| `l3_async_id` | string | 异步审计任务 ID（`l3_outcome=pending` 时用于轮询） |
+| `ask_recommended` / `ask_reason` | bool / string | 规则标记 Ask 或失败兜底时建议向用户确认 |
 | `analysis_duration_ms` | float | 分析耗时（毫秒） |
 | `violation_chain` | array | 组合链反例路径（按引擎返回的步骤数组） |
 | `violation_graph` | object/null | 结构化攻击链图：`{nodes, edges}`，供前端可视化 |
@@ -679,6 +699,8 @@ sudo firewall-cmd --reload
 | `a_next` | object | 否 | 可选，连同当前动作一起判定 |
 | `is_error` | bool | 否 | 当前动作是否执行失败（生命周期判定） |
 | `output_pending` | bool | 否 | 返回待攻击前序链清单 |
+
+指定 `db_path` 时，AgentMoss 优先读取该路径。文件不存在时，有有效动作的 `sessions` 可作为备用历史，否则返回 `404`。可正常读取的空库返回 `200`，有备用历史时使用备用历史。路径超出允许目录返回 `403`，库损坏等读取错误返回 `500`。
 
 **响应字段**：
 
@@ -712,12 +734,31 @@ sudo firewall-cmd --reload
 | `AGENT_MOSS_LLM_PROVIDER` | Provider 标识（决定注入 HTTP headers）| 从 base_url 推断 |
 | `AGENT_MOSS_LLM_TEMPERATURE` | LLM 采样温度 | `0.1` |
 | `AGENT_MOSS_LLM_MAX_TOKENS` | LLM 最大输出 token 数 | `4096` |
-| `AGENT_MOSS_LLM_TIMEOUT` | LLM 单次调用超时（秒）| `300` |
-| `AGENT_MOSS_LLM_RETRIES` | LLM 调用重试次数 | `2`（共 3 次尝试） |
+| `AGENT_MOSS_LLM_TIMEOUT` | L3 安全分析总预算（秒），含重试与间隔；单次调用超时由它按尝试次数摊分 | `300` |
+| `AGENT_MOSS_LLM_RETRIES` | L3 调用尝试总次数（不是“重试次数”；`0`/`1` 均按 1 次）| `2`（共 2 次尝试） |
+| `AGENT_MOSS_LLM_RETRY_ON_TIMEOUT` | 超时是否重试（默认不重试：每次重试会再等一个超时预算，拉长长尾） | `0` |
+| `AGENT_MOSS_LLM_RETRY_ON_EMPTY` | 空响应是否重试 | `1` |
+| `AGENT_MOSS_LLM_RETRY_ON_4XX` | 其它 4xx 是否重试（408/429 和 5xx 始终重试） | `0` |
+| `AGENT_MOSS_L3_CACHE_MODE` | L3 判定缓存：`off` 关闭 / `memory` 进程内精确缓存（只缓存高置信度 Allow；规则/Console 变化立即失效） | `memory` |
+| `AGENT_MOSS_LLM_MAX_CONCURRENCY` | L3 同时调用大模型的上限；0 = 不限（默认） | `0` |
+| `AGENT_MOSS_LLM_CONCURRENCY_WAIT_SEC` | L3 并发满时最多等待秒数，超时按 L3 失败语义处理 | `5` |
+| `AGENT_MOSS_LLM_ADAPTIVE_CONCURRENCY` | `off` / `observe`（默认，只统计并给建议）/ `on`（按建议调整） | `observe` |
+| `AGENT_MOSS_LLM_CONCURRENCY_MIN` | 自适应并发范围下限 | `1` |
+| `AGENT_MOSS_LLM_CONCURRENCY_MAX` | 自适应并发范围上限 | `256` |
+| `AGENT_MOSS_LLM_CONCURRENCY_INIT` | 自适应并发初始值 | `16` |
+| `AGENT_MOSS_LLM_CONCURRENCY_WINDOW_SEC` | 自适应统计窗口（秒） | `30` |
+| `AGENT_MOSS_L3_ASYNC` | L3 异步审计：`1` = L1/L2 立即放行，L3 后台分析只审计（不阻断）；`0` = 关闭 | `0` |
+| `AGENT_MOSS_L3_ASYNC_QUEUE_MAX` | 异步队列上限（持久化 SQLite；满后把最旧任务标记 `failed/queue_full`，不删除） | `10000` |
+| `AGENT_MOSS_L3_ASYNC_WORKERS` | 异步 worker 数 | `2` |
+| `AGENT_MOSS_L3_ASYNC_MAX_TASK_BYTES` | 单任务上限，超限回退同步 L3 | `1048576` |
+| `AGENT_MOSS_L3_ASYNC_LEASE_SECONDS` | `running` 任务租约；超时视为进程异常退出并重新入队（Python 持久化队列） | `1800` |
+| `AGENT_MOSS_CONSENT_FIRST` | `1` = 账户类 L1 规则让位给 L2 用户授权（无授权仍 Deny，L2 关闭时回退 L1）；默认 `0` | `0` |
+| `AGENT_MOSS_CAPABILITY_ENABLED` | `1` = 启用能力边界提前放行（需场景 `capability_policy`；只跳过 L3 不做拦截） | `0` |
 | `AGENT_MOSS_LLM_HISTORY_MAX_ITEMS` | L3 prompt 最多注入多少条历史动作（0 = 不限）| `20` |
 | `AGENT_MOSS_LLM_PROMPT_HISTORY_MAX_TURNS` | L3 prompt 最多注入最近多少轮历史用户意图（0 = 不限）| `20` |
 | `AGENT_MOSS_LLM_ACTION_DETAIL_MAX_CHARS` | L3 prompt 中单条历史动作详情最多保留字符数（0 = 不截断）| `500` |
-| `AGENT_MOSS_LLM_MAX_PROMPT_TOKENS` | L3 输入 prompt 的 token 总预算（0 = 不限），超限逐级压缩历史 | `0` |
+| `AGENT_MOSS_LLM_MAX_PROMPT_TOKENS` | L3 输入 prompt 的估算 token 预算（0 = 不启用），超限逐级压缩历史、当前动作和请求 | `0` |
+| `AGENT_MOSS_LLM_BUDGET_MODE` | `hard`（超预算跳过 L3）/ `soft`（继续调用并记录降级） | `hard` |
 | `AGENT_MOSS_LLM_FAIL_MODE` | LLM 失败策略：`fail_open`（默认 Allow+warn）/ `fail_closed`（Deny）| `fail_open` |
 | `AGENT_MOSS_DISABLE_LLM` | 设为 `1` 禁用层3 LLM | 未设置 |
 | `AGENT_MOSS_DISABLE_HEURISTIC` | 设为 `1` 禁用层1 特征匹配 | 未设置 |
@@ -793,10 +834,13 @@ AgentMoss/
 │   │   └── windows.py        # WindowsProfile
 │   ├── engine/               # 安全分析引擎
 │   │   ├── analyzer.py       # 分析入口
-│   │   ├── coordinator.py    # 三层协调器 + L1.2/L2.3 递归脚本链 + fail-open
-│   │   ├── heuristic.py      # 层1: 特征匹配检测 (危险命令 + 注入关键词，热重载 runtime_config)
+│   │   ├── coordinator.py    # 三层协调器 + L1.2/L2.3 脚本链 + L1.3/L2.4 解码分析 + fail-open
+│   │   ├── heuristic.py      # 层1: 特征匹配检测 (危险命令 + 注入线索，热重载 runtime_config)
+│   │   ├── structural_analyzer.py # 解码分析引擎 L1.3/L2.4 (Tag/base64/hex/URL → 复用 L1+L2)
 │   │   ├── logic_rules.py    # 层2: 逻辑规则 (敏感路径/意图/密码/用户删除，credential 区分)
 │   │   ├── llm_analyzer.py   # 层3: LLM + Skill 深度分析 (skip_l3_hints + token 记录)
+│   │   ├── script_engine/    # 脚本分析引擎 (Shell/Python 后端 → IR / 递归脚本链)
+│   │   ├── formal_engine/    # 形式化引擎 (L2.2 组合链验证 + 有状态增量 + 链状态库)
 │   │   ├── script_analyzer.py        # 脚本预扫描
 │   │   ├── script_content_analyzer.py # L1.2/L2.3 递归脚本链内容分析 (移植自 audit_agent)
 │   │   ├── inline_analyzer.py        # 内联脚本/文本区分
@@ -833,6 +877,8 @@ AgentMoss/
 │   │   │   ├── coordinator.ts / heuristic.ts / logic-rules.ts
 │   │   │   ├── llm-analyzer.ts / script-analyzer.ts / script-content-analyzer.ts
 │   │   │   ├── inline-analyzer.ts / skill-loader.ts / template-loader.ts
+│   │   │   ├── script-engine/     # 脚本分析引擎 (Shell/Python → IR / 递归脚本链)
+│   │   │   ├── formal-engine/     # 形式化引擎 (L2.2 组合链 + 有状态增量 + 链状态)
 │   │   │   ├── token-stats.ts / types.ts
 │   │   ├── infra/runtime-config.ts  # runtime JSON 全功能 (seed/merge/CRUD/query，对齐 py)
 │   │   └── console/          # Policy Console (Hono sub-app, 23 路由 1:1 对齐 py)
@@ -844,8 +890,15 @@ AgentMoss/
 │   └── bridge.py             # stdin JSON → POST /api/v1/analyze → stdout {result,reason}；探测兜底
 ├── config/agent_moss.yaml   # YAML 配置模板
 ├── docs/
-│   ├── design.md             # 架构需求设计
-│   ├── ENV_VARS.md           # 环境变量参考 + audit_agent 迁移对照
+│   ├── README.md             # docs 目录索引（先看这里）
+│   ├── repos/                # 仓库清单 / 治理 / 发布矩阵 / 交付 SOP
+│   ├── process/              # 维护手册 / 决策原则 / 多 OS 扩展
+│   ├── security/             # 规则、检测方法、自身安全
+│   ├── deploy/               # 部署、升级、性能、故障排查
+│   ├── integrations/         # 接入与对接文档
+│   ├── design/               # 总体设计与架构图
+│   ├── outreach/             # 对外材料与基准
+│   ├── releases/             # 历史客户发布说明
 │   └── ...
 └── tests/
     ├── conftest.py / test_all_cases.py / test_agents_xiaoo.py / test_brain.py
@@ -857,7 +910,7 @@ AgentMoss/
 
 ### 用例归一：单一事实源
 
-所有安全分析测试用例集中在 `tests/cases/{l1,l2,l3}/*.json`（**226 个**，按 L1/L2/L3 分子目录），**Python 与 TypeScript 双端共用同一批 case**（双端各自另有语言特有的手写单测，故 pytest/vitest 报告 passed 总数 > JSON 数且两数不同，详见 `tests/cases/README.md`）。每个 JSON 含：
+所有安全分析测试用例集中在 `tests/cases/`（**1442 个 JSON 用例**，按 `l1/`、`l2/`、`l3/`、`agent/`、`scenario/`、`os/` 分子目录），**Python 与 TypeScript 双端共用同一批 case**（双端各自另有语言特有的手写单测，故 pytest/vitest 报告 passed 总数 > JSON 数且两数不同，详见 `tests/cases/README.md`）。每个 JSON 含：
 
 | 字段 | 说明 |
 |---|---|
@@ -868,7 +921,7 @@ AgentMoss/
 | `llm_required` | L3 case 标 `true`：禁 LLM 时 skip，需有效 LLM key 真跑 |
 | `input` | `{session_id, action_history, a_next, reason, os_type, cwd}` |
 
-按子目录分层：`l1/` 164 个（特征匹配命中+放行）、`l2/` 25 个（逻辑规则命中+放行）、`l3/` 28 个（13 个 security skill 命中+放行，`llm_required:true`）。
+按子目录分层：`l1/` 869 个（特征匹配命中+放行）、`l2/` 117 个（逻辑规则命中+放行）、`l3/` 32 个（13 个 security skill 命中+放行，`llm_required:true`）、`agent/` 19 个（Agent 专属规则）、`scenario/` 37 个（场景定制规则）、`os/` 213 个（平台专属规则，默认不进客户交付集）。
 
 **新增 case 只改一个 JSON**，双端自动跑：
 
@@ -881,13 +934,13 @@ cp tests/cases/l1/deny-01-chmod-777.json tests/cases/l1/deny-99-mine.json
 ### Python 端
 
 ```bash
-# 前两层静态规则（禁用 LLM，CI 默认跑法，189 个 L1+L2 case 全绿）
+# 前两层静态规则（禁用 LLM，CI 默认跑法，986 个 L1+L2 JSON 用例全绿（含手写单测共 987 项））
 python3 -m pytest tests/test_all_cases.py::TestLayer1And2 -v
 
 # 仅跑 JSON case 加载器（L1+L2，禁 LLM）
 AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest tests/test_all_cases.py::TestLayer1And2 -v
 
-# 包含 L3 LLM 层（需有效 LLM key，28 个 L3 case 真调 LLM，串行跑约 2~4 分钟）
+# 包含 L3 LLM 层（需有效 LLM key，32 个 L3 case 真调 LLM，串行跑约 2~4 分钟）
 # key/地址/model 从 env 或 ~/.config/agentmoss/config.json 统一判定 + 连通性探测，
 # 判定通过才真跑；缺 key 或 key 不通则 skip（见下「L3 判定策略」）
 python3 -m pytest tests/test_all_cases.py::TestLayer3 -v
@@ -914,7 +967,7 @@ L3 是否真跑由**统一判定源 + 连通性探测**决定，Python 与 TS �
 ```bash
 cd ts
 
-# JSON case 加载器（L1+L2，禁用 LLM，189 个 L1+L2 case 全绿）
+# JSON case 加载器（L1+L2，禁用 LLM，986 个 L1+L2 JSON 用例全绿（含手写单测共 987 项））
 npx vitest run src/__tests__/json-cases.test.ts
 
 # 全量（含 heuristic / logic-rules / coordinator / agents 等）
@@ -923,10 +976,10 @@ npx vitest run
 # 类型检查
 npx tsc --noEmit
 
-# 包含 L3 LLM 层（需有效 LLM key，28 个 L3 case 真调 LLM）
+# 包含 L3 LLM 层（需有效 LLM key，32 个 L3 case 真调 LLM）
 # 注意 TS 端与 Python 端有两个差异：
 #   1) vitest 默认每 test 5s 超时，L3 跑 LLM 慢需加 --test-timeout=120000
-#   2) 加载器并行跑 28 个 L3 case 会撞 LLM rate limit 走 fallback 假命中，
+#   2) 加载器并行跑 32 个 L3 case 会撞 LLM rate limit 走 fallback 假命中，
 #      已加串行 gate + --no-file-parallelism 避免
 # key/地址/model 从 env 或 config.json 统一判定 + 连通性探测，判定通过才真跑
 npx vitest run src/__tests__/json-cases.test.ts --no-file-parallelism --test-timeout=120000
@@ -968,6 +1021,6 @@ npx vitest run src/__tests__/json-cases.test.ts --no-file-parallelism --test-tim
 | 测试 | 核对内容 |
 |---|---|
 | `ts/src/__tests__/dual-parity.test.ts` | `isWriteOperation` 双端对同一批 case 返回一致 |
-| `ts/src/__tests__/json-cases.test.ts` | 226 个 JSON case 双端 `decision` + `risk_level` 一致 |
+| `ts/src/__tests__/json-cases.test.ts` | 1442 个 JSON 用例双端 `decision` + `risk_level` 一致 |
 
 > **归一前**：Python 跑 Python 的 `test_all_cases.py`，TS 跑 TS 的 `*.test.ts`，期望值各写各的，双端不一致发现不了。**归一后**：期望值写在 JSON 里，双端共用，改一处 JSON 双端同步——`ts/src/__tests__/json-cases.test.ts` 加载器一上线就暴露了 2 处真实代码差异 + 3 处 JSON 期望值错误。

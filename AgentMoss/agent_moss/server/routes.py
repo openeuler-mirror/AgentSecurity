@@ -92,6 +92,13 @@ def _merge_stateful_denial(result: dict, finding: dict) -> tuple[dict, bool]:
             policy="",
             violated_policy=f"[formal_verification] {reason}",
         )
+        try:
+            from ..engine.logic_rules import is_ask_formal_property
+            if is_ask_formal_property(str(finding.get("property_id") or "")):
+                merged["ask_recommended"] = True
+                merged["ask_reason"] = f"性质「{reason}」已标记为命中后建议询问用户"
+        except Exception:
+            pass
     layers = result.get("violated_layers", [])
     merged["violated_layers"] = list(dict.fromkeys([*layers, "L2.2-stateful"]))
     if outcome in ("fail_open", "fail_closed"):
@@ -177,6 +184,9 @@ def _public_formal_result(result: dict, finding: dict | None, instance_id: str, 
                       f"{dst['session_id']}#{dst['seq']} 经共享载体外发")
         result["reason"] = reason
         result["violated_policy"] = f"[formal_verification] {reason}"
+        if result.get("ask_recommended") and str(result.get("ask_reason") or "").startswith("性质「"):
+            # ask_reason 含性质原因，必须与 reason 一起按可见节点重建，避免泄露原始会话/路径。
+            result["ask_reason"] = f"性质「{reason}」已标记为命中后建议询问用户"
     return result
 
 

@@ -92,7 +92,7 @@ def test_l1_counts_stable():
     #   .zlogin / .zlogout / .config/fish/config.fish / .git/hooks / .local/bin /
     #   .ssh/config / .ssh/rc —— 目录内可写不等于启动位置可写）
     # 135 = 134 + 1（系统 DNS 解析器配置 /etc/resolv.conf，仅禁止写入）
-    assert len(l1["sensitive_path_access"]) == 164  # 安全扫描复核批次 +29 → 164
+    assert len(l1["sensitive_path_access"]) == 165  # 安全扫描复核批次 +29 → 164；/etc/sudoers.d/ → 165
 
     # 注：以下为历史累计说明（84 的构成）——
     # +3: HarmonyOS 敏感路径（/data/app、/data/service/el1/public/param、/data/log）；+6: macOS；+20: Windows（SAM/SECURITY/SYSTEM/RegBack/LSA/NTDS/repair/GroupPolicy + 注册表 HKLM\SAM|SECURITY|SYSTEM + .ssh\id_rsa|id_ed25519|authorized_keys + .aws\credentials + .ssh/.aws 目录级 + ProgramData），原 windows.py 硬编码迁入并补 deny_mode

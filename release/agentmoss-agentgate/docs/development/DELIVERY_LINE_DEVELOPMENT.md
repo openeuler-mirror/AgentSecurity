@@ -37,7 +37,7 @@
   python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
     --profile host-xiaoo --output /tmp/stage-host-xiaoo
   ```
-- **注意**：`host-xiaoo` 不带 overlay，公开仓可直接构建。改通用核心规则会影响所有 profile，必须跑全量测试。
+- **注意**：`host-xiaoo` 不带 overlay，可直接构建。改通用核心规则会影响所有 profile，必须跑全量测试。
 
 ### 2.2 客户专属交付线 `customer`（当前 `customer-01`）
 
@@ -48,7 +48,7 @@
   - `release/agentmoss-agentgate/profiles/customer-01-agent-server.yaml`
 - **客户专属 overlay**：`release/agentmoss-agentgate/overlays/customer-01/`（在 openEuler 发行源码仓内，客户/交付线开发者直接在此修改；只使用中性代号，不写真实客户名/团队名）
 - **通用部分**：`AgentMoss/agent_moss/`（公共规则/引擎）；客户 policy、额外敏感路径、客户专属测试只在 overlay 中覆盖或追加。
-- **禁止事项**：不要把客户 bank 策略写进核心 `AgentMoss/agent_moss/scenarios/bank/rules.json`；不要在公开仓提交客户 overlay 及其测试；不要为了单个客户改通用规则默认行为（由 `tests/test_customer_policy_isolation.py`、profile 隔离测试守护）。
+- **禁止事项**：不要把客户 bank 策略写进核心 `AgentMoss/agent_moss/scenarios/bank/rules.json`；不要把客户专属规则写进通用核心；不要为了单个客户改通用规则默认行为（由 `tests/test_customer_policy_isolation.py`、profile 隔离测试守护）。
 - **构建（在 openEuler 仓内直接构建）**：
   ```bash
   python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
@@ -71,7 +71,7 @@
    - 如果是全新业务语义：新建中性 `scenario_id`（禁止使用客户名/团队名）。通用规则放核心 `scenarios/<new_id>/rules.json` 并在 `tests/cases/scenario/<new_id>/` 补通用用例；只有该客户使用的规则则放客户 overlay。
 2. **判断 Agent 是否需要新建**
    - 通用/公开 Agent：`agent_moss/agents/<agent_id>/rules.json`（核心）+ 对应测试。
-   - 仅单客户使用的 Agent：优先在客户 overlay 中提供 `agent_moss/agents/<agent_id>/rules.json`，profile 的 `edition_scope.agents` 中加入该 `<agent_id>`；不要为单个客户往通用核心塞占位/私有规则。
+   - 仅单客户使用的 Agent：优先在客户 overlay 中提供 `agent_moss/agents/<agent_id>/rules.json`，profile 的 `edition_scope.agents` 中加入该 `<agent_id>`；不要为单个客户往通用核心塞占位/客户专属规则。
 3. **复制 overlay 模板到客户 overlay 目录**
    - 模板：`release/agentmoss-agentgate/overlays/_template/`（只是模板，**不是**可直接引用的真实 overlay）
    - 复制为 `release/agentmoss-agentgate/overlays/<customer-code>/`，按模板说明修改 `agent_moss/` 与 `tests/`；overlay 名称与 profile 的 `overlays` 字段一致。
@@ -82,7 +82,7 @@
    - **命名确认**：新客户 profile 放在 `release/agentmoss-agentgate/profiles/`，名称/描述只使用 `customer-NN` 中性代号，不写真实客户名称/团队名/主机名。
 5. **补测试并验证**
    ```bash
-   # 构建交付树（overlay 在私有路径）
+   # 构建交付树（默认读取仓内 overlay）
    python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
      --profile <new-profile> \
      --output /tmp/stage-new-scenario
@@ -139,21 +139,21 @@ release/agentmoss-agentgate/
    cd AgentMoss && AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH=. python3 -m pytest tests -q
    cd ../AgentGate && PYTHONPATH=".:../AgentMoss" AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest agent_gate/tests -q
    ```
-6. **持续管理**：每个客户独立私有 profile/overlay/测试目录；升级到新 AgentMoss/AgentGate 版本时按“主仓发版 → 发行源码仓同步 → 私有 profile/overlay 回归”的顺序验证，不把客户私有内容回合到公开核心。
+6. **持续管理**：每个客户独立 profile/overlay/测试目录；升级到新 AgentMoss/AgentGate 版本时按“主仓发版 → 发行源码仓同步 → 客户 profile/overlay 回归”的顺序验证，不把客户专属规则写进通用核心。
 
 > 多客户互不干扰：每个构建只选择一个客户 overlay；如果同一部署确实需要多个客户策略共存，应为不同业务语义分配不同的中性 `scenario_id`，不要在同一场景里叠加不同客户 policy。
 
 ## 3. 现有 Agent / Scenario / Profile 归属表
 
-| 名称 | 类型 | 当前所在位置（openEuler 公开仓） | 归属/可改范围 | 说明 |
+| 名称 | 类型 | 当前所在位置（openEuler 发行源码仓） | 归属/可改范围 | 说明 |
 |---|---|---|---|---|
 | `xiaoo` | Agent | `AgentMoss/agent_moss/agents/xiaoo/rules.json` | 通用公开 Agent 规则；改后补 `tests/cases/agent/agent-xiaoo-*` 和 `tests/test_agents_xiaoo.py` | openEuler 社区版 `host-xiaoo` 使用；无客户 overlay |
-| `clawpartner` | Agent | `AgentMoss/agent_moss/agents/clawpartner/rules.json` | 当前是公开核心占位，客户专属规则必须在对应 overlay 中扩展/覆盖，不得把客户策略写进公开核心 | 客户服务器侧使用；新客户不要直接复用它承载私有策略 |
+| `clawpartner` | Agent | `AgentMoss/agent_moss/agents/clawpartner/rules.json` | 当前是通用核心占位，客户专属规则必须在对应 overlay 中扩展/覆盖，不得把客户策略写进通用核心 | 客户服务器侧使用；新客户不要直接复用它承载客户专属策略 |
 | `bank` | Scenario | `AgentMoss/agent_moss/scenarios/bank/rules.json` | 通用银行/沙箱场景框架；客户 policy 必须在 overlay，不得写进核心 | `customer-01-*` 通过 overlay 提供客户差异 |
 | `cloud` | Scenario | `AgentMoss/agent_moss/scenarios/cloud/rules.json` | 通用服务器侧场景占位；客户差异进 overlay | 当前核心为空配置 |
 | `endpoint` | Scenario | `AgentMoss/agent_moss/scenarios/endpoint/rules.json` | 通用 Windows/终端侧场景占位；客户差异进 overlay | Windows 侧 profile 使用 |
 | `host-xiaoo` | Profile | `release/agentmoss-agentgate/profiles/host-xiaoo.yaml` | 公开社区版配置 | `agents=[xiaoo]`，无 overlay |
-| `customer-01-*` | Profiles | `release/agentmoss-agentgate/profiles/customer-01-*.yaml` | 对应当前 `customer-01` 客户；引用私有 `customer-01` overlay（公开仓无 overlay） | 修改前确认客户交付范围；新客户从 `customer-02` 起用 `customer-02-*` 命名 |
+| `customer-01-*` | Profiles | `release/agentmoss-agentgate/profiles/customer-01-*.yaml` | 对应当前 `customer-01` 客户；引用仓内 `customer-01` overlay | 修改前确认客户交付范围；新客户从 `customer-02` 起用 `customer-02-*` 命名 |
 | `customer-01` | Overlay | `release/agentmoss-agentgate/overlays/customer-01/` | 当前 `customer-01` 客户专属策略/规则/测试唯一来源 | 客户/交付线开发者直接在仓内修改；`build_profile.py` 默认读取 |
 | `release/agentmoss-agentgate/overlays/_template/` | 模板 | 本仓模板目录 | 只读模板，复制到 `release/agentmoss-agentgate/overlays/<customer-code>/` 后改名使用 | 不是可构建的真实 overlay；无真实客户标识 |
 

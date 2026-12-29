@@ -173,12 +173,6 @@
       "typescript": "data_exfiltration"
     },
     {
-      "case": "l1/deny-84-spool-cron-write.json",
-      "expected": "file_access",
-      "python": "sensitive_action",
-      "typescript": "sensitive_action"
-    },
-    {
       "case": "l1/deny-88-bash-profile-write.json",
       "expected": "file_access",
       "python": "persistence",
