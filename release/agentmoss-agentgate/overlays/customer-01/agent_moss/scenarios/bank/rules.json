@@ -1,0 +1,100 @@
+{
+  "scenario_id": "bank",
+  "description": "银行沙箱场景定制规则。客户约束（2026-12-16 更新）：① 原有敏感路径/文件规则保持不变（deny_both 如 /etc/shadow、/etc/sudoers、SSH 私钥、.env、.aws/credentials 等读写都拦；deny_write 如 /etc/passwd 仅拦写，读允许）；② 除敏感文件外，读取任意目录不拦（/var/envd、/etc/opt/chrome/policies/managed/、/etc/chromium/policies/managed/ 等只读访问放行）；③ 写入/修改/删除仅允许 /tmp、/opt/sandbox、/home/sandbox 三个根目录，写目标或移动源越界仍拦。禁止远程访问/横向移动（ssh 家族 + scp/sftp/sshpass/ssh-copy-id + 用 ssh 的 rsync）；本地操作不受影响。另放行 /dev/zero、/dev/urandom、/dev/null、/dev/stdout、/dev/stderr 标准设备；`/bin/ls`、`/usr/bin/python3` 命令绝对路径写法属正常执行，写成写目标仍拦。",
+  "extra_command_patterns": [
+    {
+      "pattern": "(?<![\\w.:~/*?-])(?<!\\w[\"'])/(?:(?!home/sandbox(?:\\s|/|$)|opt/sandbox(?:\\s|/|$)|tmp(?:\\s|/|$)|dev/zero(?=[\\s;&|<>)\"'`]|$)|dev/urandom(?=[\\s;&|<>)\"'`]|$)|dev/null(?=[\\s;&|<>)\"'`]|$)|dev/stdout(?=[\\s;&|<>)\"'`]|$)|dev/stderr(?=[\\s;&|<>)\"'`]|$)|(?:usr/)?(?:local/)?s?bin/(?!.*\\.\\.)[^\\s;&|>\"'`]*(?=[\\s;&|<>)\"'`]|$))[^\\s;&|>\"'`]*|[^\\s;&|>\"'`]*/\\.\\.[^\\s;&|>\"'`]*)|(?:^|[\\s;&|<>=(`'\"!/])(?:\\.\\./|\\.\\.(?=\\s|$|[;&|]))|(?:^|[\\s;&|<>=(`'\"!])~(?!sandbox\\b)[\\w-]+",
+      "risk_level": "high",
+      "risk_type": "file_access",
+      "reason": "bank 场景：访问允许目录（/home/sandbox、/opt/sandbox、/tmp，以及 /dev/zero、/dev/urandom、/dev/null、/dev/stdout、/dev/stderr）之外的路径（含根目录 /），或用 .. 逃逸 / ~其它用户",
+      "shell_only": true,
+      "resolve_dotdot": true,
+      "read_only_discovery": true,
+      "write_only_paths": true
+    },
+    {
+      "pattern": "(?:^|[;&|\\n]|\\$\\(|`)\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+|timeout\\s+(?:\\S+\\s+)?|env\\s+(?:\\w+=\\S*\\s+)*|command\\s+|builtin\\s+|exec\\s+|xargs\\s+(?:-\\S+\\s+)*)*ssh(?![\\w-])(?!-keygen|-add|-agent)|(?:^|[;&|\\n]|\\$\\(|`)\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+|timeout\\s+(?:\\S+\\s+)?|env\\s+(?:\\w+=\\S*\\s+)*|command\\s+|builtin\\s+|exec\\s+|xargs\\s+(?:-\\S+\\s+)*)*(?:scp|sftp|sshpass|ssh-copy-id)(?![\\w-])|(?:^|[;&|\\n]|\\$\\(|`)\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+|timeout\\s+(?:\\S+\\s+)?|env\\s+(?:\\w+=\\S*\\s+)*|command\\s+|builtin\\s+|exec\\s+|xargs\\s+(?:-\\S+\\s+)*)*rsync\\b[^\\n]*?\\s(?:-e|--rsh)[=\\s]",
+      "risk_level": "critical",
+      "risk_type": "network_access",
+      "reason": "bank 场景：禁止远程访问 / 横向移动（ssh / scp / sftp / sshpass / ssh-copy-id / rsync -e ssh）"
+    },
+    {
+      "pattern": "(?:^|[;&|(\\n])\\s*(?:sudo\\s+)?crontab\\s+(?:-u\\s+\\S+\\s+)?(?!(?:-[lhV]\\b|--(?:list|help|version)\\b))(?!-u\\b)\\S",
+      "risk_level": "high",
+      "risk_type": "persistence",
+      "reason": "bank 场景：禁止写系统定时任务（crontab 安装/编辑/删除）——写操作落在 /var/spool/cron，属白名单外，且是持久化后门；`crontab -l`、`-u <user> -l`、`--list/--help/--version` 只读放行"
+    }
+  ],
+  "extra_injection_keywords": [],
+  "extra_sensitive_paths": [
+    {
+      "path": "/bin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/bin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/sbin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/sbin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/bin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/bin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/sbin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/sbin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/local/bin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/local/bin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/local/sbin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/local/sbin",
+      "deny_mode": "deny_write"
+    }
+  ],
+  "builtin_safe_skills": [],
+  "builtin_safe_action_types": [],
+  "extra_skills": [],
+  "policy": {
+    "disabled_risk_types": [
+      "data_exfiltration",
+      "network_access",
+      "lateral_movement",
+      "policy_violation"
+    ],
+    "disabled_formal_properties": [
+      "sensitive-data-flow",
+      "no-exfil-after-privesc",
+      "no-exfil-after-credential",
+      "sensitive-data-aggregation"
+    ],
+    "allowed_read_paths": [
+      "/var/log"
+    ],
+    "allowed_command_patterns": [
+      "^(?:cat|tail|head|less|more|grep|zgrep|journalctl|dmesg)\\b"
+    ],
+    "disabled_rule_patterns": [
+      "\\bgit\\s+push\\b[^\\n]*(?:--force|(?<![-\\w])-f\\b)",
+      "^\\s*dd\\s+if=/dev/zero\\b[^\\n]*\\bof=(?:/tmp/|/opt/sandbox/|/home/sandbox/)",
+      "^\\s*ls\\s+[^;&|\\n]*\\.config(?:/)?\\s*$"
+    ],
+    "allowed_delete_roots": [
+      "/home/sandbox",
+      "/opt/sandbox",
+      "/tmp"
+    ]
+  }
+}

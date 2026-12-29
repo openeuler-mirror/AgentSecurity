@@ -139,7 +139,7 @@ def _agent_gate_version() -> str:
     """包版本（与 TS 版 AGENTGATE_VERSION 对齐）。
 
     此前 HealthResponse.version 硬编码 "0.2.2"，任何版本升级后看板页脚都显示
-    错误版本。**源码版本优先**：场景仓/开发目录旁边常装着别的
+    错误版本。**源码版本优先**：发行源码仓/开发目录旁边常装着别的
     ``agent-gate-sec`` 分发，只读 metadata 会把 0.9.x 源码报成陈旧版本；
     分发元数据只作为 version.py 缺失时的兜底。
     """

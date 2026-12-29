@@ -1,0 +1,11 @@
+{
+  "agent_id": "example-agent",
+  "description": "模板占位：仅单客户使用的 Agent 规则放客户 overlay；通用 Agent 才放核心 agents/",
+  "extra_command_patterns": [],
+  "extra_injection_keywords": [],
+  "extra_sensitive_paths": [],
+  "builtin_safe_skills": [],
+  "extra_single_file_write_tools": [],
+  "builtin_safe_action_types": [],
+  "extra_skills": []
+}

@@ -1,6 +1,6 @@
 """场景包的可选 agent/scenario 白名单（交付范围约束）。
 
-基线包没有 `edition_scope.json` → 全部允许。boostkit / openEuler 等场景包
+主仓包没有 `edition_scope.json` → 全部允许。community / customer 等交付线包
 在 `agent_moss/edition_scope.json` 声明本场景允许的 id，例如：
 
     {"agents": ["xiaoo"], "scenarios": []}

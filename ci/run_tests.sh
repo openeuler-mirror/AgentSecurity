@@ -29,6 +29,9 @@ then
   export PYTHONPATH="$extra_deps${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
+# 交付线 profile 矩阵校验（仓内所有 profile 与 customer overlay 全量构建验证）
+python3 "$root/release/agentmoss-agentgate/scripts/validate_delivery_matrix.py" --repo "$root" --require-overlays
+
 cd "$root/AgentMoss"
 PYTHONPATH="$root/AgentMoss${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest tests -q "$@"
 

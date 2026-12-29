@@ -1,0 +1,48 @@
+# 客户交付线代号台账模板（复制为 release/agentmoss-agentgate/overlays/registry.yaml 或内部台账）
+# 只用 customer-NN 中性代号；不要写客户真实名称/团队名/主机名。
+customers:
+  - code: customer-01                # 当前已有客户
+    profiles:
+      - customer-01-sandbox
+      - customer-01-agent-windows
+      - customer-01-agent-server
+    overlay: overlays/customer-01
+    scenarios:
+      - bank
+      - cloud
+      - endpoint
+    agents:
+      - clawpartner
+    delivery_forms:
+      - sandbox
+      - windows
+      - server
+    packaging_profiles:
+      - l1-only
+      - agent-windows
+      - agent-server
+    baseline_versions:
+      agent_moss: 0.17.62
+      agent_gate: 0.9.35
+    owner: <private-owner>
+  - code: customer-02                # 新客户示例；public 文档只用 <customer-code>
+    profiles:
+      - customer-02-sandbox
+      - customer-02-agent-windows
+      - customer-02-agent-server
+    overlay: overlays/customer-02
+    scenarios:
+      - bank
+    agents: []
+    delivery_forms:
+      - sandbox
+      - windows
+      - server
+    packaging_profiles:
+      - l1-only
+      - agent-windows
+      - agent-server
+    baseline_versions:
+      agent_moss: 0.17.62
+      agent_gate: 0.9.35
+    owner: <private-owner>

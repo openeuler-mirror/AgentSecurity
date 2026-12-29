@@ -1,8 +1,8 @@
-name: customer-bank-agent-windows
-description: 客户 Windows 侧（QwenPaw 二开）：完整能力，不启用定制 Agent / 定制场景规则；endpoint 为 Windows 侧场景
+name: customer-01-agent-server
+description: 客户服务器侧（clawpartner）：启用 clawpartner 定制 Agent 与 bank/cloud 场景（cloud 为服务器侧场景），含 AgentGate
 edition_scope:
-  agents: []
-  scenarios: ["endpoint"]
+  agents: ["clawpartner"]
+  scenarios: ["bank", "cloud"]
 agent_moss:
   excludes:
     - "agent_moss/agents/xiaoo/**"
@@ -20,8 +20,8 @@ agent_moss:
     - "tests/cases/scenario/bank/scenario-bank-28-deny-bare-root.json"
     - "tests/test_customer_policy_isolation.py"
     - "tests/test_profile_layout.py"
-  overlays: []
+  overlays: ["customer-01"]
 agent_gate:
   include: true
 packaging:
-  profile: agent-windows
+  profile: agent-server

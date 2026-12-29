@@ -37,7 +37,7 @@ def test_python_package_version_matches_pyproject():
 
 @pytest.mark.skipif(
     not (ROOT / "ts" / "package.json").is_file(),
-    reason="Python-only 场景仓不含 ts/",
+    reason="Python-only 发行源码仓不含 ts/",
 )
 def test_ts_package_version_matches_pyproject():
     assert _ts_package_version() == _pyproject_version()

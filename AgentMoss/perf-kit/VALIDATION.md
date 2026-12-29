@@ -10,9 +10,9 @@
 | 项 | 值 |
 |---|---|
 | 宿主 | WSL2 Ubuntu 24.04，x86_64，8 vCPU，11 GiB |
-| Python | 3.11.15（交付 wheel 环境）；3.12.3（boostkit 默认环境） |
+| Python | 3.11.15（交付 wheel 环境）；3.12.3（customer 默认环境） |
 | 被测 A | `v0.17.51-0.9.30.zip` 内的 `agent_moss-0.17.51` wheel（行内当前版本） |
-| 被测 B | boostkit 引擎修复版 `3cbe92c`（perf-kit 提交 `c1369af`） |
+| 被测 B | customer 引擎修复版 `3cbe92c`（perf-kit 提交 `c1369af`） |
 | 场景 | `AGENT_MOSS_SCENARIO=bank,cloud` |
 | L3 | 关闭（`AGENT_MOSS_DISABLE_LLM=1`） |
 | 运行时 | 每次用全新 `AGENT_MOSS_DATA_DIR`，不受机器上已有 runtime config 影响 |
@@ -33,10 +33,10 @@
 
 两份冻结基线：
 
-- `cases/expected.json`：boostkit HEAD；
+- `cases/expected.json`：customer HEAD；
 - `cases/expected_delivery_0.17.51.json`：行内 0.17.51 wheel。
 
-两者有 **31 条**判定/风险类型不同，全部是 0.17.51 已有、boostkit 已修复的 Deny 误报。
+两者有 **31 条**判定/风险类型不同，全部是 0.17.51 已有、customer 已修复的 Deny 误报。
 装哪个版本就用哪份基线，不能混用。
 
 ---
@@ -45,11 +45,11 @@
 
 | 验证 | 规模 | 结果 |
 |---|---|---|
-| 纯引擎 · boostkit | 385 用例 × 3 次重复 | **mismatches=0** |
+| 纯引擎 · customer | 385 用例 × 3 次重复 | **mismatches=0** |
 | 纯引擎 · 0.17.51 wheel | 385 用例 × 3 次重复 | **mismatches=0** |
-| HTTP · boostkit | 349 用例 × 4 档并发 × 10s | **mismatches=0，错误/503=0** |
+| HTTP · customer | 349 用例 × 4 档并发 × 10s | **mismatches=0，错误/503=0** |
 | HTTP · 0.17.51 wheel | 349 用例 × 3 档并发 × 8s | **mismatches=0，错误/503=0** |
-| 同一 Python 3.11 下的 boostkit HTTP | 349 用例 × 3 档并发 × 8s | **mismatches=0，错误/503=0** |
+| 同一 Python 3.11 下的 customer HTTP | 349 用例 × 3 档并发 × 8s | **mismatches=0，错误/503=0** |
 
 > HTTP 路由不接受请求级 `scenario_id`，统一走部署级 `AGENT_MOSS_SCENARIO`。
 > `bench_inproc.py` / `freeze_expected.py` 也按部署级场景执行，因此三者口径一致。
@@ -58,7 +58,7 @@
 
 ## 4. 性能验证：同一规则，不同量级差异明显
 
-### 4.1 纯引擎量级曲线（boostkit，Python 3.11，p50）
+### 4.1 纯引擎量级曲线（customer，Python 3.11，p50）
 
 | 维度 | 量级 | p50 |
 |---|---|---|
@@ -79,9 +79,9 @@ p50 被快的那条拉低；慢的那条见 4.2。`slowest` 列表按单用例�
 `action_history` 在 L1+L2 的当前实现里成本很低（历史 200 条也仅 ~14ms），
 这与“L3 才主要吃 prompt”的设计一致。
 
-### 4.2 同一 Python 3.11 下，0.17.51 vs boostkit
+### 4.2 同一 Python 3.11 下，0.17.51 vs customer
 
-| 套件（纯引擎 p50 / p95） | 0.17.51 | boostkit | 变化 |
+| 套件（纯引擎 p50 / p95） | 0.17.51 | customer | 变化 |
 |---|---|---|---|
 | core（333 条通用/客户形态） | 3.00 / 5.61 ms | 5.64 / 12.39 ms | 小命令慢约 1.9× |
 | regression（16 条一拦一放） | 3.49 / 7.09 ms | 5.40 / 13.58 ms | 慢约 1.5× |
@@ -89,7 +89,7 @@ p50 被快的那条拉低；慢的那条见 4.2。`slowest` 列表按单用例�
 
 单用例对比（纯引擎 p50）：
 
-| 用例 | 0.17.51 | boostkit | 变化 |
+| 用例 | 0.17.51 | customer | 变化 |
 |---|---|---|---|
 | 写 1 MB | 54,133 ms | 4,392 ms | **快 12.3×** |
 | edit 256 KB | 6,455 ms | 1,339 ms | 快 4.8× |
@@ -102,17 +102,17 @@ p50 被快的那条拉低；慢的那条见 4.2。`slowest` 列表按单用例�
 
 1. **0.17.51 的大写入是超线性**：256KB 5.2s → 1MB 54.1s（4× 数据、10× 耗时），
    max 达到 105.7s。单 worker 下这种请求会长时间占满执行线程，线上表现为排队、
-   超时或 503。boostkit 改为“写动作只扫声明目标 + 按语言分析正文”后，
+   超时或 503。customer 改为“写动作只扫声明目标 + 按语言分析正文”后，
    1MB 降到 4.4s，且近似线性（256KB 1.24s → 1MB 4.39s，3.5×）。
-2. **boostkit 的小命令有 15%–20% 的额外开销**：同 Python 3.11 的 HTTP 压测
-   （并发 1/2/4）QPS 为 0.17.51 的 74.3/64.9/65.6，boostkit 为 63.3/60.1/55.5；
+2. **customer 的小命令有 15%–20% 的额外开销**：同 Python 3.11 的 HTTP 压测
+   （并发 1/2/4）QPS 为 0.17.51 的 74.3/64.9/65.6，customer 为 63.3/60.1/55.5；
    主要来自只读探测路径掩码等误报修复逻辑（单次约 +1ms）。相对大写入 12× 的收益，
    这是可接受的取舍；如客户对小命令 TPS 敏感，可把“同一次 detect 内按规则缓存
    掩码结果”作为下一步优化，perf-kit 可直接量出收益。
 
 ### 4.3 HTTP 单 worker 表现
 
-| 并发 | 0.17.51 QPS / p50 / p95 | boostkit QPS / p50 / p95 |
+| 并发 | 0.17.51 QPS / p50 / p95 | customer QPS / p50 / p95 |
 |---|---|---|
 | 1 | 74.3 / 12.7 / 17.8 ms | 63.3 / 15.0 / 19.7 ms |
 | 2 | 64.9 / 29.2 / 43.7 ms | 60.1 / 31.3 / 46.8 ms |
@@ -132,7 +132,7 @@ cd perf-kit
 python3 gen_perf_cases.py
 
 # 按目标安装版本冻结（二选一；两台机器共用同一份）
-python3 freeze_expected.py                                   # 当前 boostkit
+python3 freeze_expected.py                                   # 当前 customer
 python3 freeze_expected.py --out cases/expected_delivery_0.17.51.json  # 0.17.51 wheel
 
 # 纯引擎

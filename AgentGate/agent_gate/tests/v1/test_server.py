@@ -25,7 +25,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-# Add project root to path —— 这份测试同时用于基线仓与场景仓
+# Add project root to path —— 这份测试同时用于主仓与发行源码仓
 # AgentGate/agent_gate/tests/，两处目录深度不同，按 pyproject.toml 向上定位。
 def _project_root() -> Path:
     for parent in Path(__file__).resolve().parents:

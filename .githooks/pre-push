@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 本地 pre-push 轻量校验：交付线 profile 矩阵（schema/文档/构建/裁剪/overlay）。
+# 安装：git config core.hooksPath .githooks
+# 如需同时跑核心全量测试：AGENTMOSS_PRE_PUSH_FULL=1 git push
+# 私有 overlay 环境可设置 AGENTMOSS_OVERLAY_ROOT=/path/to/overlays 全量校验客户交付线。
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+args=(--repo "$root")
+if [ -n "${AGENTMOSS_OVERLAY_ROOT:-}" ]; then
+  args+=(--require-overlays)
+fi
+python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py "${args[@]}"
+if [ "${AGENTMOSS_PRE_PUSH_FULL:-0}" = "1" ]; then
+  bash "$root/ci/run_tests.sh"
+fi

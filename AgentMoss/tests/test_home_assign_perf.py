@@ -29,7 +29,7 @@ def test_home_assign_regex_linear_on_long_alnum_run():
     elapsed = time.time() - start
     assert result["decision"] in ("Allow", "Deny")
     # 5s：远大于修复后的线性耗时（~0.1-0.7s），但远小于 O(n²) 回退的几十秒；
-    # 放宽是因为场景仓 CI 可能在并发负载下跑。
+    # 放宽是因为发行源码仓 CI 可能在并发负载下跑。
     assert elapsed < 5.0, f"38KB 命令耗时 {elapsed:.2f}s，疑似正则回溯未修复"
 
 
