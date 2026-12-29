@@ -162,7 +162,7 @@ private-delivery/
 ### 4.1 两种开发来源
 
 - **内部交付线开发（含私有 overlay）**：改主仓 `AgentMoss` / `AgentGate` 的通用核心与私有 overlay，按项目发布流程同步/回合到 openEuler 发行源码仓；不要把客户私有规则直接提交到公开 openEuler 仓。
-- **社区/外部开发**：向 openEuler 发行源码仓 `AgentSecurity` 提交 PR（如新增/修复 `AgentMoss/` 或 `AgentGate/` 通用能力）；合并后维护者按同步流程回合主仓。公开 PR 不得包含客户私有 overlay/客户名称/客户专属测试。
+- **社区/外部开发**：向 openEuler 发行源码仓 `AgentSecurity` 提交 PR；**允许社区开发者修改 `AgentMoss/`、`AgentGate/` 通用核心或公开社区规则**，合并后维护者按同步流程回合主仓。因为通用核心会被 community 和所有 customer 交付线共享，核心 PR 必须按“全交付线影响”评审，跑核心测试 + 交付线矩阵校验；公开 PR 不得包含客户私有 overlay/客户名称/客户专属测试。
 
 ### 4.2 修改位置速查
 
@@ -177,7 +177,17 @@ private-delivery/
 
 ### 4.3 每次改动的最低验证
 
-1. 通用核心改动：Python 测试 +（在基线/双端流程中）TS 测试与 parity；
+0. 交付线矩阵校验（本地 push 前会自动跑 pre-push hook；也可手动执行）：
+   ```bash
+   git config core.hooksPath .githooks   # 首次安装 pre-push hook
+   python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo .
+   # 私有 overlay 环境（内部/出包）：全量校验客户交付线
+   AGENTMOSS_OVERLAY_ROOT=/path/to/private/overlays \
+     python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo . --require-overlays
+   # 如需 push 前同时跑核心全量测试：AGENTMOSS_PRE_PUSH_FULL=1 git push
+   ```
+   CI 入口 `ci/run_tests.sh` 已默认执行该矩阵校验；公开仓无私有 overlay 时带 overlay 的 profile 会做 schema/文档校验后标记 SKIP，私有环境设置 `AGENTMOSS_OVERLAY_ROOT` 后全量构建校验。
+1. 通用核心改动：Python 测试 +（在基线/双端流程中）TS 测试与 parity；改动会同时影响 community 与所有 customer 交付线，必须重新构建/验证所有 profile；
 2. profile 改动：`build_profile.py` 构建指定 profile，检查输出 `AgentMoss/agent_moss/edition_scope.json`、`profile.json`；
 3. 客户专属 / 新交付配置：私有 overlay 测试 + `build_profile.py --overlay-root` 构建后的交付树测试；
 4. 公开仓提交前确认：无客户名称/团队名/私有 overlay 内容、无 `profiles` 私有路径泄露。

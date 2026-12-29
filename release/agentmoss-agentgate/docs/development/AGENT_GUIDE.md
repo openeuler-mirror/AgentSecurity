@@ -55,7 +55,7 @@ release/agentmoss-agentgate/docs/development/         # 开发文档
 ## 3. 修改路由（精确到文件）
 
 - **通用引擎/API/Console/CLI** → `AgentMoss/agent_moss/`；不要只改某个 profile/overlay 的副本。
-- **通用危险命令/敏感路径/L1-L3 规则** → 基线规则单一事实源与双端同步；本仓公开投影内只按基线同步流程改，补核心测试。
+- **通用危险命令/敏感路径/L1-L3 规则** → 主仓规则单一事实源与双端同步；社区 PR 可以在本仓修改通用核心/公开规则，但会影响 community 与所有 customer 交付线，必须补核心测试并通过 profile 矩阵校验；合并后由维护者回合主仓。
 - **AgentGate 通用能力** → `AgentGate/agent_gate/shared/` 或 `AgentGate/agent_gate/v1/`；不要复制 AgentMoss 判定逻辑。
 - **某 Agent 规则** → `AgentMoss/agent_moss/agents/<agent_id>/rules.json`（公开通用）或私有 overlay（客户专属），测试同步放 `AgentMoss/tests/cases/agent/` 或 overlay `tests/`。
 - **某业务场景规则** → `AgentMoss/agent_moss/scenarios/<scenario_id>/rules.json`（通用）或私有 overlay（客户差异）；测试放 `AgentMoss/tests/cases/scenario/<scenario_id>/` 或 overlay `tests/`。
@@ -76,6 +76,12 @@ python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
 
 # 构建后确认 edition_scope
 cat /tmp/stage-customer/AgentMoss/agent_moss/edition_scope.json
+
+# 交付线 profile 矩阵校验（schema/文档/构建/裁剪/overlay；CI 与 pre-push 也会执行）
+python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo .
+# 私有 overlay 环境全量校验客户交付线
+AGENTMOSS_OVERLAY_ROOT=/path/to/private/overlays \
+  python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo . --require-overlays
 
 # 核心测试（在 openEuler 仓根目录）
 cd AgentMoss && AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH=. python3 -m pytest tests -q

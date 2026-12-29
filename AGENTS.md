@@ -44,6 +44,8 @@ release/agentmoss-agentgate/overlays/_template/ # 私有 overlay 模板（只读
 ## 4. 常用验证命令（从 openEuler 仓根目录执行）
 
 ```bash
+python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo .
+# 私有 overlay 环境：AGENTMOSS_OVERLAY_ROOT=/path/to/private/overlays python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo . --require-overlays
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
   --profile host-xiaoo --output /tmp/stage-host-xiaoo
 

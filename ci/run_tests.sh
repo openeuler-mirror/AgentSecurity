@@ -29,6 +29,13 @@ then
   export PYTHONPATH="$extra_deps${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
+# 交付线 profile 矩阵校验（公开仓无私有 overlay 时自动 SKIP 客户 overlay 构建；私有环境用 AGENTMOSS_OVERLAY_ROOT 全量校验）
+if [ -n "${AGENTMOSS_OVERLAY_ROOT:-}" ]; then
+  python3 "$root/release/agentmoss-agentgate/scripts/validate_delivery_matrix.py" --repo "$root" --require-overlays
+else
+  python3 "$root/release/agentmoss-agentgate/scripts/validate_delivery_matrix.py" --repo "$root"
+fi
+
 cd "$root/AgentMoss"
 PYTHONPATH="$root/AgentMoss${PYTHONPATH:+:$PYTHONPATH}" python3 -m pytest tests -q "$@"
 
