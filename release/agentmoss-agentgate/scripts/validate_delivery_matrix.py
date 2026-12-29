@@ -5,13 +5,9 @@
 
     python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo .
 
-有私有 overlay 的环境（内部/出包 CI）：
-
-    AGENTMOSS_OVERLAY_ROOT=/path/to/private/overlays \
-      python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo . --require-overlays
-
-公开仓没有私有 overlay 时，带 overlays 的 profile 会检查 schema 后标记 SKIP；
-本地 pre-push 与公开仓 CI 默认使用该模式，私有环境加 --require-overlays 全量校验。
+overlay 默认从 release/agentmoss-agentgate/overlays 读取（主仓布局回退到 overlays）；
+所有 customer-NN 交付线的 profile 与 overlay 都在仓内，默认即全量构建校验。
+如临时指定其他 overlay 根目录，可用 --overlay-root；--require-overlays 强制当前根目录必须包含所有 overlay。
 """
 from __future__ import annotations
 
@@ -151,7 +147,7 @@ def validate_profile(
         if name not in text:
             errors.append(f"{doc.name} 未记录 profile {name}")
 
-    # 2) 业务场景/Agent ID 存在性（公开核心或私有 overlay 任一存在即可）
+    # 2) 业务场景/Agent ID 存在性（核心或客户 overlay 任一存在即可）
     for kind, ids in (("agents", scope.get("agents", [])), ("scenarios", scope.get("scenarios", []))):
         base = repo / "AgentMoss" / "agent_moss" / kind
         for ident in ids:
@@ -162,7 +158,7 @@ def validate_profile(
             if not in_core and not in_overlay:
                 errors.append(f"edition_scope.{kind} 引用了不存在的 {ident}")
 
-    # 3) overlay 目录是否存在（公开仓无私有 overlay）
+    # 3) overlay 目录是否存在
     missing_overlay = False
     if overlays:
         if overlay_root is None:
@@ -178,8 +174,8 @@ def validate_profile(
 
     if overlays and missing_overlay:
         if require_overlays:
-            return False, f"{name}: 私有 overlay 缺失（--require-overlays）"
-        return True, f"SKIP（私有 overlay 不存在：{', '.join(overlays)}；仅校验 schema/文档）"
+            return False, f"{name}: overlay 缺失（--require-overlays）"
+        return True, f"SKIP（overlay 不存在：{', '.join(overlays)}；仅校验 schema/文档）"
 
     # 4) 实际构建到临时目录，校验 edition_scope、AgentGate、裁剪与 overlay 应用
     with tempfile.TemporaryDirectory(prefix=f"am-validate-{name}-") as td:
@@ -241,9 +237,13 @@ def main() -> int:
     repo = Path(args.repo).resolve() if args.repo else _find_repo().resolve()
     profiles_dir = Path(args.profiles_dir).resolve() if args.profiles_dir else _find_profiles_dir(repo)
     build_script = _find_build_script(repo)
-    overlay_root = Path(args.overlay_root).resolve() if args.overlay_root else (
-        repo / "overlays" if (repo / "overlays").is_dir() else None
-    )
+    if args.overlay_root:
+        overlay_root = Path(args.overlay_root).resolve()
+    else:
+        overlay_root = next((p for p in (
+            repo / "release" / "agentmoss-agentgate" / "overlays",
+            repo / "overlays",
+        ) if p.is_dir()), None)
     docs = _find_docs(profiles_dir, repo)
 
     profile_files = sorted(p for p in profiles_dir.glob("*.yaml") if p.is_file() and not p.name.startswith("_"))

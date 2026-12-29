@@ -9,10 +9,9 @@
 
 用法（在 openEuler 发行源码仓或主仓根目录执行）：
 
-    # openEuler 源码仓：发布资产统一收拢在 release/agentmoss-agentgate/ 下
+    # openEuler 发行源码仓：发布资产与客户 overlay 统一收拢在 release/agentmoss-agentgate/ 下
     python3 release/agentmoss-agentgate/scripts/build_profile.py --repo ~/gitcode/AgentSecurity \
         --profile customer-01-agent-server \
-        --overlay-root ~/gitcode/AgentMoss/overlays \
         --output /tmp/agentmoss-staging
 
     # 主仓：路径去掉 release/agentmoss-agentgate/ 前缀
@@ -247,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--overlay-root",
         default=None,
-        help="overlay 根目录（默认 <repo>/overlays；openEuler 发行源码仓可从主仓传入）",
+        help="overlay 根目录（默认自动识别：openEuler 为 release/agentmoss-agentgate/overlays，主仓为 overlays）",
     )
     args = ap.parse_args(argv)
 
@@ -259,11 +258,17 @@ def main(argv: list[str] | None = None) -> int:
 
     profile, profile_path = load_profile(repo, args.profile)
     source_root, gate_root, layout = find_layout(repo)
-    overlay_root = (
-        Path(args.overlay_root).expanduser().resolve()
-        if args.overlay_root
-        else repo / "overlays"
-    )
+    if args.overlay_root:
+        overlay_root = Path(args.overlay_root).expanduser().resolve()
+    else:
+        # openEuler 发行源码仓：overlay 与模板收拢在 release/agentmoss-agentgate/overlays/；
+        # 主仓：overlay 在根目录 overlays/。
+        for candidate in (repo / "release" / "agentmoss-agentgate" / "overlays", repo / "overlays"):
+            if candidate.is_dir():
+                overlay_root = candidate
+                break
+        else:
+            overlay_root = repo / "overlays"
 
     moss_cfg = profile.get("agent_moss") or {}
     gate_cfg = profile.get("agent_gate") or {}

@@ -23,7 +23,7 @@ AgentSecurity/
 │       ├── profiles/       # AgentMoss/AgentGate 发布配置
 │       ├── scripts/        # AgentMoss/AgentGate 交付树构建脚本
 │       ├── docs/development/ # 模块地图、修改指南、发布配置说明、交付线/Agent 开发手册
-│       └── overlays/_template/ # 私有 overlay 模板（公开仓不含真实客户 overlay）
+│       └── overlays/       # 客户交付线 overlay（customer-01 等）与模板（中性编号，不写真实客户名）
 ├── AgentCredVault/         # Agent 工具凭据保险箱
 ├── AgentToolDynSandbox/    # Agent 工具动态沙箱
 ├── AgentPlugins/           # Agent 安全技能插件

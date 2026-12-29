@@ -1,5 +1,5 @@
-# 私有客户交付线台账模板（复制到私有交付目录，例如 private-delivery/registry.yaml）
-# 仅私有侧维护：不要提交到公开 openEuler 仓，不要写客户真实名称/团队名。
+# 客户交付线代号台账模板（复制为 release/agentmoss-agentgate/overlays/registry.yaml 或内部台账）
+# 只用 customer-NN 中性代号；不要写客户真实名称/团队名/主机名。
 customers:
   - code: customer-01                # 当前已有客户
     profiles:

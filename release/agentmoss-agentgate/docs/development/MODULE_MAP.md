@@ -18,7 +18,8 @@
 | `overlays/` | 版本覆盖层 | 需要叠加到特定交付版本的规则/测试；客户专属内容（如 `customer-01`）不入公开仓 |
 | `release/agentmoss-agentgate/scripts/build_profile.py`（主仓：`scripts/build_profile.py`） | 交付树构建脚本 | 复制核心、应用排除项、叠加 overlay、生成 `edition_scope.json` |
 | `release/agentmoss-agentgate/docs/development/`（主仓：`docs/development/`） | 开发与发布指导 | 本文、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md`、`DELIVERY_LINE_DEVELOPMENT.md`、`AGENT_GUIDE.md` |
-| `release/agentmoss-agentgate/overlays/_template/` | 私有 overlay 模板 | 复制到私有 overlay 根目录后改名使用；不是公开真实 overlay |
+| `release/agentmoss-agentgate/overlays/<customer-code>/` | 客户 overlay | 各客户交付线专属规则/策略/测试；直接在仓内维护，只用中性编号 |
+| `release/agentmoss-agentgate/overlays/_template/` | overlay 模板 | 复制到 `overlays/<customer-code>/` 后改名使用；不是真实 overlay |
 
 ## 2. AgentMoss 目录职责
 
@@ -47,9 +48,9 @@
 
 - **核心只有一份**：所有通用规则、Agent 定制、场景定制、集成件、测试都在核心目录；
 - **差异用配置表达**：`profiles/*.yaml` 控制启用范围、包含组件、排除项与 overlay；
-- **客户专属内容隔离**：客户 bank 策略与客户专属用例放私有 `overlays/customer-01/`，
+- **客户专属内容隔离**：客户 bank 策略与客户专属用例放 `release/agentmoss-agentgate/overlays/customer-01/`，
   不放进核心通用 `agent_moss/scenarios/bank/rules.json`，也不进入公开 openEuler 仓；
-- **多交付线开发**：先读 `DELIVERY_LINE_DEVELOPMENT.md` 与 `AGENT_GUIDE.md` 的交付线归属表，再决定改核心、通用规则、私有 overlay 还是 profile；
+- **多交付线开发**：先读 `DELIVERY_LINE_DEVELOPMENT.md` 与 `AGENT_GUIDE.md` 的交付线归属表，再决定改核心、通用规则、客户 overlay 还是 profile；
 - **不在发行源码仓复制第二份核心**：发行源码仓（openEuler `AgentSecurity`）由主仓投影，
   通过同一份核心和 profile 构建各版本。
 

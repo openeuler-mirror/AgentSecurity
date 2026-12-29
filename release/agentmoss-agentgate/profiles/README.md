@@ -6,9 +6,9 @@
 
 - `profiles/*.yaml`（openEuler 仓位于 `release/agentmoss-agentgate/profiles/*.yaml`）：只放配置，不放代码。配置每个版本启用的 `agents` / `scenarios`、
   是否包含 AgentGate、包含哪些覆盖层（overlay）以及需要排除的核心文件。
-- `overlays/<name>/`：需要叠加到某个发布配置上的差异内容。当前唯一覆盖层是
-  `overlays/customer-01/`（客户 bank 规则与客户专属测试，不进入公开仓库；
-  公开的 openEuler 仓不包含 `overlays/`，构建客户版本时通过 `--overlay-root` 传入）。
+- `release/agentmoss-agentgate/overlays/<customer-code>/`：需要叠加到某个发布配置上的差异内容。
+  当前客户交付线 `customer-01` 的 overlay 在 `release/agentmoss-agentgate/overlays/customer-01/`
+  （客户 bank 规则与客户专属测试；直接在 openEuler 仓修改，只使用中性编号，不写真实客户名/团队名）。
 
 ## 现有配置
 
@@ -25,7 +25,7 @@
 
 ## 模板
 
-- `profiles/_template/customer-profile.yaml`：**客户专属 profile 模板**；复制到私有交付目录并改名使用，客户专属 profile 不要提交到公开仓。
+- `profiles/_template/customer-profile.yaml`：**客户专属 profile 模板**；复制到 `release/agentmoss-agentgate/profiles/` 并改名使用，只使用 `customer-NN` 中性代号，不写真实客户名/团队名。
 - 社区 profile：`host-xiaoo.yaml`（`community` 交付线）。
 
 ## 使用
@@ -34,9 +34,8 @@
 # 生成某个 profile 的交付树（默认输出到临时目录）
 # openEuler 源码仓；主仓去掉 release/agentmoss-agentgate/ 前缀
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
-  --profile customer-01-agent-server --overlay-root /path/to/overlays \
+  --profile customer-01-agent-server \
   --output /tmp/agentmoss-staging
 ```
 
-`build_profile.py` 会复制对应组件、应用排除清单、叠加 overlay，并按 profile
-生成 `agent_moss/edition_scope.json`。详细说明见 `docs/development/RELEASE_PROFILES.md`（openEuler 仓：`release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md`）。
+`build_profile.py` 会复制对应组件、应用排除清单、叠加仓内 overlay（默认 `release/agentmoss-agentgate/overlays/`），并按 profile 生成 `agent_moss/edition_scope.json`。详细说明见 `docs/development/RELEASE_PROFILES.md`（openEuler 仓：`release/agentmoss-agentgate/docs/development/RELEASE_PROFILES.md`）。

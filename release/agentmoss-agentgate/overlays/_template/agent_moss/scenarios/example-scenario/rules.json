@@ -1,6 +1,6 @@
 {
   "scenario_id": "example-scenario",
-  "description": "模板占位：复制到私有 overlay 后改为客户/场景专属差异；不要把客户 policy 写入公开核心",
+  "description": "模板占位：复制到客户 overlay 后改为客户/场景专属差异；不要把客户 policy 写入核心",
   "extra_command_patterns": [],
   "extra_injection_keywords": [],
   "extra_sensitive_paths": [],

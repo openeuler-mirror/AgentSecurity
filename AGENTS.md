@@ -15,15 +15,15 @@
 
 > **称谓**：主仓 = AgentMoss/AgentGate 私有主源码仓；发行源码仓 = 本仓（openEuler `AgentSecurity`）；业务场景 = AgentMoss `scenarios/<id>`；交付线 = `community`（社区）/ `customer`（客户专属）。
 
-| 交付线 / 场景 | profile | 允许编辑 | 私有 overlay |
+| 交付线 / 场景 | profile | 允许编辑 | 客户 overlay |
 |---|---|---|---|
 | 社区 `community`（openEuler / xiaoo） | `release/agentmoss-agentgate/profiles/host-xiaoo.yaml` | `AgentMoss/agent_moss/agents/xiaoo/rules.json`；通用核心 `AgentMoss/agent_moss/`、`AgentGate/agent_gate/` | 无 |
-| 客户专属 `customer`（当前 `customer-01`） | `release/agentmoss-agentgate/profiles/customer-01-*.yaml` | 客户策略/规则/测试只在仓库外私有 `overlays/customer-01/`；通用核心改 `AgentMoss/agent_moss/` 或 `AgentGate/agent_gate/` | 私有 `overlays/customer-01/`（公开仓没有） |
-| 新客户 / 新业务场景 | 新建中性命名的 profile | 从 `release/agentmoss-agentgate/overlays/_template/` 复制到私有 overlay；通用规则才进核心 `scenarios/<id>/` / `agents/<id>/` | 私有 `overlays/<name>/` |
+| 客户专属 `customer`（当前 `customer-01`） | `release/agentmoss-agentgate/profiles/customer-01-*.yaml` | 客户策略/规则/测试改 `release/agentmoss-agentgate/overlays/customer-01/`；通用核心改 `AgentMoss/agent_moss/` 或 `AgentGate/agent_gate/` | `release/agentmoss-agentgate/overlays/customer-01/` |
+| 新客户 / 新业务场景 | 新建中性命名的 `customer-NN-*.yaml` profile | 从 `release/agentmoss-agentgate/overlays/_template/` 复制到 `overlays/customer-NN/`；通用规则才进核心 `scenarios/<id>/` / `agents/<id>/` | `release/agentmoss-agentgate/overlays/customer-NN/` |
 
 **禁止**：
-- 把客户名称/团队名、客户 policy、客户私有 overlay/测试提交到公开 openEuler 仓；
-- 把客户专属策略写进公开核心 `AgentMoss/agent_moss/scenarios/*/rules.json` 或 `agents/*/rules.json`；
+- 把真实客户名称/团队名/主机名写进本仓 profile/overlay/文档；
+- 把客户专属策略写进通用核心 `AgentMoss/agent_moss/scenarios/*/rules.json` 或 `agents/*/rules.json`；
 - 为单个客户修改通用核心默认判定行为；
 - 在没有确认的情况下新增/改名 `scenario_id`、`agent_id` 或公开客户 profile 命名。
 
@@ -38,23 +38,23 @@ AgentGate/agent_gate/                           # AgentGate shared + 薄 v1
 release/agentmoss-agentgate/profiles/           # AgentMoss/AgentGate 发布配置
 release/agentmoss-agentgate/scripts/build_profile.py
 release/agentmoss-agentgate/docs/development/   # 人类 + Agent 开发文档
-release/agentmoss-agentgate/overlays/_template/ # 私有 overlay 模板（只读模板）
+release/agentmoss-agentgate/overlays/customer-01/   # 当前客户交付线 overlay（仓内直接修改）
+release/agentmoss-agentgate/overlays/_template/    # 新客户 overlay 模板（只读）
 ```
 
 ## 4. 常用验证命令（从 openEuler 仓根目录执行）
 
 ```bash
 python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo .
-# 私有 overlay 环境：AGENTMOSS_OVERLAY_ROOT=/path/to/private/overlays python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo . --require-overlays
+python3 release/agentmoss-agentgate/scripts/validate_delivery_matrix.py --repo . --require-overlays
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
   --profile host-xiaoo --output /tmp/stage-host-xiaoo
 
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
-  --profile customer-01-agent-server \
-  --overlay-root /path/to/private/overlays --output /tmp/stage-customer
+  --profile customer-01-agent-server --output /tmp/stage-customer
 
 cd AgentMoss && AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH=. python3 -m pytest tests -q
 cd ../AgentGate && PYTHONPATH=".:../AgentMoss" AGENT_MOSS_DISABLE_LLM=1 python3 -m pytest agent_gate/tests -q
 ```
 
-无法确定归属时，先读 `DELIVERY_LINE_DEVELOPMENT.md` 第 2、3 节并停下来向维护者确认，不要直接改核心或公开 profile。
+无法确定归属时，先读 `DELIVERY_LINE_DEVELOPMENT.md` 第 2、3 节并停下来向维护者确认，不要直接把客户规则写进核心。
