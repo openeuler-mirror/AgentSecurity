@@ -15,7 +15,7 @@ overlays/
 
 使用方式：
 
-1. 复制 `release/agentmoss-agentgate/overlays/_template/` 到私有 `overlays/<customer-code>/`（如 `customer-02`；现有 `customer-01` 对应 `customer-bank`）；
+1. 复制 `release/agentmoss-agentgate/overlays/_template/` 到私有 `overlays/<customer-code>/`（如 `customer-02`；现有 `customer-01` 对应 `customer-01`）；
 2. 将目录/文件中的 `example-scenario`、`example-agent` 改成中性命名的 `<scenario_id>`、`<agent_id>`；profile 文件名使用 `<customer-code>-<form>.yaml`；
 3. 私有 profile 的 `agent_moss.overlays` 填写 `<customer-code>`（例如 `customer-02`）；
 4. 构建时传入私有父目录：

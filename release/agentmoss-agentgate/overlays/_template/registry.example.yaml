@@ -1,12 +1,12 @@
 # 私有客户交付线台账模板（复制到私有交付目录，例如 private-delivery/registry.yaml）
 # 仅私有侧维护：不要提交到公开 openEuler 仓，不要写客户真实名称/团队名。
 customers:
-  - code: customer-01                # 当前已有客户；历史 profile 名 customer-bank-*
+  - code: customer-01                # 当前已有客户
     profiles:
-      - customer-bank-sandbox
-      - customer-bank-agent-windows
-      - customer-bank-agent-server
-    overlay: overlays/customer-bank
+      - customer-01-sandbox
+      - customer-01-agent-windows
+      - customer-01-agent-server
+    overlay: overlays/customer-01
     scenarios:
       - bank
       - cloud

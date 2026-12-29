@@ -37,7 +37,7 @@ release/agentmoss-agentgate/docs/development/         # 开发文档
 | 交付线 / 场景 | profile | 编辑位置 | 私有 overlay | 禁止 |
 |---|---|---|---|---|
 | 社区 `community`（openEuler / xiaoo） | `host-xiaoo.yaml` | `AgentMoss/agent_moss/agents/xiaoo/rules.json`；公共核心改动 `AgentMoss/agent_moss/` | 无 | 不要把客户规则写进 xiaoo/核心 |
-| 客户专属 `customer`（当前 `customer-01`，历史 profile 名 `customer-bank-*`） | `customer-bank-sandbox.yaml` / `customer-bank-agent-server.yaml` / `customer-bank-agent-windows.yaml` | 客户策略/测试只在私有外部 `overlays/customer-bank/`；公共核心改动才进 `AgentMoss/` | `overlays/customer-bank/`（公开仓没有） | 不提交客户 overlay/测试/名称；不把 policy 写进核心 `scenarios/bank/rules.json` |
+| 客户专属 `customer`（当前 `customer-01`） | `customer-01-sandbox.yaml` / `customer-01-agent-server.yaml` / `customer-01-agent-windows.yaml` | 客户策略/测试只在私有外部 `overlays/customer-01/`；公共核心改动才进 `AgentMoss/` | `overlays/customer-01/`（公开仓没有） | 不提交客户 overlay/测试/名称；不把 policy 写进核心 `scenarios/bank/rules.json` |
 | 新客户 / 新业务场景 | 新建 `<neutral-name>-*.yaml` | 先用 `release/agentmoss-agentgate/overlays/_template/` 复制到私有 overlay；通用业务规则才进核心 `scenarios/<id>/` / `agents/<id>/` | 私有 `overlays/<name>/` | 不用客户名/团队名；不直接复制客户 overlay 到公开仓；不把客户私有规则写进核心 |
 
 **AgentMoss 业务场景 ID 选择**：
@@ -47,7 +47,7 @@ release/agentmoss-agentgate/docs/development/         # 开发文档
 
 ## 2.1 新增客户专属交付线（如 `customer-02`）
 
-1. 在私有交付目录创建 `overlays/<customer-code>/`（`<customer-code>` 按顺序编号，如 `customer-02`；从 `release/agentmoss-agentgate/overlays/_template/` 复制）和私有 `profiles/<customer-code>-<form>.yaml`（从 `release/agentmoss-agentgate/profiles/_template/customer-profile.yaml` 复制）。当前 `customer-01` 沿用历史 profile 名 `customer-bank-*`。
+1. 在私有交付目录创建 `overlays/<customer-code>/`（`<customer-code>` 按顺序编号，如 `customer-02`；从 `release/agentmoss-agentgate/overlays/_template/` 复制）和私有 `profiles/<customer-code>-<form>.yaml`（从 `release/agentmoss-agentgate/profiles/_template/customer-profile.yaml` 复制）。当前 `customer-01` 使用 `customer-01-*` profile 与私有 `overlays/customer-01/`。
 2. 客户专属 profile **不要放公开仓**；`--profile` 传私有 YAML 路径，`--overlay-root` 传私有 overlays 父目录。
 3. 客户差异只放私有 overlay（policy/额外规则/客户测试）；通用能力才进核心；复用 `bank`/`cloud`/`endpoint` 或新建中性 `<scenario_id>`。
 4. 构建验证命令见 `DELIVERY_LINE_DEVELOPMENT.md` §2.4，重点检查 staging 的 `edition_scope.json` 是否只启用该客户需要的 `agents`/`scenarios`。
@@ -71,7 +71,7 @@ python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
 
 # 从 openEuler 仓根目录构建：客户版（私有 overlay 在仓库外）
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
-  --profile customer-bank-agent-server \
+  --profile customer-01-agent-server \
   --overlay-root /path/to/private/overlays --output /tmp/stage-customer
 
 # 构建后确认 edition_scope

@@ -16,7 +16,7 @@
 | 通用判定 / 引擎 / API / Console / CLI | `agent_moss/`（基线同时改 `ts/src/`） | 补一拦一放用例，重跑 parity 语料与双端测试 |
 | 某个 Agent 的定制规则（如 xiaoo / clawpartner） | `agent_moss/agents/<agent_id>/rules.json` | 在 `tests/cases/agent/` 补用例（含无 agent_id 对照），更新 `tests/test_agents_*` |
 | 通用场景规则（如 bank / cloud / endpoint） | `agent_moss/scenarios/<scenario_id>/rules.json` | 在 `tests/cases/scenario/<id>/` 补用例；需要时更新 `cases_exec/scenario_rules.py` |
-| 客户专属 bank 策略 | `overlays/customer-bank/agent_moss/scenarios/bank/rules.json` | 同步 `overlays/customer-bank/tests/`；**禁止改核心通用 bank 规则来凑客户口径** |
+| 客户专属 bank 策略 | `overlays/customer-01/agent_moss/scenarios/bank/rules.json` | 同步 `overlays/customer-01/tests/`；**禁止改核心通用 bank 规则来凑客户口径** |
 | 某版本启用的 Agent / 场景或打包内容 | `profiles/<profile>.yaml` | 修改 `edition_scope` / `exclude` / `overlays` / `agent_gate.include`；跑 `build_profile.py` 验证输出 |
 | 新增版本（profile） | `profiles/<name>.yaml` | 更新 `profiles/README.md` 与 `RELEASE_PROFILES.md`；验证 `edition_scope.json` 与产物 |
 | 新增客户覆盖层 | 私有 `overlays/<name>/`（模板：`release/agentmoss-agentgate/overlays/_template/`） | 在 profile 的 `overlays` 中引用；保持核心通用规则干净；不要提交私有 overlay 到公开仓 |
@@ -36,7 +36,7 @@ cd ts && AGENT_MOSS_DISABLE_LLM=1 npx vitest run
 
 # 按 profile 生成交付树（openEuler 源码仓；主仓去掉 release/agentmoss-agentgate/ 前缀）
 python3 release/agentmoss-agentgate/scripts/build_profile.py --repo . \
-  --profile customer-bank-agent-server --overlay-root /path/to/overlays \
+  --profile customer-01-agent-server --overlay-root /path/to/overlays \
   --output /tmp/agentmoss-staging
 
 # 在交付树里跑测试（先 cd 到 staging/AgentMoss）

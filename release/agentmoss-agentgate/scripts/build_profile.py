@@ -11,7 +11,7 @@
 
     # openEuler 源码仓：发布资产统一收拢在 release/agentmoss-agentgate/ 下
     python3 release/agentmoss-agentgate/scripts/build_profile.py --repo ~/gitcode/AgentSecurity \
-        --profile customer-bank-agent-server \
+        --profile customer-01-agent-server \
         --overlay-root ~/gitcode/AgentMoss/overlays \
         --output /tmp/agentmoss-staging
 

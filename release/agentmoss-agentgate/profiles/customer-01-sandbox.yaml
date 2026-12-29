@@ -1,4 +1,4 @@
-name: customer-bank-sandbox
+name: customer-01-sandbox
 description: 客户 L1-only 交付：只启用 bank 场景，含客户 bank 策略覆盖层
 edition_scope:
   agents: []
@@ -20,7 +20,7 @@ agent_moss:
     - "tests/cases/scenario/bank/scenario-bank-28-deny-bare-root.json"
     - "tests/test_customer_policy_isolation.py"
     - "tests/test_profile_layout.py"
-  overlays: ["customer-bank"]
+  overlays: ["customer-01"]
 agent_gate:
   include: false
 packaging:
