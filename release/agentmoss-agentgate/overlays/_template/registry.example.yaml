@@ -23,7 +23,7 @@ customers:
       - agent-server
     baseline_versions:
       agent_moss: 0.17.63
-      agent_gate: 0.9.35
+      agent_gate: 0.9.36
     owner: <private-owner>
   - code: customer-02                # 新客户示例；public 文档只用 <customer-code>
     profiles:
@@ -44,5 +44,5 @@ customers:
       - agent-server
     baseline_versions:
       agent_moss: 0.17.63
-      agent_gate: 0.9.35
+      agent_gate: 0.9.36
     owner: <private-owner>
