@@ -44,6 +44,7 @@ class LinuxProfile(OSProfile):
                 resolve_dotdot=bool(c.get("resolve_dotdot", False)),
                 read_only_discovery=bool(c.get("read_only_discovery", False)),
                 write_only_paths=bool(c.get("write_only_paths", False)),
+                ask_on_match=bool(c.get("ask_on_match", False)),
             )
             for c in cmds
             if str(c.get("os") or "linux").lower() in self.accepted_os
@@ -87,6 +88,7 @@ class LinuxProfile(OSProfile):
                 read_only=sp.get("deny_mode", "") == "deny_read",
                 dir_del_only=sp.get("dir_del_only", False),
                 os=str(sp.get("os") or "linux").lower(),
+                ask_on_match=bool(sp.get("ask_on_match", False)),
             )
             for sp in sps
             if str(sp.get("os") or "linux").lower() in self.accepted_os
@@ -111,6 +113,7 @@ class LinuxProfile(OSProfile):
                 reason=p["reason"],
                 os=str(p.get("os") or "linux").lower(),
                 allow_if_write_intent=bool(p.get("allow_if_write_intent")),
+                ask_on_match=bool(p.get("ask_on_match", False)),
             )
             for p in pats
             if str(p.get("os") or "linux").lower() in self.accepted_os

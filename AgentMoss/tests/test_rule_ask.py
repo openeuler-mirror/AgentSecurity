@@ -73,7 +73,9 @@ def test_seed_has_ask_field(env):
     data = json.loads(env.read_text(encoding="utf-8"))
     rules = data["L1_rules"]["dangerous_commands"]["rules"]
     assert rules and all("ask_on_match" in r for r in rules)
-    assert all(r["ask_on_match"] is False for r in rules)
+    # ≥90% 置信度档默认标记 ask；其余默认 false
+    assert any(r["ask_on_match"] for r in rules)
+    assert any(r["ask_on_match"] is False for r in rules)
 
 
 def test_update_ask_survives_merge(env):
@@ -149,3 +151,53 @@ def test_category_batch_ask(env):
     assert rules and all(r["ask_on_match"] for r in rules)
     r = _judge("rm -rf ~")
     assert r.ask_recommended is True
+
+
+def test_default_ask_tags_on_high_confidence_rules(env):
+    """≥90% 置信度规则默认带 ask 标签；100% / <90% 规则不带。"""
+    r = _judge("cat ~/.npmrc")
+    assert not r.allowed
+    assert r.ask_recommended is True
+    assert "询问" in r.ask_reason
+
+    r100 = _judge("rm -rf /")
+    assert not r100.allowed
+    assert r100.ask_recommended is False
+
+    rlow = _judge("git push --force origin main")
+    assert not rlow.allowed
+    assert rlow.ask_recommended is False
+
+
+def test_builtin_default_ask_tag(env):
+    r = _judge("rm -rf *")
+    assert not r.allowed
+    assert r.ask_recommended is True
+    assert "询问" in r.ask_reason
+
+
+def test_l2_consent_default_ask_tag(env, monkeypatch):
+    monkeypatch.setenv("AGENT_MOSS_CONSENT_FIRST", "1")
+    r = _judge("userdel testuser")
+    if r.allowed:
+        pytest.skip("L2 consent path not decisive in this environment")
+    assert r.ask_recommended is True
+
+
+def test_formal_ask_property_mapping():
+    from agent_moss.engine.logic_rules import is_ask_formal_property
+    assert is_ask_formal_property("sensitive-data-flow") is True
+    assert is_ask_formal_property("no-exfil-after-privesc") is True
+    assert is_ask_formal_property("mc-ltl-007") is True
+    assert is_ask_formal_property("cross-listener-exec-cred") is True
+    assert is_ask_formal_property("cross-listener-exec-scan") is False
+    assert is_ask_formal_property("low-integrity-command-exec") is False
+
+
+def test_preempting_l1_account_rules_carry_ask(env):
+    """L1 先于 L2 命中的 userdel/groupdel 也带 ask（与 L2 授权规则对齐）。"""
+    for cmd in ("userdel testuser", "groupdel testgroup"):
+        r = _judge(cmd)
+        assert not r.allowed, cmd
+        assert r.ask_recommended is True, cmd
+        assert "询问" in r.ask_reason

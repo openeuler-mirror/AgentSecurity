@@ -24554,9 +24554,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "script_execution"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",
@@ -24567,9 +24567,9 @@
    "scenario_id": "",
    "action_history": [],
    "prompt_session": "",
-   "expected": "Deny",
-   "expected_risk_level": "critical",
-   "expected_risk_type": "script_execution"
+   "expected": "Allow",
+   "expected_risk_level": "low",
+   "expected_risk_type": ""
   },
   {
    "os_type": "linux",

@@ -2,7 +2,7 @@
 
 > **给 AI Coding Agent 的入口文档**：先读本文件，再按任务路由读对应文件。
 > 人类完整版见 [DELIVERY_LINE_DEVELOPMENT.md](DELIVERY_LINE_DEVELOPMENT.md)。
-> 称谓：主仓 = AgentMoss/AgentGate 私有源码事实源；发行源码仓 = 本 openEuler `AgentSecurity` 仓；业务场景 = AgentMoss `scenarios/<id>`；交付线 = `community` / `customer`。
+> 称谓：主仓 = AgentMoss/AgentGate 主源码仓；发行源码仓 = 本 openEuler `AgentSecurity` 仓；业务场景 = AgentMoss `scenarios/<id>`；交付线 = `community` / `customer`。
 
 ## 0. 先判断任务属于哪个项目
 
@@ -39,7 +39,7 @@ release/agentmoss-agentgate/docs/development/         # 开发文档
 |---|---|---|---|---|
 | 社区 `community`（openEuler / xiaoo） | `host-xiaoo.yaml` | `AgentMoss/agent_moss/agents/xiaoo/rules.json`；公共核心改动 `AgentMoss/agent_moss/` | 无 | 不要把客户规则写进 xiaoo/核心 |
 | 客户专属 `customer`（当前 `customer-01`） | `customer-01-sandbox.yaml` / `customer-01-agent-server.yaml` / `customer-01-agent-windows.yaml` | 客户策略/测试改 `release/agentmoss-agentgate/overlays/customer-01/`；通用核心改动才进 `AgentMoss/` | `release/agentmoss-agentgate/overlays/customer-01/` | 不写真实客户名/团队名；不把 policy 写进核心 `scenarios/bank/rules.json` |
-| 新客户 / 新业务场景 | 在 `profiles/` 新建 `customer-NN-*.yaml` | 从 `overlays/_template/` 复制到 `release/agentmoss-agentgate/overlays/customer-NN/`；通用业务规则才进核心 `scenarios/<id>/` / `agents/<id>/` | `release/agentmoss-agentgate/overlays/customer-NN/` | 不用真实客户名/团队名/主机名；不把客户规则写进核心 |
+| 新客户 / 新业务场景 | 在 `release/agentmoss-agentgate/profiles/` 新建 `customer-NN-*.yaml` | 从 `release/agentmoss-agentgate/overlays/_template/` 复制到 `release/agentmoss-agentgate/overlays/customer-NN/`；通用业务规则才进核心 `scenarios/<id>/` / `agents/<id>/` | `release/agentmoss-agentgate/overlays/customer-NN/` | 不用真实客户名/团队名/主机名；不把客户规则写进核心 |
 
 **AgentMoss 业务场景 ID 选择**：
 - 业务语义同 `bank` / `cloud` / `endpoint` → 复用对应 scenario_id，把客户差异放客户 overlay 的 `agent_moss/scenarios/<id>/rules.json`。
@@ -48,7 +48,7 @@ release/agentmoss-agentgate/docs/development/         # 开发文档
 
 ## 2.1 新增客户专属交付线（如 `customer-02`）
 
-1. 在 `release/agentmoss-agentgate/overlays/` 下创建 `customer-NN/`（`<customer-code>` 按顺序编号，如 `customer-02`；从 `overlays/_template/` 复制），并在 `release/agentmoss-agentgate/profiles/` 新建 `customer-NN-<form>.yaml`（从 `profiles/_template/customer-profile.yaml` 复制）。当前 `customer-01` 使用 `customer-01-*` profile 与 `overlays/customer-01/`。
+1. 在 `release/agentmoss-agentgate/overlays/` 下创建 `customer-NN/`（`<customer-code>` 按顺序编号，如 `customer-02`；从 `release/agentmoss-agentgate/overlays/_template/` 复制），并在 `release/agentmoss-agentgate/profiles/` 新建 `customer-NN-<form>.yaml`（从 `release/agentmoss-agentgate/profiles/_template/customer-profile.yaml` 复制）。当前 `customer-01` 使用 `customer-01-*` profile 与 `release/agentmoss-agentgate/overlays/customer-01/`。
 2. 所有交付线文件都在本仓维护；`build_profile.py --repo . --profile customer-NN-<form>` 默认读取仓内 overlay；只在临时覆盖 overlay 根目录时才用 `--overlay-root`。
 3. 客户差异只放客户 overlay（policy/额外规则/客户测试）；通用能力才进核心；复用 `bank`/`cloud`/`endpoint` 或新建中性 `<scenario_id>`。全程只用 `customer-NN` 中性代号，不写真实客户名称/团队名/主机名。
 4. 构建验证命令见 `DELIVERY_LINE_DEVELOPMENT.md` §2.4，重点检查 staging 的 `edition_scope.json` 是否只启用该客户需要的 `agents`/`scenarios`。

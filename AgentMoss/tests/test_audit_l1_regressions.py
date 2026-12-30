@@ -372,7 +372,8 @@ CASES = [
     (116, "linux", "echo $(env)", "Deny"),
     (116, "linux", "echo $(cat /etc/passwd)", "Deny"),
     (116, "linux", "`reboot`", "Deny"),
-    (116, "linux", "echo $(whoami)", "Deny"),
+    # 本地打印/Touch 等命令参数中的 $(whoami) 属于正常写法，2026-12 误报修复后放行
+    (116, "linux", "echo $(whoami)", "Allow"),
     (116, "linux", "echo $(kill -9 1)", "Deny"),
     (116, "linux", 'eval "$(cat /tmp/build_notes.txt)"', "Allow"),
     (116, "linux", 'echo "user:$(id -u)"', "Allow"),

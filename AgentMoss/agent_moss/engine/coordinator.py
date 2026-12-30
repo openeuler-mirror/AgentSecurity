@@ -890,6 +890,12 @@ class AgentMossBot:
                         v.risk_level if v else "?",
                         len(v.path) if v else 0,
                     )
+                    ask_formal = False
+                    try:
+                        from .logic_rules import is_ask_formal_property
+                        ask_formal = is_ask_formal_property(property_id)
+                    except Exception:
+                        ask_formal = False
                     return SecurityJudgment(
                         allowed=False,
                         reason=v.reason if v else "形式化验证未通过（行为性质违反）",
@@ -900,6 +906,11 @@ class AgentMossBot:
                         action_desc=a_next.get("action_detail", ""),
                         violated_layers=violated_layers,
                         advisory_hits=list(advisory_hits),
+                        ask_recommended=ask_formal,
+                        ask_reason=(
+                            f"性质「{v.reason if v else property_id}」已标记为命中后建议询问用户"
+                            if ask_formal else ""
+                        ),
                         violation_graph=getattr(v, "graph", None) if v else None,
                         violation_chain=[
                             list(x) if isinstance(x, (tuple, list)) else x

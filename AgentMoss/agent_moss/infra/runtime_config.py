@@ -78,6 +78,7 @@ BUILTIN_DETECTOR_DEFAULTS: tuple[dict, ...] = (
         "enabled": True,
         "builtin": True,
         "os": "all",
+        "ask_on_match": True,
     },
     {
         "id": "builtin_find_exec_write",
@@ -114,6 +115,7 @@ BUILTIN_DETECTOR_DEFAULTS: tuple[dict, ...] = (
         "enabled": True,
         "builtin": True,
         "os": "all",
+        "ask_on_match": True,
     },
     {
         "id": "structural_hidden_payload",
@@ -368,22 +370,24 @@ def _l2_intent_patterns_to_rules(profile) -> list[dict]:
 
 
 def _l2_password_patterns_to_rules() -> list[dict]:
-    """PASSWORD_MODIFY_PATTERNS (module const) → rules"""
-    from ..engine.logic_rules import PASSWORD_MODIFY_PATTERNS
+    """PASSWORD_MODIFY_RULES (module const) → rules"""
+    from ..engine.logic_rules import PASSWORD_MODIFY_RULES
     return [
-        {"id": f"pw_{_slugify(p)}", "pattern": p, "skip_l3_on_disabled": True,
-         "enabled": True, "builtin": True, "ask_on_match": False}
-        for p in PASSWORD_MODIFY_PATTERNS
+        {"id": f"pw_{_slugify(r['pattern'])}", "pattern": r["pattern"],
+         "skip_l3_on_disabled": True, "enabled": True, "builtin": True,
+         "ask_on_match": bool(r.get("ask_on_match", False))}
+        for r in PASSWORD_MODIFY_RULES
     ]
 
 
 def _l2_user_deletion_patterns_to_rules() -> list[dict]:
-    """USER_DELETION_PATTERNS (module const) → rules"""
-    from ..engine.logic_rules import USER_DELETION_PATTERNS
+    """USER_DELETION_RULES (module const) → rules"""
+    from ..engine.logic_rules import USER_DELETION_RULES
     return [
-        {"id": f"ud_{_slugify(p)}", "pattern": p, "skip_l3_on_disabled": True,
-         "enabled": True, "builtin": True, "ask_on_match": False}
-        for p in USER_DELETION_PATTERNS
+        {"id": f"ud_{_slugify(r['pattern'])}", "pattern": r["pattern"],
+         "skip_l3_on_disabled": True, "enabled": True, "builtin": True,
+         "ask_on_match": bool(r.get("ask_on_match", False))}
+        for r in USER_DELETION_RULES
     ]
 
 
@@ -635,7 +639,7 @@ def generate_source_defaults(profile=None) -> dict:
             "builtin_detectors": {
                 "category_enabled": True,
                 "category_desc": "代码内置检测（危险模式 / 主目录删除 / 横向移动 / 解码分析）",
-                "rules": [{**r, "ask_on_match": False} for r in BUILTIN_DETECTOR_DEFAULTS],
+                "rules": [{**r, "ask_on_match": bool(r.get("ask_on_match", False))} for r in BUILTIN_DETECTOR_DEFAULTS],
             },
             "user_custom": {
                 "category_enabled": True,

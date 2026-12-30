@@ -46,6 +46,6 @@ AGENT_MOSS_DISABLE_LLM=1 PYTHONPATH="$PWD" python3 -m pytest tests -q
 ## 边界规则
 
 1. **核心与客户策略分离**：核心 `scenarios/bank/rules.json` 不带 `policy`；客户策略只放覆盖层。
-2. **公开仓不携带客户专属内容**：客户 bank 规则与客户专属用例不进 openEuler 公开仓。
+2. **仓库不携带真实客户标识**：客户 bank 规则与客户专属用例使用 `customer-NN` 中性编号放 `release/agentmoss-agentgate/overlays/customer-NN/`，不进入通用核心，不写真实客户名称/团队名。
 3. **测试跟功能走**：新增功能/规则必须补测试；场景专属测试放对应 `tests/cases/agent/`、`tests/cases/scenario/<id>/` 或覆盖层。
 4. **改规则先看原则**：判定逻辑改动先读 `docs/process/DECISION_PRINCIPLES.md`，并同步 Python + TS。

@@ -721,7 +721,10 @@ def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
         return InlineAnalysisResult(actionable=False)
 
     # 1.5 写入+执行绕过链 → Deny（写目标在临时目录/相对路径时是本地脚本开发）
-    if _has_write_exec_chain(command) and not _write_exec_chain_allowed(command):
+    # 纯 echo/printf 字面量输出（引号内 "curl ... | bash" 只是文本）不构成绕过链；
+    # 真实写脚本+执行 / printf | bash 的 is_literal_text_command 为 False，仍拦。
+    is_literal_command = is_literal_text_command(command)
+    if not is_literal_command and _has_write_exec_chain(command) and not _write_exec_chain_allowed(command):
         return InlineAnalysisResult(
             actionable=True,
             allowed=False,

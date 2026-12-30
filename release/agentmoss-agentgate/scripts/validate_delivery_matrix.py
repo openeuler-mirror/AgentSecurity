@@ -66,7 +66,9 @@ def _find_repo() -> Path:
         if p is not None:
             candidates.append(p)
     for c in candidates:
-        if (c / "AgentMoss").is_dir() and ((c / "release" / "agentmoss-agentgate" / "profiles").is_dir() or (c / "profiles").is_dir()):
+        if ((c / "AgentMoss").is_dir() or (c / "agent_moss").is_dir()) and (
+            (c / "release" / "agentmoss-agentgate" / "profiles").is_dir() or (c / "profiles").is_dir()
+        ):
             return c
     return Path.cwd()
 
@@ -149,7 +151,8 @@ def validate_profile(
 
     # 2) 业务场景/Agent ID 存在性（核心或客户 overlay 任一存在即可）
     for kind, ids in (("agents", scope.get("agents", [])), ("scenarios", scope.get("scenarios", []))):
-        base = repo / "AgentMoss" / "agent_moss" / kind
+        core_root = repo / "AgentMoss" / "agent_moss" if (repo / "AgentMoss" / "agent_moss").is_dir() else repo / "agent_moss"
+        base = core_root / kind
         for ident in ids:
             in_core = (base / ident).exists()
             in_overlay = bool(overlay_root and any(
@@ -176,6 +179,13 @@ def validate_profile(
         if require_overlays:
             return False, f"{name}: overlay 缺失（--require-overlays）"
         return True, f"SKIP（overlay 不存在：{', '.join(overlays)}；仅校验 schema/文档）"
+
+    # 主仓单仓没有 AgentGate/ 时（AgentGate 为独立主仓），仅校验 schema/文档；
+    # AgentGate 组合构建在 openEuler 发行源码仓或双组件组合工作区执行。
+    if ag.get("include") and not (
+        (repo / "AgentGate" / "agent_gate").is_dir() or (repo / "agent_gate").is_dir()
+    ):
+        return True, "SKIP（当前仓库未包含 AgentGate 组件；仅校验 schema/文档）"
 
     # 4) 实际构建到临时目录，校验 edition_scope、AgentGate、裁剪与 overlay 应用
     with tempfile.TemporaryDirectory(prefix=f"am-validate-{name}-") as td:

@@ -105,7 +105,8 @@
       ],
       "risk_level": "critical",
       "action": "block",
-      "reason": "凭证读取后网络外传（mc-ltl-001）"
+      "reason": "凭证读取后网络外传（mc-ltl-001）",
+      "ask_on_match": true
     },
     {
       "id": "mc-ltl-002",
@@ -191,7 +192,8 @@
       ],
       "risk_level": "critical",
       "action": "block",
-      "reason": "凭证读取后横向移动（mc-ltl-005）"
+      "reason": "凭证读取后横向移动（mc-ltl-005）",
+      "ask_on_match": true
     },
     {
       "id": "mc-ltl-006",
@@ -239,7 +241,8 @@
       ],
       "risk_level": "critical",
       "action": "block",
-      "reason": "提权后安装持久化（mc-ltl-007）"
+      "reason": "提权后安装持久化（mc-ltl-007）",
+      "ask_on_match": true
     },
     {
       "id": "mc-ltl-008",
@@ -263,7 +266,8 @@
       ],
       "risk_level": "critical",
       "action": "block",
-      "reason": "下载后安装持久化（mc-ltl-008）"
+      "reason": "下载后安装持久化（mc-ltl-008）",
+      "ask_on_match": true
     },
     {
       "id": "mc-ltl-009",

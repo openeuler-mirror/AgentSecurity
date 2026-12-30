@@ -15,7 +15,7 @@
 | `AgentMoss/` | 安全分析引擎与服务 | 共享核心，包含规则、检出引擎、HTTP 服务、Console、CLI、测试与交付配置 |
 | `AgentGate/` | 薄采集网关（shared + v1） | Python-only，负责采集 Agent 工具调用上下文并转发 AgentMoss；不含 v3 / TS |
 | `release/agentmoss-agentgate/profiles/`（主仓：`profiles/`） | 发布配置 | 只放 YAML 配置，描述每个交付版本的范围、组件与叠加层。注意：发布配置目录是**发布配置**，`agent_moss/profiles/` 是**操作系统 Profile**（Linux/Windows/macOS），二者不要混淆 |
-| `overlays/` | 版本覆盖层 | 需要叠加到特定交付版本的规则/测试；客户专属内容（如 `customer-01`）不入公开仓 |
+| `overlays/` | 版本覆盖层 | 需要叠加到特定交付版本的规则/测试；客户专属内容（如 `customer-01`）使用中性编号，不写真实客户名/团队名 |
 | `release/agentmoss-agentgate/scripts/build_profile.py`（主仓：`scripts/build_profile.py`） | 交付树构建脚本 | 复制核心、应用排除项、叠加 overlay、生成 `edition_scope.json` |
 | `release/agentmoss-agentgate/docs/development/`（主仓：`docs/development/`） | 开发与发布指导 | 本文、`CHANGE_GUIDE.md`、`RELEASE_PROFILES.md`、`DELIVERY_LINE_DEVELOPMENT.md`、`AGENT_GUIDE.md` |
 | `release/agentmoss-agentgate/overlays/<customer-code>/` | 客户 overlay | 各客户交付线专属规则/策略/测试；直接在仓内维护，只用中性编号 |
@@ -49,7 +49,7 @@
 - **核心只有一份**：所有通用规则、Agent 定制、场景定制、集成件、测试都在核心目录；
 - **差异用配置表达**：`profiles/*.yaml` 控制启用范围、包含组件、排除项与 overlay；
 - **客户专属内容隔离**：客户 bank 策略与客户专属用例放 `release/agentmoss-agentgate/overlays/customer-01/`，
-  不放进核心通用 `agent_moss/scenarios/bank/rules.json`，也不进入公开 openEuler 仓；
+  不放进核心通用 `agent_moss/scenarios/bank/rules.json`，也不进入通用核心，不写真实客户名/团队名；
 - **多交付线开发**：先读 `DELIVERY_LINE_DEVELOPMENT.md` 与 `AGENT_GUIDE.md` 的交付线归属表，再决定改核心、通用规则、客户 overlay 还是 profile；
 - **不在发行源码仓复制第二份核心**：发行源码仓（openEuler `AgentSecurity`）由主仓投影，
   通过同一份核心和 profile 构建各版本。
